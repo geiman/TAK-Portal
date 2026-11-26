@@ -1552,6 +1552,11 @@ async function createUser(
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
 
   const outboxId = await db.withTransaction(async (c) => {
+    await lockAndRecheckNewUser(c, {
+      username: payload.username,
+      email: mail,
+      blockDuplicateEmail: isDuplicateEmailBlockEnabled(),
+    });
     const local = await directoryRepo.insertLocalUser(
       {
         username: payload.username,
@@ -1595,6 +1600,37 @@ async function createUser(
   let user = await directoryRepo.getUserByUsername(username);
   invalidateUsersCache();
   return { user, groups: groupsToApply, syncPending };
+}
+
+/**
+ * The duplicate checks above run outside the transaction, so two requests
+ * (parallel API rows, two admins, two portal processes) could both pass them.
+ * Postgres advisory locks serialize creates for the same username/email
+ * across processes; the checks are repeated once the locks are held. The
+ * username column is unique only case-sensitively, and email isn't unique at
+ * all (existing duplicates would block an index), hence locks over indexes.
+ */
+async function lockAndRecheckNewUser(c, { username, email, blockDuplicateEmail }) {
+  const u = String(username || "").trim().toLowerCase();
+  const e = String(email || "").trim().toLowerCase();
+  // Sorted so two creates never take the same pair of locks in opposite order.
+  const keys = [`user:${u}`, ...(e ? [`email:${e}`] : [])].sort();
+  for (const k of keys) {
+    await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [k]);
+  }
+  const taken = await c.query("SELECT 1 FROM users WHERE lower(username) = $1 LIMIT 1", [u]);
+  if (taken.rows.length) throw new Error("Username already exists");
+  if (e && blockDuplicateEmail) {
+    const r = await c.query(
+      "SELECT username FROM users WHERE lower(btrim(email)) = $1 AND pending_delete = false ORDER BY username LIMIT 1",
+      [e]
+    );
+    if (r.rows[0]) {
+      const err = new Error(`A user with this email address already exists (${r.rows[0].username}).`);
+      err.code = "EMAIL_ALREADY_EXISTS";
+      throw err;
+    }
+  }
 }
 
 /**
@@ -4748,6 +4784,7 @@ function buildUsersExportCsv(users, options = {}) {
 }
 
 module.exports = {
+  lockAndRecheckNewUser,
   // meta/template support
   getTemplatesForAgency,
   buildTakPortalBlock,

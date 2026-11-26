@@ -1226,7 +1226,7 @@ async function findUsernameByEmail(email) {
   const e = String(email || "").trim();
   if (!e) return null;
   const r = await db.query(
-    `SELECT username FROM users WHERE lower(email) = lower($1) AND pending_delete = false ORDER BY username LIMIT 1`,
+    `SELECT username FROM users WHERE lower(btrim(email)) = lower($1) AND pending_delete = false ORDER BY username LIMIT 1`,
     [e]
   );
   return r.rows[0] ? r.rows[0].username : null;

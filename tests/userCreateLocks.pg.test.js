@@ -1,0 +1,184 @@
+// Real-Postgres check that concurrent user creates can't both pass the
+// duplicate checks. Skipped unless TEST_DATABASE_URL is set. The test never
+// writes to that database: it creates its own randomly named database on the
+// same server, runs migrations there and drops it afterwards, so the role
+// needs CREATEDB. For example:
+//   docker run -d --rm --name tak-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:16-alpine
+//   TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres node tests/userCreateLocks.pg.test.js
+
+const assert = require("assert");
+const crypto = require("crypto");
+const { Client } = require("pg");
+
+const adminUrl = String(process.env.TEST_DATABASE_URL || "").trim();
+if (!adminUrl) {
+  console.log("userCreateLocks.pg: skipped (TEST_DATABASE_URL not set)");
+  process.exit(0);
+}
+
+const testDbName = `tak_lock_test_${crypto.randomBytes(6).toString("hex")}`;
+
+async function admin(sql) {
+  const c = new Client({ connectionString: adminUrl });
+  await c.connect();
+  try {
+    await c.query(sql);
+  } finally {
+    await c.end();
+  }
+}
+
+function settle(promises) {
+  return Promise.allSettled(promises).then((rs) => ({
+    ok: rs.filter((r) => r.status === "fulfilled").length,
+    errors: rs.filter((r) => r.status === "rejected").map((r) => r.reason),
+  }));
+}
+
+let db;
+let agenciesStore;
+let templatesStore;
+let directoryRepo;
+let usersSvc;
+
+async function run() {
+  await admin(`CREATE DATABASE ${testDbName}`);
+  const u = new URL(adminUrl);
+  u.pathname = `/${testDbName}`;
+  // Set before the services load: db.js reads DATABASE_URL when it builds the pool.
+  process.env.DATABASE_URL = u.toString();
+  db = require("../services/db");
+  agenciesStore = require("../services/agencies.service");
+  templatesStore = require("../services/templates.service");
+  directoryRepo = require("../services/directoryRepo.service");
+  usersSvc = require("../services/users.service");
+
+  await db.migrate();
+
+  // The duplicate-check queries can use migration 012's indexes.
+  {
+    const c = await db.getPool().connect();
+    try {
+      await c.query("SET enable_seqscan = off");
+      for (const sql of [
+        "SELECT username FROM users WHERE lower(btrim(email)) = $1 AND pending_delete = false ORDER BY username LIMIT 1",
+        "SELECT username FROM users WHERE lower(btrim(email)) = lower($1) AND pending_delete = false ORDER BY username LIMIT 1",
+      ]) {
+        const plan = await c.query(`EXPLAIN ${sql}`, ["a@x.org"]);
+        const text = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
+        assert.match(text, /users_email_trim_lower_active_idx/, text);
+      }
+      for (const sql of [
+        "SELECT 1 FROM users WHERE lower(username) = $1 LIMIT 1",
+        "SELECT 1 FROM users WHERE lower(username) = lower($1) LIMIT 1",
+      ]) {
+        const plan = await c.query(`EXPLAIN ${sql}`, ["a"]);
+        const text = plan.rows.map((r) => r["QUERY PLAN"]).join("\n");
+        assert.match(text, /users_username_lower_idx/, text);
+      }
+    } finally {
+      c.release();
+    }
+  }
+
+  agenciesStore.load = () => [{ name: "Riverbend County Sheriff's Office", suffix: "rcso", groupPrefix: "RCSO" }];
+  templatesStore.load = () => [{ name: "Patrol", groups: [], isDefault: true, agencySuffix: "rcso" }];
+  directoryRepo.getGroupsByNames = async () => [];
+  directoryRepo.getGroupsByPks = async () => [];
+
+  const row = (badge, email) => ({
+    badge,
+    agencySuffix: "rcso",
+    firstName: "J",
+    lastName: "D",
+    email,
+    templateIndex: "Patrol",
+  });
+  const opts = { waitForOutbox: false };
+
+  // Same email, different usernames, all at once: exactly one wins. The
+  // early (unlocked) check is made to miss, as it does when two requests
+  // check before either inserts, so only the locked recheck can stop them.
+  const realFind = directoryRepo.findUsernameByEmail;
+  directoryRepo.findUsernameByEmail = async () => null;
+  let r = await settle(Array.from({ length: 6 }, (_, i) => usersSvc.createUser(row(String(2000 + i), "Race@X.org"), opts)));
+  directoryRepo.findUsernameByEmail = realFind;
+  assert.strictEqual(r.ok, 1, `email race: ${r.ok} succeeded`);
+  assert.ok(r.errors.every((e) => e.code === "EMAIL_ALREADY_EXISTS"), r.errors.map((e) => e.message).join("; "));
+
+  // Same username, different emails: exactly one wins, with a clean
+  // "already exists" error rather than a unique-constraint crash.
+  const realExists = directoryRepo.userExists;
+  directoryRepo.userExists = async () => false;
+  r = await settle(Array.from({ length: 6 }, (_, i) => usersSvc.createUser(row("3000", `u${i}@x.org`), opts)));
+  assert.strictEqual(r.ok, 1, `username race: ${r.ok} succeeded`);
+  directoryRepo.userExists = realExists;
+  assert.ok(r.errors.every((e) => /Username already exists/.test(e.message)), r.errors.map((e) => e.message).join("; "));
+
+  // Bulk import skips the early username check; the locked recheck still holds.
+  r = await settle(
+    Array.from({ length: 4 }, (_, i) =>
+      usersSvc.createUser(row("4000", `b${i}@x.org`), { ...opts, skipExistenceCheck: true, bulk: true })
+    )
+  );
+  assert.strictEqual(r.ok, 1, `bulk race: ${r.ok} succeeded`);
+
+  // A stored email with stray spaces still counts as a duplicate.
+  await db.query(
+    "INSERT INTO users (username, name, email, is_active, attributes, sync_status) VALUES ('legacy', 'L', ' Spaced@X.org ', true, '{}'::jsonb, 'ok')"
+  );
+  await assert.rejects(usersSvc.createUser(row("5000", "spaced@x.org"), opts), (e) => e.code === "EMAIL_ALREADY_EXISTS");
+
+  // A pending-delete user's email doesn't block a new user.
+  await db.query("UPDATE users SET pending_delete = true WHERE username = 'legacy'");
+  await usersSvc.createUser(row("5001", "spaced@x.org"), opts);
+
+  // Locks really block: a second transaction waits until the first commits,
+  // then sees its row.
+  const c1 = await db.getPool().connect();
+  const c2 = await db.getPool().connect();
+  try {
+    await c1.query("BEGIN");
+    await usersSvc.lockAndRecheckNewUser(c1, { username: "held", email: "held@x.org", blockDuplicateEmail: true });
+    await c1.query(
+      "INSERT INTO users (username, name, email, is_active, attributes, sync_status) VALUES ('held', 'H', 'held@x.org', true, '{}'::jsonb, 'pending')"
+    );
+    await c2.query("BEGIN");
+    let done = false;
+    const second = usersSvc
+      .lockAndRecheckNewUser(c2, { username: "other", email: "HELD@x.org", blockDuplicateEmail: true })
+      .finally(() => (done = true));
+    await new Promise((res) => setTimeout(res, 400));
+    assert.strictEqual(done, false, "second transaction should be waiting on the lock");
+    await c1.query("COMMIT");
+    await assert.rejects(second, (e) => e.code === "EMAIL_ALREADY_EXISTS");
+    await c2.query("ROLLBACK");
+  } finally {
+    c1.release();
+    c2.release();
+  }
+
+}
+
+(async () => {
+  let failed = null;
+  try {
+    await run();
+  } catch (err) {
+    failed = err;
+  }
+  try {
+    if (db) await db.end();
+  } catch (_) {}
+  try {
+    await admin(`DROP DATABASE IF EXISTS ${testDbName} WITH (FORCE)`);
+  } catch (err) {
+    console.error(`userCreateLocks.pg: could not drop ${testDbName}:`, err.message);
+    failed = failed || err;
+  }
+  if (failed) {
+    console.error(failed);
+    process.exit(1);
+  }
+  console.log("userCreateLocks.pg tests passed");
+})();
