@@ -999,6 +999,16 @@ app.get("/settings/api-tokens", requireGlobalAdminRole, (req, res) => {
     .sort((x, y) => String(x.name).localeCompare(String(y.name)));
   res.render("api-tokens", { agencies });
 });
+// Read-only check of existing templates' groups and duplicate emails/group
+// names, run before the token API starts enforcing the stricter rules.
+app.get("/api/settings/api-preflight", requireGlobalAdminRole, async (req, res) => {
+  try {
+    const report = await require("./services/templateGroupReport.service").buildPreflightReport();
+    return res.json(report);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Report failed." });
+  }
+});
 app.use(
   "/api/settings/api-tokens",
   requireGlobalAdminRole,

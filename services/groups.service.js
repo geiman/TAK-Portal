@@ -1647,6 +1647,8 @@ module.exports = {
   rewriteTakGroupNamePrefix,
   stripTakPrefix,
   ensureTakPrefix,
+  isAgencyAdminGroupName,
+  isGroupActionLocked,
   invalidateGroupsCache,
 
   getDeleteImpact,
