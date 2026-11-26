@@ -267,11 +267,39 @@ async function request(server, method, path, { token, body } = {}) {
     r = await request(server, "POST", "/api/v1/mutual-aid", { token: gen.token, body: { type: "EVENT", title: "Fair" } });
     assert.strictEqual(r.status, 403);
     activeRow = row({ can_create_mutual_aid: true });
-    mutualAid.create = async (o) => ({ id: "m1", title: o.title, type: o.type, username: "ma-fair", password: "secret!" });
-    r = await request(server, "POST", "/api/v1/mutual-aid", { token: gen.token, body: { type: "EVENT", title: "Fair" } });
+    let createArgs = null;
+    const secretItem = (title, type) => ({
+      id: "m1",
+      title,
+      type,
+      username: "ma-fair",
+      password: "secret!",
+      enrollmentQr: { enrollUrl: "tak://com.atakmap.app/enroll?token=secret!" },
+      somethingNew: "secret!",
+    });
+    mutualAid.create = async (o) => {
+      createArgs = o;
+      return secretItem(o.title, o.type);
+    };
+    // Caller can't pick an existing group (e.g. an admin group) or the password.
+    r = await request(server, "POST", "/api/v1/mutual-aid", {
+      token: gen.token,
+      body: { type: "EVENT", title: "Fair", groupMode: "existing", existingGroupId: "admins", password: "Known1!pass" },
+    });
     assert.strictEqual(r.status, 200);
+    assert.strictEqual(createArgs.groupMode, "new");
+    assert.ok(!("existingGroupId" in createArgs));
+    assert.ok(!("password" in createArgs));
     assert.strictEqual(r.body.item.username, "ma-fair");
-    assert.ok(!("password" in r.body.item));
+    assert.ok(!JSON.stringify(r.body).includes("secret!"), "no secret anywhere in the response");
+
+    const savedList = mutualAid.listForUserWithCertStatus;
+    mutualAid.listForUserWithCertStatus = async () => [secretItem("Fair", "EVENT")];
+    r = await request(server, "GET", "/api/v1/mutual-aid", { token: gen.token });
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.body[0].title, "Fair");
+    assert.ok(!JSON.stringify(r.body).includes("secret!"));
+    mutualAid.listForUserWithCertStatus = savedList;
 
     r = await request(server, "GET", "/api/v1/nope", { token: gen.token });
     assert.strictEqual(r.status, 404);

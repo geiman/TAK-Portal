@@ -162,8 +162,8 @@ All requests use `Authorization: Bearer tpk_...` and send and receive JSON.
 | `POST /api/v1/users` | `{ "users": [ ... ] }` or one user object | Up to 200 per request |
 | `POST /api/v1/agencies/validate` | agency object | Needs *Can create agencies* |
 | `POST /api/v1/agencies` | agency object | Needs *Can create agencies* |
-| `GET /api/v1/mutual-aid` | | Passwords removed |
-| `POST /api/v1/mutual-aid` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid* |
+| `GET /api/v1/mutual-aid` | | Passwords and enrollment QR data removed |
+| `POST /api/v1/mutual-aid` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |
 
 User row fields:
 

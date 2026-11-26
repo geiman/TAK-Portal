@@ -351,16 +351,27 @@ router.post("/users/validate", requirePerm("page.users"), (req, res) => processU
 router.post("/users", requirePerm("page.users"), (req, res) => processUsers(req, res, { dryRun: false }));
 
 // Mutual aid
-function stripSecrets(item) {
-  if (!item || typeof item !== "object") return item;
-  const { password, ...rest } = item;
-  return rest;
+// Allowlist, not a denylist: stored items carry the login password and an
+// enrollmentQr whose URL embeds it, and new secret fields may be added later.
+const MUTUAL_AID_PUBLIC_FIELDS = [
+  "id", "type", "title", "groupId", "groupName", "groupMode", "username",
+  "expireEnabled", "expireAt", "createdAt", "updatedAt", "delegatedAgencySuffixes",
+  "canEdit", "canDelegate", "certStatusKnown", "activeUserCount", "certStatus", "certStatusLabel",
+];
+
+function publicMutualAid(item) {
+  if (!item || typeof item !== "object") return null;
+  const out = {};
+  for (const k of MUTUAL_AID_PUBLIC_FIELDS) {
+    if (item[k] !== undefined) out[k] = item[k];
+  }
+  return out;
 }
 
 router.get("/mutual-aid", requirePerm("page.mutual_aid"), async (req, res) => {
   try {
     const items = await mutualAid.listForUserWithCertStatus(req.authentikUser);
-    return res.json((items || []).map(stripSecrets));
+    return res.json((items || []).map(publicMutualAid));
   } catch (err) {
     return res.status(500).json({ error: errMessage(err) });
   }
@@ -378,9 +389,10 @@ router.post(
         title: req.body?.title,
         expireEnabled: req.body?.expireEnabled,
         expireAt: req.body?.expireAt,
-        groupMode: req.body?.groupMode,
-        existingGroupId: req.body?.existingGroupId,
-        password: req.body?.password,
+        // Always a new "MA - " group with a generated password. Attaching to an
+        // existing group (e.g. an agency admin group) or choosing the password
+        // would let a caller mint a known-password login inside that group.
+        groupMode: "new",
         createdBy: mutualAid.buildCreatedByFromAuthUser(authUser),
         authUser,
       });
@@ -403,7 +415,7 @@ router.post(
           api_token: authUser.apiToken?.name,
         },
       });
-      return res.json({ ok: true, item: stripSecrets(out) });
+      return res.json({ ok: true, item: publicMutualAid(out) });
     } catch (err) {
       const status = Number(err?.status || err?.statusCode) || 400;
       return res.status(status).json({ ok: false, error: errMessage(err) });
@@ -419,4 +431,4 @@ router.use((err, req, res, next) => {
 });
 
 module.exports = router;
-module.exports._internal = { resolveAgency, buildUserPayload, rowsFromBody, stripSecrets };
+module.exports._internal = { resolveAgency, buildUserPayload, rowsFromBody, publicMutualAid };
