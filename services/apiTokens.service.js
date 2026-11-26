@@ -187,6 +187,16 @@ async function touchToken(id, ip) {
  * admin (never a global admin) for its agencies, expressed as agency-admin
  * group names so accessSvc computes scope exactly as it does for people.
  */
+/** In-scope suffixes: every live agency for All agencies, else the row's list that still exists. */
+function tokenAgencySuffixes(row, agencies = agenciesStore.load()) {
+  const live = (Array.isArray(agencies) ? agencies : [])
+    .map((a) => accessSvc.normalizeSuffix(a?.suffix))
+    .filter(Boolean);
+  if (row.all_agencies) return Array.from(new Set(live));
+  const wanted = new Set(normalizeSuffixList(row.agency_suffixes));
+  return Array.from(new Set(live.filter((s) => wanted.has(s))));
+}
+
 function buildAuthUserForToken(row, agencies = agenciesStore.load()) {
   let groups = [];
   if (row.all_agencies) {
@@ -198,7 +208,11 @@ function buildAuthUserForToken(row, agencies = agenciesStore.load()) {
       groups.push(...accessSvc.getAllAgencyAdminGroupNames(a));
     }
   }
-  const allowedAgencySuffixes = accessSvc.getAllowedAgencySuffixesForGroups(groups);
+  // Scope comes from the token row, not from the synthetic groups: an agency
+  // whose manual adminGroups happens to list another agency's admin group
+  // would otherwise widen the token's reach. The groups only make the role
+  // resolve to agency admin.
+  const allowedAgencySuffixes = tokenAgencySuffixes(row, agencies);
   return {
     username: `api-token:${row.id}`,
     uid: null,
@@ -228,5 +242,6 @@ module.exports = {
   findActiveToken,
   touchToken,
   buildAuthUserForToken,
+  tokenAgencySuffixes,
   rowToPublic,
 };

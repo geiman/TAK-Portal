@@ -489,6 +489,15 @@ function getAgencyAccess(authUser) {
     };
   }
 
+  // API tokens carry their scope from the token row (apiTokens.service), which
+  // is narrower than what their synthetic admin groups could resolve to.
+  if (authUser && authUser.isApiToken) {
+    const allowed = Array.isArray(authUser.allowedAgencySuffixes)
+      ? authUser.allowedAgencySuffixes.map(normalizeSuffix).filter(Boolean)
+      : [];
+    return { isGlobalAdmin: false, isAgencyAdmin: allowed.length > 0, allowedAgencySuffixes: allowed };
+  }
+
   const groups =
     authUser && Array.isArray(authUser.groups) ? authUser.groups : [];
   const allowedAgencySuffixes = getAllowedAgencySuffixesForGroups(groups);

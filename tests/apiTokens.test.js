@@ -148,6 +148,25 @@ async function request(server, method, path, { token, body } = {}) {
   assert.strictEqual(all.isGlobalAdmin, false);
   assert.deepStrictEqual(all.allowedAgencySuffixes.sort(), ["mvem", "rcso"]);
 
+  // Scope comes from the row even when another agency's manual adminGroups
+  // lists one of this token's synthetic admin group names.
+  {
+    const accessSvc = require("../services/access.service");
+    const savedLoad = agenciesStore.load;
+    const rcsoAdminNames = accessSvc.getAllAgencyAdminGroupNames(AGENCIES[0]);
+    const withCollision = [AGENCIES[0], { ...AGENCIES[1], adminGroups: [rcsoAdminNames[0]] }];
+    agenciesStore.load = () => withCollision.map((a) => ({ ...a }));
+    const t = apiTokens.buildAuthUserForToken(row(), withCollision);
+    assert.ok(accessSvc.getAllowedAgencySuffixesForGroups(t.groups).includes("mvem"), "collision is real");
+    assert.deepStrictEqual(t.allowedAgencySuffixes, ["rcso"]);
+    assert.deepStrictEqual(accessSvc.getAgencyAccess(t).allowedAgencySuffixes, ["rcso"]);
+    assert.strictEqual(accessSvc.isSuffixAllowed(t, "mvem"), false);
+    assert.strictEqual(accessSvc.isSuffixAllowed(t, "rcso"), true);
+    // A row naming a deleted agency gets nothing for it.
+    assert.deepStrictEqual(apiTokens.tokenAgencySuffixes(row({ agency_suffixes: ["gone"] }), withCollision), []);
+    agenciesStore.load = savedLoad;
+  }
+
   // Findings only for well-formed tokens.
   let queried = 0;
   db.query = async () => {
