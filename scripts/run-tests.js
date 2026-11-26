@@ -66,6 +66,7 @@ const TEST_FILES = [
   "activeUserGate.test.js",
   "appVersion.test.js",
   "apiTokens.test.js",
+  "apiPathGuard.test.js",
 ];
 
 const testsDir = path.join(__dirname, "..", "tests");

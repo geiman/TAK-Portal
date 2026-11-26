@@ -13,6 +13,11 @@ auth.your-domain-here.com {  # Your Authentik DNS Address
 
 # Public TAK Portal, protected by Authentik
 takportal.your-domain-here.com {  # Your TAK Portal DNS Address
+    # Drop any identity headers the client sent. TAK Portal trusts X-Authentik-*,
+    # so without this a request on a public path could claim to be anyone.
+    # forward_auth sets the real values later for authenticated requests.
+    request_header -X-Authentik-*
+
     route {
         # Outpost path goes to Authentik
         reverse_proxy /outpost.goauthentik.io/* http://192.168.1.100:9000  # Your Authentik Internal IP Address and Port
@@ -24,6 +29,13 @@ takportal.your-domain-here.com {  # Your TAK Portal DNS Address
 
         # Allow public assets without auth
         handle @public {
+            reverse_proxy 192.168.1.100:3000  # Your TAK Portal Internal IP Address
+        }
+
+        # Token API for scripts and local AI agents (see API-AND-MCP.md).
+        # Authenticated by a portal API token instead of Authentik.
+        @tokenapi path /api/v1 /api/v1/*
+        handle @tokenapi {
             reverse_proxy 192.168.1.100:3000  # Your TAK Portal Internal IP Address
         }
 
@@ -40,3 +52,6 @@ takportal.your-domain-here.com {  # Your TAK Portal DNS Address
 }
 
 ```
+
+TAK Portal's port (3000 above) must only be reachable from Caddy. Anyone who can
+reach it directly can send their own `X-Authentik-*` headers and skip Authentik.

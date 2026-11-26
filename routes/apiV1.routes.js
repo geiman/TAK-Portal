@@ -110,8 +110,23 @@ function templateSummaries(suffix) {
 // ---------------------------------------------------------------------------
 // Users: normalize one LLM/script-provided row into a createUser payload.
 // ---------------------------------------------------------------------------
+const USER_TEXT_FIELDS = [
+  "agency", "agencySuffix", "agencyAbbreviation", "template", "templateName", "permissions",
+  "badge", "badgeNumber", "username", "firstName", "lastName", "email", "password",
+  "radioCallsign", "role",
+];
+const MAX_FIELD_LENGTH = 256;
+
 function buildUserPayload(raw, authUser, agencies) {
   const r = raw && typeof raw === "object" ? raw : {};
+  for (const f of USER_TEXT_FIELDS) {
+    const v = r[f];
+    if (v == null) continue;
+    if (typeof v !== "string" && typeof v !== "number") return { error: `${f} must be text.` };
+    if (String(v).length > MAX_FIELD_LENGTH) {
+      return { error: `${f} must be ${MAX_FIELD_LENGTH} characters or fewer.` };
+    }
+  }
   const agencyRef = r.agency ?? r.agencySuffix ?? r.agencyAbbreviation;
   const resolved = resolveAgency(agencyRef, agencies);
   if (resolved.error) return { error: resolved.error };

@@ -44,7 +44,7 @@ block, inside `route { ... }`, add this **after** the `handle @public { ... }`
 block and **before** `forward_auth`:
 
 ```caddy
-		@tokenapi path /api/v1/*
+		@tokenapi path /api/v1 /api/v1/*
 		handle @tokenapi {
 			reverse_proxy 127.0.0.1:3000 {
 				header_up X-Forwarded-Proto https
@@ -54,9 +54,11 @@ block and **before** `forward_auth`:
 		}
 ```
 
-Keep the `request_header -X-Authentik-*` lines at the top of the block. The
-portal ignores those headers on `/api/v1` anyway. Run `caddy validate`, then
-reload Caddy.
+Also add `request_header -X-Authentik-*` at the top of the site block, before
+`route`, if it isn't there yet (the sample in [caddy.md](caddy.md) has it). It
+removes identity headers sent by the client on every path, including the public
+ones and `/api/v1`. The portal's port must only be reachable from Caddy. Run
+`caddy validate`, then reload Caddy.
 
 Optional hardening: if the agent only runs from your own network, limit the
 matcher to that network. Caddy must see the real client IP for this, so the proxy
@@ -64,7 +66,7 @@ in front of Caddy has to be listed in `trusted_proxies`.
 
 ```caddy
 		@tokenapi {
-			path /api/v1/*
+			path /api/v1 /api/v1/*
 			client_ip 192.168.1.0/24
 		}
 ```

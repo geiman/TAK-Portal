@@ -100,8 +100,13 @@ async function refreshAppUpdateLocals() {
   } catch (_) {}
 }
 
-app.use(express.json({ limit: "25mb" }));
-app.use(express.urlencoded({ extended: true }));
+// The token API parses its own (smaller) bodies after authenticating, so an
+// unauthenticated caller can't make the portal parse 25 MB on /api/v1.
+const { apiPathGuard, isApiV1MountPath } = require("./services/apiPathGuard");
+const parseJsonBody = express.json({ limit: "25mb" });
+const parseFormBody = express.urlencoded({ extended: true });
+app.use((req, res, next) => (isApiV1MountPath(req.path) ? next() : parseJsonBody(req, res, next)));
+app.use((req, res, next) => (isApiV1MountPath(req.path) ? next() : parseFormBody(req, res, next)));
 app.use(express.static(path.join(__dirname, "public")));
 app.use("/branding", express.static(path.join(__dirname, "data", "branding")));
 app.use(
@@ -353,8 +358,18 @@ app.use((req, res, next) => {
 app.use(
   "/api/v1",
   require("./services/apiTokenAuth.middleware"),
+  express.json({ limit: "1mb" }),
+  (err, req, res, next) => {
+    const tooLarge = err?.type === "entity.too.large";
+    res.status(tooLarge ? 413 : 400).json({
+      error: tooLarge ? "Request body too large (1 MB max)." : "Invalid JSON body.",
+    });
+  },
   require("./routes/apiV1.routes")
 );
+// Refuses encoded / dot-segment / double-slash spellings of /api/v1 that
+// Caddy routes around forward_auth but Express didn't send to the token API.
+app.use(apiPathGuard);
 
 // >>> Enforce optional Authentik/group access control <<<
 // Public paths that must remain reachable without Authentik forward_auth
