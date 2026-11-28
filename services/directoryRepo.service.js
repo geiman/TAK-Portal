@@ -197,10 +197,10 @@ function sortSql(sortKey, sortDir, params = []) {
   return `lower(username) ${dir}`;
 }
 
-async function attachGroups(users) {
+async function attachGroups(users, client = null) {
   if (!users.length) return users;
   const ids = users.map((u) => u.id);
-  const r = await db.query(
+  const r = await (client || db).query(
     `SELECT gm.user_id, g.authentik_pk, g.id AS group_uuid
      FROM group_members gm
      JOIN groups g ON g.id = gm.group_id
@@ -313,19 +313,19 @@ async function getUserById(id) {
   return user;
 }
 
-async function getUsersByIds(ids) {
+async function getUsersByIds(ids, client = null) {
   const list = (Array.isArray(ids) ? ids : []).map((x) => String(x).trim()).filter(Boolean);
   if (!list.length) return [];
   const uuids = list.filter(isUuid);
   const names = list.filter((x) => !isUuid(x) && !/^\d+$/.test(x)).map((x) => x.toLowerCase());
-  const r = await db.query(
+  const r = await (client || db).query(
     `SELECT * FROM users
      WHERE pending_delete = false
        AND (id = ANY($1::uuid[]) OR authentik_pk = ANY($2::text[]) OR lower(username) = ANY($3::text[]))`,
     [uuids, list, names]
   );
   const users = r.rows.map((row) => rowToUser(row));
-  await attachGroups(users);
+  await attachGroups(users, client);
   return users;
 }
 
@@ -444,11 +444,11 @@ async function listUserEmailRows({ includeHiddenPrefixes = false, agencySuffixes
   }));
 }
 
-async function getGroupsByPks(pks) {
+async function getGroupsByPks(pks, client = null) {
   const list = (Array.isArray(pks) ? pks : []).map((x) => String(x).trim()).filter(Boolean);
   if (!list.length) return [];
   const uuids = list.filter(isUuid);
-  const r = await db.query(
+  const r = await (client || db).query(
     `SELECT * FROM groups
      WHERE pending_delete = false
        AND (id = ANY($1::uuid[]) OR authentik_pk = ANY($2::text[]))`,
@@ -486,19 +486,20 @@ async function getGroupsByNames(names) {
   return r.rows.map(rowToGroup);
 }
 
-async function getGroupById(id) {
+async function getGroupById(id, client = null) {
   const raw = String(id || "").trim();
   if (!raw) return null;
+  const q = client || db;
   let r;
   if (isUuid(raw)) {
-    r = await db.query(
+    r = await q.query(
       `SELECT * FROM groups WHERE id = $1::uuid OR authentik_pk = $2 LIMIT 1`,
       [raw, raw]
     );
   } else if (/^\d+$/.test(raw)) {
-    r = await db.query(`SELECT * FROM groups WHERE authentik_pk = $1 LIMIT 1`, [raw]);
+    r = await q.query(`SELECT * FROM groups WHERE authentik_pk = $1 LIMIT 1`, [raw]);
   } else {
-    r = await db.query(
+    r = await q.query(
       `SELECT * FROM groups WHERE lower(name) = lower($1) LIMIT 1`,
       [raw]
     );
@@ -865,9 +866,33 @@ async function insertLocalGroup({ name, attributes }, client) {
   return rowToGroup(r.rows[0]);
 }
 
+/**
+ * Every writer of group_members locks the affected users' rows first, in ID
+ * order, before changing any membership row. With all writers taking the
+ * same locks in the same order, membership changes to the same user run one
+ * after another (no lost replacement, no deadlock), and a checker holding
+ * these locks (the token API's bulk add) sees memberships nobody else can
+ * change until it commits. Only meaningful inside a transaction.
+ */
+async function lockUsersForMembershipChange(userUuids, q) {
+  const ids = [...new Set((Array.isArray(userUuids) ? userUuids : []).map((x) => String(x || "").trim()).filter(isUuid))].sort();
+  if (!ids.length) return;
+  await q.query("SELECT id FROM users WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE", [ids]);
+}
+
+// Membership writes need their locks held until they commit, so a writer
+// called without a transaction gets one of its own.
+function withMembershipTx(client, fn) {
+  return client ? fn(client) : db.withTransaction(fn);
+}
+
 async function setUserMemberships(userUuid, groupIds, client) {
-  const q = client || db;
-  const groups = await getGroupsByPks(groupIds);
+  return withMembershipTx(client, (q) => setUserMembershipsTx(userUuid, groupIds, q));
+}
+
+async function setUserMembershipsTx(userUuid, groupIds, q) {
+  const groups = await getGroupsByPks(groupIds, q);
+  await lockUsersForMembershipChange([userUuid], q);
   await q.query("DELETE FROM group_members WHERE user_id = $1", [userUuid]);
   const pks = [];
   for (const g of groups) {
@@ -950,14 +975,21 @@ async function refreshUserGroupsHashes(userUuids, client) {
 }
 
 async function addLocalMembers(groupId, userIds, client) {
-  const g = await getGroupById(groupId);
+  return withMembershipTx(client, (q) => addLocalMembersTx(groupId, userIds, q));
+}
+
+async function addLocalMembersTx(groupId, userIds, q) {
+  const g = await getGroupById(groupId, q);
   if (!g) return [];
-  const users = await getUsersByIds(userIds);
-  const q = client || db;
-  for (const u of users) {
+  const users = await getUsersByIds(userIds, q);
+  const ids = users.map((u) => String(u.uuid || u.id));
+  await lockUsersForMembershipChange(ids, q);
+  if (ids.length) {
     await q.query(
-      "INSERT INTO group_members (user_id, group_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-      [u.uuid || u.id, g.uuid || g.id]
+      `INSERT INTO group_members (user_id, group_id)
+       SELECT x, $2 FROM unnest($1::uuid[]) AS x
+       ON CONFLICT DO NOTHING`,
+      [ids, g.uuid || g.id]
     );
   }
   await refreshUserGroupsHashes(
@@ -968,11 +1000,15 @@ async function addLocalMembers(groupId, userIds, client) {
 }
 
 async function removeLocalMembers(groupId, userIds, client) {
-  const g = await getGroupById(groupId);
+  return withMembershipTx(client, (q) => removeLocalMembersTx(groupId, userIds, q));
+}
+
+async function removeLocalMembersTx(groupId, userIds, q) {
+  const g = await getGroupById(groupId, q);
   if (!g) return [];
-  const users = await getUsersByIds(userIds);
-  const q = client || db;
+  const users = await getUsersByIds(userIds, q);
   const ids = users.map((u) => u.uuid || u.id);
+  await lockUsersForMembershipChange(ids, q);
   if (ids.length) {
     await q.query(
       "DELETE FROM group_members WHERE group_id = $1 AND user_id = ANY($2::uuid[])",
@@ -1039,10 +1075,17 @@ async function deleteLocalUser(id, client) {
 }
 
 async function deleteLocalGroup(id, client) {
-  const existing = await getGroupById(id);
+  const existing = await getGroupById(id, client);
   if (!existing) return;
-  const q = client || db;
-  await q.query("DELETE FROM groups WHERE id = $1", [existing.uuid || existing.id]);
+  const gid = existing.uuid || existing.id;
+  // Deleting the group cascades to its memberships; lock its members first
+  // (the order every membership writer uses) so this can't deadlock with a
+  // replacement that already holds a member's lock.
+  return withMembershipTx(client, async (q) => {
+    const members = await q.query("SELECT user_id FROM group_members WHERE group_id = $1", [gid]);
+    await lockUsersForMembershipChange(members.rows.map((r) => String(r.user_id)), q);
+    await q.query("DELETE FROM groups WHERE id = $1", [gid]);
+  });
 }
 
 async function listUserPksByAgencySuffixes(suffixes) {
@@ -1172,7 +1215,11 @@ async function listGroupMembersForExport(groupIds, { agencyAbbreviations } = {})
 }
 
 async function replaceUserMembershipsFromUuids(userUuid, groupUuids, groupsHash, client) {
-  const q = client || db;
+  return withMembershipTx(client, (q) => replaceUserMembershipsFromUuidsTx(userUuid, groupUuids, groupsHash, q));
+}
+
+async function replaceUserMembershipsFromUuidsTx(userUuid, groupUuids, groupsHash, q) {
+  await lockUsersForMembershipChange([userUuid], q);
   await q.query("DELETE FROM group_members WHERE user_id = $1", [userUuid]);
   const ids = (Array.isArray(groupUuids) ? groupUuids : []).filter(Boolean);
   if (ids.length) {
@@ -1267,6 +1314,7 @@ module.exports = {
   pkStr,
   rowToUser,
   rowToGroup,
+  lockUsersForMembershipChange,
   getUserByUsername,
   getUserByRadioCallsign,
   getUsersByCallsignKeys,

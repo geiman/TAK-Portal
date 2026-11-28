@@ -79,6 +79,8 @@ const TEST_FILES = [
   "apiGroups.test.js",
   "apiTemplates.test.js",
   "templatesRoutesApi.test.js",
+  "apiBulkAdd.test.js",
+  "apiBulkAdd.pg.test.js",
 ];
 
 const testsDir = path.join(__dirname, "..", "tests");

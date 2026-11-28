@@ -652,6 +652,9 @@ async function request(server, method, path, { token, body } = {}) {
     r = await request(server, "POST", "/api/v1/templates/validate", { token: gen.token, body: { agency: "rcso", name: "X", groups: ["a"] } });
     assert.strictEqual(r.status, 403);
     assert.match(r.body.error, /Can create templates/);
+    r = await request(server, "POST", "/api/v1/group-members/validate", { token: gen.token, body: { group: "x", usernames: ["a"] } });
+    assert.strictEqual(r.status, 403);
+    assert.match(r.body.error, /Can add users to groups in bulk/);
     const groupsSvc = require("../services/groups.service");
     const savedSearch = groupsSvc.searchGroupsForAuthUser;
     let searchArgs = null;

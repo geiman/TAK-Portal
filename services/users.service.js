@@ -4854,6 +4854,9 @@ function buildUsersExportCsv(users, options = {}) {
 
 module.exports = {
   lockAndRecheckNewUser,
+  usernameMatchesHiddenPrefix,
+  isUserActionLocked,
+  isMutualAidUser,
   // meta/template support
   getTemplatesForAgency,
   buildTakPortalBlock,

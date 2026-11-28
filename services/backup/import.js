@@ -39,7 +39,12 @@ async function replaceTables(ids) {
   }
   if (set.has("locate")) await db.query("DELETE FROM locators");
   if (set.has("users") || set.has("groups")) {
-    await db.query("DELETE FROM group_members");
+    // Same rule as every membership writer: lock the users, then change
+    // memberships, so a restore can't interleave with a portal or API change.
+    await db.withTransaction(async (c) => {
+      await c.query("SELECT id FROM users ORDER BY id FOR UPDATE");
+      await c.query("DELETE FROM group_members");
+    });
   }
   if (set.has("users")) await db.query("DELETE FROM users");
   if (set.has("groups")) await db.query("DELETE FROM groups");
@@ -302,10 +307,7 @@ async function restoreMemberships(memberships, dryRun, report) {
       bump(report, "users", "skip");
       continue;
     }
-    await db.query(
-      "INSERT INTO group_members (user_id, group_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-      [u.rows[0].id, g.rows[0].id]
-    );
+    await require("../directoryRepo.service").addLocalMembers(String(g.rows[0].id), [String(u.rows[0].id)]);
   }
 }
 

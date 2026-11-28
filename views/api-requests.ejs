@@ -37,7 +37,7 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmt = (d) => (d ? new Date(d).toLocaleString() : "—");
-  const LABELS = { create_users: "Create users", create_agency: "Create agency", create_mutual_aid: "Create mutual aid", create_group: "Create group", create_template: "Create template" };
+  const LABELS = { create_users: "Create users", create_agency: "Create agency", create_mutual_aid: "Create mutual aid", create_group: "Create group", create_template: "Create template", add_group_members: "Add users to group" };
 
   async function api(path, opts) {
     const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
@@ -89,6 +89,14 @@
       return kvTable({ name: t.name, agency: p.agencyName || t.agencySuffix, role: t.role, default: t.isDefault ? "yes" : "no" }) +
         '<div style="margin-top:8px;"><strong>Users made from it join</strong><ul>' +
         (t.groups || []).map((g) => "<li>" + esc(g) + "</li>").join("") + "</ul></div>" + warn;
+    }
+    if (item.action === "add_group_members") {
+      const skipped = Object.entries(p.skipped || {}).map(([k, v]) =>
+        "<li>" + esc(v.count) + " " + esc(k.replace(/_/g, " ")) + (v.examples && v.examples.length ? ' <span class="apir-hint">(' + esc(v.examples.join(", ")) + ")</span>" : "") + "</li>").join("");
+      return kvTable({ group: p.target, add: p.add, "usernames not found or outside this token's agencies": p.usernamesNotUsable || null }) +
+        '<div style="margin-top:8px;"><strong>Adds</strong> (first 20): ' + esc((p.examples || []).join(", ")) + "</div>" +
+        (skipped ? '<div style="margin-top:8px;"><strong>Left out</strong><ul>' + skipped + "</ul></div>" : "") +
+        '<div class="apir-hint">The exact users are in the plan below. Add only; nobody is removed.</div>';
     }
     if (item.action === "create_group") {
       const g = p.group || {};

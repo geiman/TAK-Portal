@@ -1087,12 +1087,27 @@ async function deleteGroupWithCleanup(groupId, opts = {}) {
 }
 
 // ---------- bulk helpers (group-centric membership updates) ----------
-async function bulkAddUsersToGroup(groupId, userPks, { preloadedGroup } = {}) {
+async function bulkAddUsersToGroup(groupId, userPks, { preloadedGroup, beforeWrite, auditInTx } = {}) {
   const id = normalizeId(groupId);
   if (!id) throw new Error("Group id is required");
 
   const toAdd = normalizeIdList(userPks);
   if (!toAdd.length) return { matched: 0, changed: 0 };
+
+  // Token API: everything happens in one transaction, after its checks; no
+  // "nothing to do" shortcut can skip them or the audit event.
+  if (typeof beforeWrite === "function" || typeof auditInTx === "function") {
+    const group = preloadedGroup || await getGroupById(id);
+    let added = [];
+    await db.withTransaction(async (c) => {
+      if (typeof beforeWrite === "function") await beforeWrite(c);
+      added = await directoryRepo.addLocalMembers(id, toAdd, c);
+      await enqueueGroupMembershipOutbox(group, "add_members", added, c);
+      if (typeof auditInTx === "function") await auditInTx(added, c);
+    });
+    invalidateGroupUsersCache();
+    return { matched: toAdd.length, changed: added.length, affectedPks: added.map((u) => String(u.pk ?? u.id)) };
+  }
 
   const group = preloadedGroup || await getGroupById(id);
   const currentUsers = await directoryRepo.getGroupMemberPks(id);

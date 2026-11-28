@@ -550,6 +550,13 @@ const ACTIONS = {
     validate: (body, authUser) => require("./apiTemplateActions.service").validateTemplate(body, authUser),
     execute: (payload, plan, authUser, ctx) => require("./apiTemplateActions.service").executeTemplate(payload, plan, authUser, ctx),
   },
+  add_group_members: {
+    perm: "page.groups",
+    flag: "canAssignGroups",
+    flagMessage: "This token cannot add users to groups. Create a token with Can add users to groups in bulk.",
+    validate: (body, authUser) => require("./apiBulkActions.service").validateBulkAdd(body, authUser),
+    execute: (payload, plan, authUser, ctx) => require("./apiBulkActions.service").executeBulkAdd(payload, plan, authUser, ctx),
+  },
 };
 
 module.exports = {

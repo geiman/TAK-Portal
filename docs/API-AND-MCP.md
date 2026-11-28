@@ -51,6 +51,15 @@ Oh My Pi talking to a model served by oMLX.
   token's scope or be a shared group the agency's existing templates already
   use. The approval page warns when the template becomes the default of an
   agency that auto-approves access requests.
+- **Bulk add.** With *Can add users to groups in bulk*, a token can propose adding
+  users to one group it may write to (an unprotected group owned by an agency in
+  its scope), taking them from other groups, from agencies, or from a list of
+  usernames. Only eligible users are included: in scope, active, not hidden or
+  action-locked, not mutual aid or integration accounts, not in any admin or
+  other protected group, and not already members. The approval page lists who
+  is added and who was left out and why; at most 2,000 users per request. It
+  only adds; nobody is removed. If any approved user stops being eligible before
+  it runs, nobody is added.
 - **No passwords come back.** Mutual aid passwords stay in the portal. Open the
   Mutual Aid page for the packet and QR code.
 - **Audited.** Approvals and rejections are logged with your name. Every create
@@ -213,6 +222,7 @@ All requests use `Authorization: Bearer tpk_...` and send and receive JSON.
 | `GET /api/v1/groups` | `?q=&scope=&page=&pageSize=` (max 100) | Groups the token can see, each with `apiWritable` and `protected`. Private and mutual aid groups are left out, so pages can be short; follow `hasNext` |
 | `POST /api/v1/groups/validate` | `{ agency or agencySuffix, title, description? }` | Needs *Can create agency groups*. Proposes the group `<abbreviation> <title>` |
 | `POST /api/v1/templates/validate` | `{ agency or agencySuffix, name, groups: [names], role?, isDefault? }` | Needs *Can create templates* (and *Can set an agency's default template* for `isDefault`) |
+| `POST /api/v1/group-members/validate` | `{ group, fromGroups or fromAgencies or usernames }` | Needs *Can add users to groups in bulk*. `group` is an ID or exact name |
 | `GET /api/v1/mutual-aid` | | Passwords and enrollment QR data removed |
 | `POST /api/v1/mutual-aid/validate` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |
 | `GET /api/v1/requests/:id` | | Status, preview and result of the token's own request |
