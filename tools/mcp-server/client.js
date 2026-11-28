@@ -7,10 +7,35 @@ export class PortalError extends Error {
   }
 }
 
+// The token goes in every request, so it is only sent over https; plain
+// http is allowed only to this machine (a portal run locally for testing).
+function isLoopbackHost(host) {
+  // URL has already turned numeric forms (2130706433, 0x7f.1) into dotted IPv4.
+  const h = String(host || "").replace(/^\[|\]$/g, "").toLowerCase().replace(/\.$/, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h === "::1") return true;
+  if (/^127(\.\d{1,3}){3}$/.test(h)) return true;
+  // IPv4-mapped IPv6: URL writes [::ffff:127.0.0.1] as [::ffff:7f00:1].
+  const mapped = h.match(/^::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/);
+  return !!mapped && parseInt(mapped[1], 16) >> 8 === 127;
+}
+
+export function checkPortalUrl(root) {
+  let u;
+  try {
+    u = new URL(root);
+  } catch {
+    throw new Error("TAK_PORTAL_URL is not a valid URL (for example https://takportal.example.org).");
+  }
+  if (u.username || u.password) throw new Error("TAK_PORTAL_URL must not contain a username or password.");
+  if (u.protocol === "https:") return;
+  if (u.protocol === "http:" && isLoopbackHost(u.hostname)) return;
+  throw new Error("TAK_PORTAL_URL must use https:// (http:// only for localhost).");
+}
+
 export function createPortalClient({ baseUrl, token, fetchImpl = globalThis.fetch } = {}) {
   const root = String(baseUrl || "").trim().replace(/\/+$/, "");
   if (!root) throw new Error("TAK_PORTAL_URL is not set (for example https://takportal.example.org).");
-  if (!/^https?:\/\//i.test(root)) throw new Error("TAK_PORTAL_URL must start with https:// or http://");
+  checkPortalUrl(root);
   if (!String(token || "").startsWith("tpk_")) {
     throw new Error("TAK_PORTAL_TOKEN is not set or is not a TAK Portal API token (tpk_...).");
   }

@@ -5,7 +5,7 @@ TAK Portal users, agencies and mutual aid through the portal's `/api/v1` token A
 
 ```sh
 npm install
-TAK_PORTAL_URL=https://takportal.example.org TAK_PORTAL_TOKEN=tpk_... node server.js
+TAK_PORTAL_URL=https://takportal.example.org TAK_PORTAL_TOKEN=tpk_... TAK_PORTAL_FILES_DIR=~/TAK-attachments node server.js
 npm test   # offline tests
 ```
 

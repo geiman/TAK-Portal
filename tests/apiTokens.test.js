@@ -64,6 +64,7 @@ async function request(server, method, path, { token, body } = {}) {
   db.query = async () => ({ rows: [], rowCount: 0 });
   const audits = [];
   auditSvc.logEvent = (e) => audits.push(e);
+  auditSvc.logEventDurable = async (e, client) => audits.push({ ...e, durable: true, inTx: !!client?.tx });
 
   // --- createUser validate-only mode runs the real checks and writes nothing ---
   {
@@ -203,7 +204,10 @@ async function request(server, method, path, { token, body } = {}) {
     };
     if (opts.dryRun) return { dryRun: true, preview, effect, warnings: [] };
     created.push({ payload, opts });
-    return { user: { pk: "1", username, email: payload.email, name: preview.name }, groups: [] };
+    const user = { pk: "1", id: "1", username, email: payload.email, name: preview.name };
+    // Like the real createUser: the token API's audit runs inside the create.
+    if (opts.auditInTx) await opts.auditInTx({ user, groups: [] }, { tx: true });
+    return { user, groups: [] };
   };
 
   const app = express();
@@ -335,6 +339,7 @@ async function request(server, method, path, { token, body } = {}) {
     assert.deepStrictEqual(created[0].opts.expectedEffect, store.get(usersReq).plan.users[0], "write is bound to the approved effect");
     const audit = audits.find((a) => a.action === "CREATE_USER");
     assert.ok(audit && audit.actor.username === "api-token:abcdef123456");
+    assert.ok(audit.durable && audit.inTx, "user audit written inside the create transaction");
     assert.strictEqual(audit.details.approved_by, "matt");
     assert.strictEqual(audit.details.api_request, usersReq);
     r = await request(server, "POST", `/api/v1/requests/${usersReq}/execute`, { token: gen.token });
@@ -489,6 +494,9 @@ async function request(server, method, path, { token, body } = {}) {
     assert.deepStrictEqual(agencyCalls.at(-1).opts.auditDetails, {
       api_token: "Test token", api_request: agencyReq, approved_by: "matt",
     });
+    // STARTED is stored before the create, COMPLETED after.
+    const runEvents = (req) => audits.filter((a) => a.details?.api_request === req && /^API_CREATE_/.test(a.action)).map((a) => a.action);
+    assert.deepStrictEqual(runEvents(agencyReq), ["API_CREATE_AGENCY_STARTED", "API_CREATE_AGENCY_COMPLETED"]);
 
     // A settings change between approval and execute (e.g. auto-create groups) invalidates it.
     r = await request(server, "POST", "/api/v1/agencies/validate", {
@@ -508,13 +516,59 @@ async function request(server, method, path, { token, body } = {}) {
       token: gen.token,
       body: { name: "Third Agency", suffix: "thd", groupPrefix: "THD", state: "TN", color: "Blue" },
     });
-    approve(r.body.requestId);
+    const thirdReq = r.body.requestId;
+    approve(thirdReq);
     agenciesRoutes.createAgencyFromPayload = async (input, opts) => {
       if (opts.dryRun) return { dryRun: true, preview: { ...input } };
       throw new Error("Data Sync down");
     };
-    r = await request(server, "POST", `/api/v1/requests/${r.body.requestId}/execute`, { token: gen.token });
+    r = await request(server, "POST", `/api/v1/requests/${thirdReq}/execute`, { token: gen.token });
     assert.match(r.body.error, /Some parts may already exist/);
+    assert.deepStrictEqual(runEvents(thirdReq), ["API_CREATE_AGENCY_STARTED", "API_CREATE_AGENCY_FAILED"]);
+    assert.match(audits.find((a) => a.action === "API_CREATE_AGENCY_FAILED").details.error, /Data Sync down/);
+
+    // If the STARTED event can't be stored, nothing runs.
+    r = await request(server, "POST", "/api/v1/agencies/validate", {
+      token: gen.token,
+      body: { name: "Fourth Agency", suffix: "fth", groupPrefix: "FTH", state: "TN", color: "Blue" },
+    });
+    const fourthReq = r.body.requestId;
+    approve(fourthReq);
+    let fourthWrites = 0;
+    agenciesRoutes.createAgencyFromPayload = async (input, opts) => {
+      if (opts.dryRun) return { dryRun: true, preview: { ...input } };
+      fourthWrites += 1;
+      return {};
+    };
+    const realDurable = auditSvc.logEventDurable;
+    auditSvc.logEventDurable = async () => { throw new Error("audit db down"); };
+    r = await request(server, "POST", `/api/v1/requests/${fourthReq}/execute`, { token: gen.token });
+    auditSvc.logEventDurable = realDurable;
+    assert.notStrictEqual(r.status, 200);
+    assert.strictEqual(fourthWrites, 0, "no agency write without a STARTED record");
+
+    // A database blip on the COMPLETED event is retried.
+    r = await request(server, "POST", "/api/v1/agencies/validate", {
+      token: gen.token,
+      body: { name: "Fifth Agency", suffix: "ffa", groupPrefix: "FFA", state: "TN", color: "Blue" },
+    });
+    const fifthReq = r.body.requestId;
+    approve(fifthReq);
+    let completedTries = 0;
+    const completedIds = [];
+    auditSvc.logEventDurable = async (e, c, o) => {
+      if (e.action === "API_CREATE_AGENCY_COMPLETED") {
+        completedIds.push(e.id);
+        if (++completedTries === 1) throw new Error("blip");
+      }
+      return realDurable(e, c, o);
+    };
+    r = await request(server, "POST", `/api/v1/requests/${fifthReq}/execute`, { token: gen.token });
+    auditSvc.logEventDurable = realDurable;
+    assert.strictEqual(r.body.status, "done");
+    assert.strictEqual(completedTries, 2);
+    assert.ok(completedIds[0] && completedIds[0] === completedIds[1], "retry reuses the event ID");
+    assert.deepStrictEqual(runEvents(fifthReq), ["API_CREATE_AGENCY_STARTED", "API_CREATE_AGENCY_COMPLETED"]);
     agenciesRoutes.createAgencyFromPayload = savedAgencyCreate;
 
     // Mutual aid needs the flag, and passwords never come back.
@@ -558,6 +612,10 @@ async function request(server, method, path, { token, body } = {}) {
     assert.ok(!("password" in createArgs));
     assert.strictEqual(r.body.result.username, "ma-fair");
     assert.ok(!JSON.stringify(r.body).includes("secret!"), "no secret anywhere in the response");
+    assert.deepStrictEqual(
+      audits.filter((a) => /^API_CREATE_MUTUAL_AID/.test(a.action)).map((a) => a.action),
+      ["API_CREATE_MUTUAL_AID_STARTED", "API_CREATE_MUTUAL_AID_COMPLETED"]
+    );
 
     const savedList = mutualAid.listForUserWithCertStatus;
     mutualAid.listForUserWithCertStatus = async () => [secretItem("Fair", "EVENT")];

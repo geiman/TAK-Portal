@@ -4,6 +4,8 @@
 // through the portal's token API. Configure with:
 //   TAK_PORTAL_URL    e.g. https://takportal.example.org
 //   TAK_PORTAL_TOKEN  a token from Server Settings > API Tokens (tpk_...)
+//   TAK_PORTAL_FILES_DIR  folder read_spreadsheet may read from (e.g. where
+//                     email attachments are saved); nothing outside it is read
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -16,7 +18,7 @@ You can only propose changes. A person approves each one in the TAK Portal web p
 (Server Settings > API Requests) before it can run; you cannot approve anything yourself.
 Workflow:
 1. Call list_agencies to learn agency names, abbreviations and templates.
-2. If the request has a spreadsheet, call read_spreadsheet with its path.
+2. If the request has a spreadsheet, call read_spreadsheet with its path in the attachments folder.
 3. Map each person to { badge, agency, firstName, lastName, email, template?, radioCallsign?, role? }.
    Use only data that is in the request; never invent badge numbers or emails. Ask the human when unsure.
    Every user needs an email; passwords are never sent (users set them from the onboarding email).
@@ -114,9 +116,9 @@ export function buildServer(portal) {
     "read_spreadsheet",
     {
       title: "Read spreadsheet",
-      description: "Read a local .xlsx, .csv or .tsv file (for example an email attachment) and return its rows as objects keyed by the header row.",
+      description: "Read a .xlsx, .csv or .tsv file from the attachments folder (TAK_PORTAL_FILES_DIR) and return its rows as objects keyed by the header row.",
       inputSchema: {
-        path: z.string().describe("Absolute path to the file on this computer."),
+        path: z.string().max(1024).describe("File name or path inside the attachments folder (TAK_PORTAL_FILES_DIR)."),
         sheet: z.string().optional().describe("Worksheet name; defaults to the first sheet with data."),
       },
       annotations: { readOnlyHint: true },

@@ -1,4 +1,6 @@
+const crypto = require("crypto");
 const store = require("./auditLog.store");
+const db = require("./db");
 const agenciesSvc = require("./agencies.service");
 const accessSvc = require("./access.service");
 
@@ -193,63 +195,83 @@ function auditFromRequest(req, payload = {}) {
   }
 }
 
+function buildEvent(payload) {
+  const nowIso = new Date().toISOString();
+
+  const actor = payload && payload.actor ? payload.actor : null;
+  const action = safeStr(payload && payload.action).trim() || "UNKNOWN";
+  const targetType = safeStr(payload && payload.targetType).trim() || "unknown";
+  const targetId = safeStr(payload && payload.targetId).trim() || "";
+  const details = pruneDetails(payload && payload.details);
+
+  let agency;
+  const explicitSuffix = payload && payload.agencySuffix != null && String(payload.agencySuffix).trim() !== "";
+  if (explicitSuffix) {
+    const sfx = normalizeSuffix(payload.agencySuffix);
+    const { bySuffix } = getAgenciesIndex();
+    const a = bySuffix.get(sfx);
+    agency = a
+      ? {
+          agencySuffix: normalizeSuffix(a.suffix) || null,
+          agencyName: safeStr(a.name) || null,
+          agencyPrefix: safeStr(a.groupPrefix).trim().toUpperCase() || null,
+        }
+      : {
+          agencySuffix: sfx,
+          agencyName: safeStr(payload.agencyName) || null,
+          agencyPrefix: null,
+        };
+  } else {
+    agency = inferAgency({ targetType, targetId, details });
+  }
+
+  const ev = {
+    // Random UUID: an ID clash would make the insert's ON CONFLICT drop the event.
+    id: payload && payload.id ? String(payload.id) : crypto.randomUUID(),
+    timestamp: nowIso,
+    actor: actor
+      ? {
+          username: safeStr(actor.username) || null,
+          displayName: safeStr(actor.displayName) || null,
+          uid: safeStr(actor.uid) || null,
+          isGlobalAdmin: !!actor.isGlobalAdmin,
+          isAgencyAdmin: !!actor.isAgencyAdmin,
+        }
+      : null,
+    request: payload && payload.request ? payload.request : null,
+    action,
+    targetType,
+    targetId,
+    agencySuffix: agency.agencySuffix,
+    agencyName: agency.agencyName,
+    agencyPrefix: agency.agencyPrefix,
+    details,
+  };
+  return ev;
+}
+
+// Fire and forget: a failed audit write is logged, never surfaced.
 function logEvent(payload) {
   try {
-    const nowIso = new Date().toISOString();
-
-    const actor = payload && payload.actor ? payload.actor : null;
-    const action = safeStr(payload && payload.action).trim() || "UNKNOWN";
-    const targetType = safeStr(payload && payload.targetType).trim() || "unknown";
-    const targetId = safeStr(payload && payload.targetId).trim() || "";
-    const details = pruneDetails(payload && payload.details);
-
-    let agency;
-    const explicitSuffix = payload && payload.agencySuffix != null && String(payload.agencySuffix).trim() !== "";
-    if (explicitSuffix) {
-      const sfx = normalizeSuffix(payload.agencySuffix);
-      const { bySuffix } = getAgenciesIndex();
-      const a = bySuffix.get(sfx);
-      agency = a
-        ? {
-            agencySuffix: normalizeSuffix(a.suffix) || null,
-            agencyName: safeStr(a.name) || null,
-            agencyPrefix: safeStr(a.groupPrefix).trim().toUpperCase() || null,
-          }
-        : {
-            agencySuffix: sfx,
-            agencyName: safeStr(payload.agencyName) || null,
-            agencyPrefix: null,
-          };
-    } else {
-      agency = inferAgency({ targetType, targetId, details });
-    }
-
-    const ev = {
-      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
-      timestamp: nowIso,
-      actor: actor
-        ? {
-            username: safeStr(actor.username) || null,
-            displayName: safeStr(actor.displayName) || null,
-            uid: safeStr(actor.uid) || null,
-            isGlobalAdmin: !!actor.isGlobalAdmin,
-            isAgencyAdmin: !!actor.isAgencyAdmin,
-          }
-        : null,
-      request: payload && payload.request ? payload.request : null,
-      action,
-      targetType,
-      targetId,
-      agencySuffix: agency.agencySuffix,
-      agencyName: agency.agencyName,
-      agencyPrefix: agency.agencyPrefix,
-      details,
-    };
-    store.insertEvent(ev).catch((err) => {
+    store.insertEvent(buildEvent(payload)).catch((err) => {
       console.warn("[audit] failed to write audit log:", err?.message || err);
     });
   } catch (err) {
     console.warn("[audit] failed to write audit log:", err?.message || err);
+  }
+}
+
+// Awaited, and a failure throws. With `client` the event is part of the
+// caller's transaction, so the change and its audit record commit or roll
+// back together (token API writes); without one it must be stored before the
+// caller goes on (the STARTED event of a multi-system change).
+async function logEventDurable(payload, client = null, opts = {}) {
+  if (!db.isConfigured()) throw new Error("Audit log needs the database; nothing was changed.");
+  const inserted = await store.insertEvent(buildEvent(payload), client);
+  // A retry of an event whose first insert did commit (payload.id reused)
+  // finds it already there; anything else that stores nothing is an error.
+  if (inserted !== 1 && !(opts.retryOf && (await store.eventExists(payload.id, client)))) {
+    throw new Error("The audit event was not stored.");
   }
 }
 
@@ -443,6 +465,7 @@ async function listDistinctActors({ limit = 250 } = {}) {
 
 module.exports = {
   logEvent,
+  logEventDurable,
   logLookupEvent,
   auditFromRequest,
   requestMeta,

@@ -1601,6 +1601,11 @@ async function createUser(
       c
     );
     await directoryRepo.setUserMemberships(local.uuid || local.id, groupPks, c);
+    // Token API: the audit event is written in this transaction, so a user
+    // never exists without its record (and a failed audit write undoes it).
+    if (typeof opts.auditInTx === "function") {
+      await opts.auditInTx({ user: local, groups: groupsToApply }, c);
+    }
     return authentikOutbox.enqueue(
       {
         kind: "create_user",

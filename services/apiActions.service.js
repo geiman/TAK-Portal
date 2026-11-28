@@ -11,6 +11,7 @@
 // Payloads come from an LLM reading outside email and spreadsheets, so they
 // are treated as hostile: fields are allowlisted and every check is server-side.
 
+const crypto = require("crypto");
 const users = require("./users.service");
 const accessSvc = require("./access.service");
 const agenciesStore = require("./agencies.service");
@@ -298,25 +299,29 @@ async function executeUsers(payload, plan, authUser, ctx) {
         // digest check (or between rows) can't change what this row gets.
         expectedEffect: plan.users[i],
         groupGuard: groupGuardFor(authUser),
+        auditInTx: ({ user, groups }, client) =>
+          auditSvc.logEventDurable(
+            {
+              actor: authUser,
+              request: ctx.request,
+              action: "CREATE_USER",
+              targetType: "user",
+              targetId: String(user?.uuid || user?.id || user?.pk || ""),
+              details: {
+                username: user?.username,
+                email: user?.email,
+                name: user?.name,
+                groups: (groups || []).map((g) => g?.name).filter(Boolean),
+                created_method: "api",
+                api_token: authUser.apiToken?.name,
+                api_request: ctx.requestId,
+                approved_by: ctx.approvedBy,
+              },
+            },
+            client
+          ),
       }).catch(async (e) => {
         throw await redactEmailConflict(e, authUser);
-      });
-      auditSvc.logEvent({
-        actor: authUser,
-        request: ctx.request,
-        action: "CREATE_USER",
-        targetType: "user",
-        targetId: String(result?.user?.pk || ""),
-        details: {
-          username: result?.user?.username,
-          email: result?.user?.email,
-          name: result?.user?.name,
-          groups: Array.isArray(result?.groups) ? result.groups.map((g) => g?.name).filter(Boolean) : [],
-          created_method: "api",
-          api_token: authUser.apiToken?.name,
-          api_request: ctx.requestId,
-          approved_by: ctx.approvedBy,
-        },
       });
       Object.assign(out, {
         ok: true,
@@ -375,15 +380,76 @@ async function validateAgency(body) {
   };
 }
 
-async function executeAgency(payload, plan, authUser, ctx) {
-  const agenciesRoutes = require("../routes/agencies.routes");
-  const result = await agenciesRoutes.createAgencyFromPayload(pickAgencyInput(payload), {
+// Agency and mutual aid creates touch Authentik, TAK and the JSON stores, so
+// they can't be one transaction. A STARTED event is stored before the first
+// change (if it can't be, nothing runs), and COMPLETED or FAILED after, so
+// the audit log shows every run that may have changed something.
+async function withRunAudit(base, fn) {
+  const event = (suffix, extra = {}) => ({
+    ...base,
+    action: `${base.action}_${suffix}`,
+    details: { ...base.details, ...extra },
+  });
+  await auditSvc.logEventDurable(event("STARTED"));
+  let result;
+  try {
+    result = await fn();
+  } catch (err) {
+    await recordRunEnd(event("FAILED", { error: String(err?.message || err).slice(0, 1000), code: err?.code || null }));
+    throw err;
+  }
+  await recordRunEnd(event("COMPLETED"));
+  return result;
+}
+
+// The change already happened (or failed), so this can't undo anything: it
+// retries a database blip, then warns. The api_requests row keeps the final
+// state either way.
+async function recordRunEnd(event, { attempts = 3, delayMs = 500 } = {}) {
+  // One ID for every attempt: if an insert committed but its reply was lost,
+  // the retry finds that row instead of storing a second copy.
+  const ev = { ...event, id: crypto.randomUUID() };
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      await auditSvc.logEventDurable(ev, null, { retryOf: i > 1 });
+      return true;
+    } catch (e) {
+      if (i === attempts) {
+        console.warn(`[audit] could not record ${ev.action} for ${ev.details?.api_request}:`, e?.message || e);
+        return false;
+      }
+      await new Promise((r) => setTimeout(r, delayMs * i));
+    }
+  }
+  return false;
+}
+
+function runAuditBase(action, targetType, targetId, authUser, ctx, details) {
+  return {
     actor: authUser,
     request: ctx.request,
-    auditDetails: { api_token: authUser.apiToken?.name, api_request: ctx.requestId, approved_by: ctx.approvedBy },
-    expectedPlan: plan,
-    stillRunning: ctx.stillRunning,
+    action,
+    targetType,
+    targetId,
+    details: { ...details, api_token: authUser.apiToken?.name, api_request: ctx.requestId, approved_by: ctx.approvedBy },
+  };
+}
+
+async function executeAgency(payload, plan, authUser, ctx) {
+  const agenciesRoutes = require("../routes/agencies.routes");
+  const base = runAuditBase("API_CREATE_AGENCY", "agency", String(plan.agency?.suffix || ""), authUser, ctx, {
+    name: plan.agency?.name,
+    suffix: plan.agency?.suffix,
   });
+  const result = await withRunAudit(base, () =>
+    agenciesRoutes.createAgencyFromPayload(pickAgencyInput(payload), {
+      actor: authUser,
+      request: ctx.request,
+      auditDetails: { api_token: authUser.apiToken?.name, api_request: ctx.requestId, approved_by: ctx.approvedBy },
+      expectedPlan: plan,
+      stillRunning: ctx.stillRunning,
+    })
+  );
   return { agency: plan.agency.name, suffix: plan.agency.suffix, mainGroup: result?.mainGroup || null };
 }
 
@@ -412,15 +478,24 @@ async function validateMutualAid(body) {
 }
 
 async function executeMutualAid(payload, plan, authUser, ctx) {
-  const out = await mutualAid.create({
-    ...pickMutualAidInput(payload),
-    // Always a new "MA - " group with a generated password; see previewCreate.
-    groupMode: "new",
-    createdBy: mutualAid.buildCreatedByFromAuthUser(authUser),
-    authUser,
-    expectedPlan: plan.mutualAid,
-    stillRunning: ctx.stillRunning,
+  const ma = plan.mutualAid || {};
+  const base = runAuditBase("API_CREATE_MUTUAL_AID", "mutual_aid", String(ma.title || ""), authUser, ctx, {
+    type: ma.type,
+    title: ma.title,
+    username: ma.username,
+    groupName: ma.groupName,
   });
+  const out = await withRunAudit(base, () =>
+    mutualAid.create({
+      ...pickMutualAidInput(payload),
+      // Always a new "MA - " group with a generated password; see previewCreate.
+      groupMode: "new",
+      createdBy: mutualAid.buildCreatedByFromAuthUser(authUser),
+      authUser,
+      expectedPlan: plan.mutualAid,
+      stillRunning: ctx.stillRunning,
+    })
+  );
   auditSvc.logEvent({
     actor: authUser,
     request: ctx.request,

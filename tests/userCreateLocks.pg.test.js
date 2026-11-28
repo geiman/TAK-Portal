@@ -158,6 +158,37 @@ async function run() {
     c2.release();
   }
 
+  // The token API's user audit is part of the create transaction: both are
+  // stored, or (when the audit write fails) neither is.
+  const auditSvc = require("../services/auditLog.service");
+  const auditOpts = (extra) => ({
+    ...opts,
+    auditInTx: async ({ user }, c) => {
+      await auditSvc.logEventDurable({ action: "CREATE_USER", targetType: "user", targetId: String(user.id), details: { username: user.username } }, c);
+      if (extra === "fail") throw new Error("audit failed");
+    },
+  });
+  await usersSvc.createUser(row("6000", "audit-ok@x.org"), auditOpts());
+  const okAudit = await db.query("SELECT details FROM audit_events WHERE action = 'CREATE_USER' AND details->>'username' = '6000rcso'");
+  assert.strictEqual(okAudit.rows.length, 1);
+  // Re-sending an event with the same ID (a retry after a lost reply) is
+  // accepted only as a retry, and doesn't store a second copy.
+  const store = require("../services/auditLog.store");
+  const ev = { id: "11111111-2222-3333-4444-555555555555", action: "API_CREATE_AGENCY_COMPLETED", targetType: "agency", details: {} };
+  await auditSvc.logEventDurable(ev);
+  await assert.rejects(auditSvc.logEventDurable(ev), /not stored/);
+  await auditSvc.logEventDurable(ev, null, { retryOf: true });
+  assert.strictEqual(await store.eventExists(ev.id), true);
+  const copies = await db.query("SELECT count(*)::int AS n FROM audit_events WHERE id = $1", [ev.id]);
+  assert.strictEqual(copies.rows[0].n, 1);
+  await assert.rejects(usersSvc.createUser(row("6001", "audit-bad@x.org"), auditOpts("fail")), /audit failed/);
+  const badUser = await db.query("SELECT 1 FROM users WHERE username = '6001rcso'");
+  const badAudit = await db.query("SELECT 1 FROM audit_events WHERE details->>'username' = '6001rcso'");
+  assert.strictEqual(badUser.rows.length, 0, "user rolled back with its audit");
+  assert.strictEqual(badAudit.rows.length, 0, "audit rolled back with the user");
+  const outbox = await db.query("SELECT 1 FROM authentik_outbox WHERE username = '6001rcso'");
+  assert.strictEqual(outbox.rows.length, 0, "no Authentik sync queued");
+
   // The token API's last group check re-reads groups with a share lock, so a
   // concurrent change to the group (made private) waits for the create.
   const g = await directoryRepo.insertLocalGroup({ name: "tak_RCSO Main", attributes: { created_type: "Agency" } });

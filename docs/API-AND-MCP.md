@@ -42,8 +42,15 @@ Oh My Pi talking to a model served by oMLX.
   Mutual Aid page for the packet and QR code.
 - **Audited.** Approvals and rejections are logged with your name. Every create
   is logged with the actor `<token name> (API token)`, `created_method: api`, the
-  request ID and who approved it. Revoking a token, or using *Revoke all*, takes
-  effect immediately, including between rows of a batch that is already running.
+  request ID and who approved it. A user's audit record is written in the same
+  database transaction as the user, so neither exists without the other. Agency
+  and mutual aid creates span Authentik, TAK and the portal's stores, so they log
+  `API_CREATE_AGENCY_STARTED` / `API_CREATE_MUTUAL_AID_STARTED` before the first
+  change (if that can't be stored, nothing runs) and `..._COMPLETED` or
+  `..._FAILED` after. The end event is tried up to three times; if the database
+  is still unreachable it is dropped with a server warning, and the request on
+  the API Requests page still shows how the run ended. Revoking a token, or using *Revoke all*, takes effect
+  immediately, including between rows of a batch that is already running.
 - **Identity headers are ignored** on `/api/v1`. Every request needs
   `Authorization: Bearer tpk_...`.
 
@@ -111,8 +118,17 @@ Requires Node 20 or newer.
 ```sh
 cd TAK-Portal/tools/mcp-server
 npm install
-TAK_PORTAL_URL=https://takportal.example.org TAK_PORTAL_TOKEN=tpk_... node server.js   # Ctrl-C to stop; it speaks MCP on stdio
+TAK_PORTAL_URL=https://takportal.example.org TAK_PORTAL_TOKEN=tpk_... TAK_PORTAL_FILES_DIR=~/TAK-attachments node server.js   # Ctrl-C to stop; it speaks MCP on stdio
 ```
+
+- `TAK_PORTAL_URL` must be `https://`. Plain `http://` works only for `localhost`
+  and `127.0.0.1`, because the token is sent with every request.
+- `TAK_PORTAL_FILES_DIR` is the only folder `read_spreadsheet` reads from. Save
+  attachments there. Paths outside it, symbolic links, hard-linked files and
+  `.txt` files are refused. Files are capped at 10 MB, 2,000 rows, 100 columns
+  and 1,000 characters per cell. An `.xlsx` is checked as a zip before it is
+  opened: at most 20 sheets, 10 MB of XML per sheet, 5 MB of shared strings and
+  30 MB unpacked in all, and every entry must unpack to the size it declares.
 
 ### Oh My Pi
 
@@ -128,7 +144,8 @@ your environment, so the token can stay out of the file:
       "args": ["/Users/you/git/TAK-Portal/tools/mcp-server/server.js"],
       "env": {
         "TAK_PORTAL_URL": "https://takportal.example.org",
-        "TAK_PORTAL_TOKEN": "${TAK_PORTAL_TOKEN}"
+        "TAK_PORTAL_TOKEN": "${TAK_PORTAL_TOKEN}",
+        "TAK_PORTAL_FILES_DIR": "/Users/you/TAK-attachments"
       }
     }
   }
@@ -150,7 +167,7 @@ supports tools, such as recent Qwen instruct models.
 | `whoami` | Shows the token's agencies and permissions |
 | `list_agencies` | Lists agencies with abbreviation, suffix and templates |
 | `search_users` | Searches existing users, to check for existing accounts |
-| `read_spreadsheet` | Reads a local `.xlsx`, `.csv` or `.tsv` file into rows. Old `.xls` files must be saved as `.xlsx` first |
+| `read_spreadsheet` | Reads an `.xlsx`, `.csv` or `.tsv` file from `TAK_PORTAL_FILES_DIR` into rows. Old `.xls` files must be saved as `.xlsx` first |
 | `request_users` | Checks up to 200 users and proposes creating the ones that pass. Returns a per-row preview, warnings, errors and a request ID |
 | `request_agency` | Checks and proposes a new agency and its groups |
 | `list_mutual_aid` / `request_mutual_aid` | Lists mutual aid entries, or proposes a new one |

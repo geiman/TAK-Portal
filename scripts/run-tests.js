@@ -75,6 +75,7 @@ const TEST_FILES = [
   "apiWriteBoundary.test.js",
   "apiUserPolicy.test.js",
   "apiDryRunSpies.test.js",
+  "auditDurable.test.js",
 ];
 
 const testsDir = path.join(__dirname, "..", "tests");
