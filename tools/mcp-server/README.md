@@ -1,7 +1,8 @@
 # TAK Portal MCP server
 
-Lets a local AI agent (for example Oh My Pi with a model served by oMLX) create
-TAK Portal users, agencies and mutual aid through the portal's `/api/v1` token API.
+Lets a local AI agent (for example Oh My Pi with a model served by oMLX) propose
+TAK Portal users, agencies, mutual aid, groups, templates and group additions through
+the portal's `/api/v1` token API. A person approves each one in the portal.
 
 ```sh
 npm install

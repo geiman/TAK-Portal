@@ -1,7 +1,7 @@
 {
   "name": "tak-portal-mcp",
   "version": "0.1.0",
-  "description": "MCP server that lets a local AI agent create TAK Portal users, agencies and mutual aid through the portal's token API.",
+  "description": "MCP server that lets a local AI agent propose TAK Portal users, agencies, mutual aid, groups, templates and group additions through the portal's token API.",
   "type": "module",
   "bin": { "tak-portal-mcp": "server.js" },
   "main": "server.js",

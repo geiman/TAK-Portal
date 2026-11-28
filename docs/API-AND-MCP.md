@@ -194,6 +194,10 @@ supports tools, such as recent Qwen instruct models.
 | `request_users` | Checks up to 200 users and proposes creating the ones that pass. Returns a per-row preview, warnings, errors and a request ID |
 | `request_agency` | Checks and proposes a new agency and its groups |
 | `list_mutual_aid` / `request_mutual_aid` | Lists mutual aid entries, or proposes a new one |
+| `list_groups` | Lists groups the token can see, with `apiWritable` and `protected` |
+| `request_group` | Proposes a new agency group, `<abbreviation> <title>` |
+| `request_template` | Proposes a user template from groups the API may use |
+| `request_group_members` | Proposes adding eligible users to one group, from other groups, agencies or usernames. Add only |
 | `request_status` | Shows whether a request is pending, approved, rejected, expired, done or failed |
 | `execute_request` | Runs a request you approved. It runs once |
 

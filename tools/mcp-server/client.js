@@ -87,6 +87,13 @@ export function createPortalClient({ baseUrl, token, fetchImpl = globalThis.fetc
     requestAgency: (agency) => call("POST", "/agencies/validate", agency),
     listMutualAid: () => call("GET", "/mutual-aid"),
     requestMutualAid: (item) => call("POST", "/mutual-aid/validate", item),
+    listGroups: ({ query = "", page = 1, pageSize = 50 } = {}) => {
+      const qs = new URLSearchParams({ q: query, page: String(page), pageSize: String(pageSize) });
+      return call("GET", `/groups?${qs}`);
+    },
+    requestGroup: (group) => call("POST", "/groups/validate", group),
+    requestTemplate: (template) => call("POST", "/templates/validate", template),
+    requestGroupMembers: (body) => call("POST", "/group-members/validate", body),
     requestStatus: (id) => call("GET", `/requests/${encodeURIComponent(id)}`),
     executeRequest: (id) => call("POST", `/requests/${encodeURIComponent(id)}/execute`, {}),
   };

@@ -284,11 +284,15 @@ const names = tools.map((t) => t.name).sort();
 assert.deepStrictEqual(names, [
   "execute_request",
   "list_agencies",
+  "list_groups",
   "list_mutual_aid",
   "read_spreadsheet",
   "request_agency",
+  "request_group",
+  "request_group_members",
   "request_mutual_aid",
   "request_status",
+  "request_template",
   "request_users",
   "search_users",
   "whoami",
@@ -312,6 +316,45 @@ r = await client.callTool({ name: "read_spreadsheet", arguments: { path: xlsx } 
 assert.match(r.content[0].text, /john@example.org/);
 r = await client.callTool({ name: "request_users", arguments: { users: [{ badge: "1" }] } });
 assert.ok(r.isError, "schema rejects incomplete rows");
+
+// Groups, templates and bulk add are proposals too.
+r = await client.callTool({ name: "list_groups", arguments: { query: "rcso" } });
+assert.deepStrictEqual(calls.at(-1), { name: "listGroups", arg: { query: "rcso", page: undefined } });
+// Extra fields are refused rather than dropped (a silently public group would
+// not be what was asked for).
+let n0 = calls.length;
+r = await client.callTool({ name: "request_group", arguments: { agency: "rcso", title: "Night Patrol", private: "yes" } });
+assert.ok(r.isError);
+r = await client.callTool({ name: "request_template", arguments: { agency: "rcso", name: "N", groups: ["g"], colorOverride: "Red" } });
+assert.ok(r.isError);
+r = await client.callTool({ name: "request_group_members", arguments: { group: "g", usernames: ["u"], remove: true } });
+assert.ok(r.isError);
+assert.strictEqual(calls.length, n0);
+// Lengths are left to the portal, which trims spaces first.
+r = await client.callTool({ name: "request_group", arguments: { agency: "rcso", title: "  Night   Patrol  " + " ".repeat(60) } });
+assert.ok(!r.isError);
+r = await client.callTool({ name: "request_group", arguments: { agency: "rcso", title: "Night Patrol" } });
+assert.deepStrictEqual(calls.at(-1), { name: "requestGroup", arg: { agency: "rcso", title: "Night Patrol" } });
+r = await client.callTool({ name: "request_template", arguments: { agency: "rcso", name: "Nights", groups: ["RCSO Night Patrol"] } });
+assert.strictEqual(calls.at(-1).name, "requestTemplate");
+r = await client.callTool({ name: "request_template", arguments: { agency: "rcso", name: "Nights", groups: [] } });
+assert.ok(r.isError, "a template needs groups");
+r = await client.callTool({ name: "request_group_members", arguments: { group: "RCSO Night Patrol", usernames: ["1001rcso"] } });
+assert.deepStrictEqual(calls.at(-1), { name: "requestGroupMembers", arg: { group: "RCSO Night Patrol", usernames: ["1001rcso"] } });
+const before = calls.length;
+r = await client.callTool({ name: "request_group_members", arguments: { group: "x", usernames: ["a"], fromAgencies: ["rcso"] } });
+assert.ok(r.isError, "exactly one source");
+r = await client.callTool({ name: "request_group_members", arguments: { group: "x" } });
+assert.ok(r.isError, "a source is required");
+assert.strictEqual(calls.length, before, "invalid input never reaches the portal");
+// Client paths.
+const seen2 = [];
+const c2 = createPortalClient({ baseUrl: "https://portal.test", token: "tpk_abc", fetchImpl: async (url, init) => { seen2.push({ url, init }); return new Response("{}", { status: 200 }); } });
+await c2.listGroups({ query: "a b", page: 2 });
+await c2.requestGroupMembers({ group: "g", usernames: ["u"] });
+assert.strictEqual(seen2[0].url, "https://portal.test/api/v1/groups?q=a+b&page=2&pageSize=50");
+assert.strictEqual(seen2[1].url, "https://portal.test/api/v1/group-members/validate");
+assert.strictEqual(seen2[1].init.method, "POST");
 
 await client.close();
 await fs.rm(root, { recursive: true, force: true });
