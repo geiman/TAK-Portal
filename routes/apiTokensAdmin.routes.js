@@ -40,8 +40,7 @@ router.post("/", async (req, res) => {
         name: item.name,
         allAgencies: item.allAgencies,
         agencySuffixes: item.agencySuffixes,
-        canCreateAgencies: item.canCreateAgencies,
-        canCreateMutualAid: item.canCreateMutualAid,
+        ...Object.fromEntries(Object.keys(apiTokens.PERMISSION_FLAGS).map((k) => [k, item[k]])),
         expiresAt: item.expiresAt,
       },
     });

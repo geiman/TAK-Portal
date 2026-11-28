@@ -45,6 +45,16 @@ function normalizeSuffixList(raw) {
   );
 }
 
+// Permission flags: input name -> column. All default to false.
+const PERMISSION_FLAGS = {
+  canCreateAgencies: "can_create_agencies",
+  canCreateMutualAid: "can_create_mutual_aid",
+  canCreateGroups: "can_create_groups",
+  canCreateTemplates: "can_create_templates",
+  canAssignGroups: "can_assign_groups",
+  canSetDefaultTemplate: "can_set_default_template",
+};
+
 function rowToPublic(row) {
   if (!row) return null;
   const now = Date.now();
@@ -55,8 +65,7 @@ function rowToPublic(row) {
     tokenPrefix: row.token_prefix,
     allAgencies: !!row.all_agencies,
     agencySuffixes: Array.isArray(row.agency_suffixes) ? row.agency_suffixes : [],
-    canCreateAgencies: !!row.can_create_agencies,
-    canCreateMutualAid: !!row.can_create_mutual_aid,
+    ...Object.fromEntries(Object.entries(PERMISSION_FLAGS).map(([k, col]) => [k, !!row[col]])),
     createdBy: row.created_by || null,
     createdAt: row.created_at || null,
     expiresAt: row.expires_at || null,
@@ -81,7 +90,14 @@ function normalizeCreateInput(input = {}, agencies = agenciesStore.load()) {
   if (!name) throw bad("Token name is required.");
   if (name.length > MAX_NAME_LENGTH) throw bad(`Token name must be ${MAX_NAME_LENGTH} characters or fewer.`);
 
-  const allAgencies = input.allAgencies === true || input.allAgencies === "true";
+  // Only real booleans: a form or script sending "false" must not read as true.
+  const flag = (key) => {
+    const v = input[key];
+    if (v === undefined || v === null) return false;
+    if (typeof v !== "boolean") throw bad(`${key} must be true or false.`);
+    return v;
+  };
+  const allAgencies = flag("allAgencies");
   let agencySuffixes = [];
   if (!allAgencies) {
     agencySuffixes = normalizeSuffixList(input.agencySuffixes);
@@ -91,11 +107,13 @@ function normalizeCreateInput(input = {}, agencies = agenciesStore.load()) {
     if (unknown.length) throw bad(`Unknown agency: ${unknown.join(", ")}`);
   }
 
-  const canCreateAgencies = input.canCreateAgencies === true || input.canCreateAgencies === "true";
-  if (canCreateAgencies && !allAgencies) {
+  const perms = Object.fromEntries(Object.keys(PERMISSION_FLAGS).map((k) => [k, flag(k)]));
+  if (perms.canCreateAgencies && !allAgencies) {
     throw bad("Only an All agencies token can create agencies.");
   }
-  const canCreateMutualAid = input.canCreateMutualAid === true || input.canCreateMutualAid === "true";
+  if (perms.canSetDefaultTemplate && !perms.canCreateTemplates) {
+    throw bad("Setting the default template needs Can create templates.");
+  }
 
   let expiresAt = null;
   const days = input.expiresInDays === "" || input.expiresInDays == null ? null : Number(input.expiresInDays);
@@ -104,30 +122,18 @@ function normalizeCreateInput(input = {}, agencies = agenciesStore.load()) {
     expiresAt = new Date(Date.now() + Math.round(days) * 86400000).toISOString();
   }
 
-  return { name, allAgencies, agencySuffixes, canCreateAgencies, canCreateMutualAid, expiresAt };
+  return { name, allAgencies, agencySuffixes, ...perms, expiresAt };
 }
 
 async function createToken(input, { createdBy = null } = {}) {
   const fields = normalizeCreateInput(input);
   const { id, token, tokenPrefix } = generateToken();
+  const flagKeys = Object.keys(PERMISSION_FLAGS);
+  const cols = ["id", "name", "token_hash", "token_prefix", "all_agencies", "agency_suffixes", ...flagKeys.map((k) => PERMISSION_FLAGS[k]), "created_by", "expires_at"];
+  const vals = [id, fields.name, hashToken(token), tokenPrefix, fields.allAgencies, fields.agencySuffixes, ...flagKeys.map((k) => fields[k]), createdBy, fields.expiresAt];
   const r = await db.query(
-    `INSERT INTO api_tokens
-       (id, name, token_hash, token_prefix, all_agencies, agency_suffixes,
-        can_create_agencies, can_create_mutual_aid, created_by, expires_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-     RETURNING *`,
-    [
-      id,
-      fields.name,
-      hashToken(token),
-      tokenPrefix,
-      fields.allAgencies,
-      fields.agencySuffixes,
-      fields.canCreateAgencies,
-      fields.canCreateMutualAid,
-      createdBy,
-      fields.expiresAt,
-    ]
+    `INSERT INTO api_tokens (${cols.join(", ")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(",")}) RETURNING *`,
+    vals
   );
   return { token, item: rowToPublic(r.rows[0]) };
 }
@@ -239,6 +245,7 @@ function buildAuthUserForToken(row, agencies = agenciesStore.load()) {
 }
 
 module.exports = {
+  PERMISSION_FLAGS,
   TOKEN_PREFIX,
   hashToken,
   generateToken,

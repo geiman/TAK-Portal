@@ -536,6 +536,13 @@ const ACTIONS = {
     validate: validateMutualAid,
     execute: executeMutualAid,
   },
+  create_group: {
+    perm: "page.groups",
+    flag: "canCreateGroups",
+    flagMessage: "This token cannot create groups. Create a token with Can create agency groups.",
+    validate: (body, authUser) => require("./apiGroupActions.service").validateGroup(body, authUser),
+    execute: (payload, plan, authUser, ctx) => require("./apiGroupActions.service").executeGroup(payload, plan, authUser, ctx),
+  },
 };
 
 module.exports = {

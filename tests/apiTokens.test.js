@@ -139,6 +139,25 @@ async function request(server, method, path, { token, body } = {}) {
   assert.deepStrictEqual(ok.agencySuffixes, ["rcso"]);
   assert.ok(ok.expiresAt && new Date(ok.expiresAt) > new Date());
   assert.strictEqual(apiTokens.normalizeCreateInput({ name: "x", allAgencies: true, expiresInDays: "" }).expiresAt, null);
+  // Flags take only real booleans; the string "false" must not read as true.
+  for (const k of ["allAgencies", "canCreateGroups", "canCreateTemplates", "canAssignGroups", "canCreateMutualAid"]) {
+    for (const v of ["false", "true", 1, "yes"]) {
+      assert.throws(() => apiTokens.normalizeCreateInput({ name: "x", allAgencies: true, [k]: v }), /must be true or false/, `${k}=${v}`);
+    }
+  }
+  const fresh = apiTokens.normalizeCreateInput({ name: "x", allAgencies: true });
+  for (const k of Object.keys(apiTokens.PERMISSION_FLAGS)) assert.strictEqual(fresh[k], false, `${k} defaults to false`);
+  assert.throws(
+    () => apiTokens.normalizeCreateInput({ name: "x", allAgencies: true, canSetDefaultTemplate: true }),
+    /needs Can create templates/
+  );
+  const withPerms = apiTokens.normalizeCreateInput({
+    name: "x", agencySuffixes: ["rcso"], canCreateGroups: true, canCreateTemplates: true, canSetDefaultTemplate: true, canAssignGroups: true,
+  });
+  assert.ok(withPerms.canCreateGroups && withPerms.canCreateTemplates && withPerms.canSetDefaultTemplate && withPerms.canAssignGroups);
+  const pub = apiTokens.rowToPublic(row({ can_create_groups: true }));
+  assert.strictEqual(pub.canCreateGroups, true);
+  assert.strictEqual(pub.canAssignGroups, false);
 
   // --- token identity: agency admin only for its scope, never global ---
   const scoped = apiTokens.buildAuthUserForToken(row());
@@ -624,6 +643,34 @@ async function request(server, method, path, { token, body } = {}) {
     assert.strictEqual(r.body[0].title, "Fair");
     assert.ok(!JSON.stringify(r.body).includes("secret!"));
     mutualAid.listForUserWithCertStatus = savedList;
+
+    // Groups: proposing needs Can create agency groups; reading doesn't.
+    activeRow = row();
+    r = await request(server, "POST", "/api/v1/groups/validate", { token: gen.token, body: { agency: "rcso", title: "Patrol" } });
+    assert.strictEqual(r.status, 403);
+    assert.match(r.body.error, /Can create agency groups/);
+    const groupsSvc = require("../services/groups.service");
+    const savedSearch = groupsSvc.searchGroupsForAuthUser;
+    let searchArgs = null;
+    groupsSvc.searchGroupsForAuthUser = async (u, o) => {
+      searchArgs = o;
+      return {
+        groups: [
+          { pk: "g1", name: "tak_RCSO Patrol", attributes: { created_type: "Agency", created_type_detail: "Riverbend County Sheriff's Office" } },
+          { pk: "g2", name: "tak_RCSO Command", attributes: { created_type: "Agency", created_type_detail: "Riverbend County Sheriff's Office", private: "yes" } },
+        ],
+        total: 2,
+        hasNext: false,
+      };
+    };
+    r = await request(server, "GET", "/api/v1/groups?pageSize=5000&includeMutualAid=1", { token: gen.token });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.strictEqual(searchArgs.pageSize, 100, "page size capped");
+    assert.strictEqual(searchArgs.includeMutualAid, false);
+    assert.deepStrictEqual(r.body.groups.map((g) => g.name), ["tak_RCSO Patrol"], "private group left out");
+    assert.ok(!("total" in r.body));
+    assert.ok("apiWritable" in r.body.groups[0]);
+    groupsSvc.searchGroupsForAuthUser = savedSearch;
 
     r = await request(server, "GET", "/api/v1/nope", { token: gen.token });
     assert.strictEqual(r.status, 404);

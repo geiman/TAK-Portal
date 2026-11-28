@@ -38,6 +38,12 @@ Oh My Pi talking to a model served by oMLX.
   edited. The LLM can't approve anything, even if an email tells it to.
 - **Optional permissions.** Creating agencies needs an All agencies token with
   *Can create agencies*. Creating mutual aid needs *Can create mutual aid*.
+  Creating groups needs *Can create agency groups*. These are off unless you
+  tick them, and a token sending anything but `true`/`false` for one is refused.
+- **Groups.** The API only makes plain Agency groups, named
+  `<agency abbreviation> <title>` (title in plain ASCII), for an active agency in the token's scope. It
+  can't make private, county, state, region or global groups, or a name the
+  portal treats as an admin, mutual aid or locked group.
 - **No passwords come back.** Mutual aid passwords stay in the portal. Open the
   Mutual Aid page for the packet and QR code.
 - **Audited.** Approvals and rejections are logged with your name. Every create
@@ -57,8 +63,9 @@ Oh My Pi talking to a model served by oMLX.
 ## 1. Deploy
 
 Update the portal as usual. Migrations `011_api_tokens.sql` to
-`013_api_requests.sql` run automatically at startup. They create the
-`api_tokens` and `api_requests` tables and two indexes on `users`. You don't need any new settings or
+`014_api_token_permissions.sql` run automatically at startup. They create the
+`api_tokens` and `api_requests` tables, two indexes on `users`, and the token
+permission columns (all off for existing tokens). You don't need any new settings or
 `.env` values.
 
 ## 2. Route `/api/v1` around Authentik in Caddy
@@ -106,7 +113,7 @@ Go to Server Settings, then API Tokens, and create a token:
 
 - Give it a name you'll recognise in the Audit Log, for example "Mac mini, local LLM".
 - Scope it to the agencies you create users for, or to All agencies.
-- Tick *Can create agencies* or *Can create mutual aid* only if you want the agent to do that.
+- Tick *Can create agencies*, *Can create mutual aid* or *Can create agency groups* only if you want the agent to do that.
 - Set an expiration (the default is 90 days).
 
 Copy the token. It is shown only once.
@@ -196,6 +203,8 @@ All requests use `Authorization: Bearer tpk_...` and send and receive JSON.
 | `GET /api/v1/users/search` | `?q=&agencySuffix=&page=&pageSize=` | Same search as the Users page |
 | `POST /api/v1/users/validate` | `{ "users": [ ... ] }` or one user object | Up to 200 per request. Proposes the rows that pass |
 | `POST /api/v1/agencies/validate` | agency object | Needs *Can create agencies*. Only the agency fields below are used |
+| `GET /api/v1/groups` | `?q=&scope=&page=&pageSize=` (max 100) | Groups the token can see, each with `apiWritable` and `protected`. Private and mutual aid groups are left out, so pages can be short; follow `hasNext` |
+| `POST /api/v1/groups/validate` | `{ agency or agencySuffix, title, description? }` | Needs *Can create agency groups*. Proposes the group `<abbreviation> <title>` |
 | `GET /api/v1/mutual-aid` | | Passwords and enrollment QR data removed |
 | `POST /api/v1/mutual-aid/validate` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |
 | `GET /api/v1/requests/:id` | | Status, preview and result of the token's own request |

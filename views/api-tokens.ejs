@@ -53,6 +53,10 @@
         <label><input type="checkbox" id="apitAll" /> All agencies (including agencies added later)</label>
         <label><input type="checkbox" id="apitAgencies" disabled /> Can create agencies (All agencies only)</label>
         <label><input type="checkbox" id="apitMutualAid" /> Can create mutual aid</label>
+        <label><input type="checkbox" id="apitGroups" /> Can create agency groups</label>
+        <label><input type="checkbox" id="apitTemplates" /> Can create templates</label>
+        <label><input type="checkbox" id="apitDefaultTpl" disabled /> Can set an agency's default template (needs Can create templates)</label>
+        <label><input type="checkbox" id="apitAssign" /> Can add users to groups in bulk</label>
       </div>
 
       <div id="apitAgencyPick">
@@ -107,8 +111,11 @@
     $("apitAgencyPick").style.display = all ? "none" : "";
     $("apitAgencies").disabled = !all;
     if (!all) $("apitAgencies").checked = false;
+    $("apitDefaultTpl").disabled = !$("apitTemplates").checked;
+    if (!$("apitTemplates").checked) $("apitDefaultTpl").checked = false;
   }
   $("apitAll").addEventListener("change", syncScopeUi);
+  $("apitTemplates").addEventListener("change", syncScopeUi);
   syncScopeUi();
 
   async function api(path, opts) {
@@ -123,7 +130,14 @@
       const { items } = await api("/api/settings/api-tokens");
       const rows = (items || []).map((t) => {
         const scope = t.allAgencies ? "All agencies" : (t.agencySuffixes || []).map((s) => esc(agencyNames[s] || s)).join(", ");
-        const can = ["users"].concat(t.canCreateAgencies ? ["agencies"] : [], t.canCreateMutualAid ? ["mutual aid"] : []).join(", ");
+        const can = ["users"].concat(
+          t.canCreateAgencies ? ["agencies"] : [],
+          t.canCreateMutualAid ? ["mutual aid"] : [],
+          t.canCreateGroups ? ["groups"] : [],
+          t.canCreateTemplates ? ["templates"] : [],
+          t.canSetDefaultTemplate ? ["default template"] : [],
+          t.canAssignGroups ? ["bulk add"] : []
+        ).join(", ");
         const action = t.status === "active"
           ? '<button type="button" class="btn danger apitRevoke" data-id="' + esc(t.id) + '" data-name="' + esc(t.name) + '">Revoke</button>'
           : "";
@@ -157,6 +171,10 @@
         agencySuffixes: all ? [] : Array.from(document.querySelectorAll(".apitAgencyChk:checked")).map((x) => x.value),
         canCreateAgencies: all && $("apitAgencies").checked,
         canCreateMutualAid: $("apitMutualAid").checked,
+        canCreateGroups: $("apitGroups").checked,
+        canCreateTemplates: $("apitTemplates").checked,
+        canSetDefaultTemplate: $("apitTemplates").checked && $("apitDefaultTpl").checked,
+        canAssignGroups: $("apitAssign").checked,
       };
       const out = await api("/api/settings/api-tokens", { method: "POST", body: JSON.stringify(body) });
       $("apitNewToken").textContent = out.token;

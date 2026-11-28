@@ -189,6 +189,60 @@ async function run() {
   const outbox = await db.query("SELECT 1 FROM authentik_outbox WHERE username = '6001rcso'");
   assert.strictEqual(outbox.rows.length, 0, "no Authentik sync queued");
 
+  // Two approved "create group" requests for the same name at once: the name
+  // lock inside createGroup lets exactly one through.
+  {
+    const outbox = require("../services/authentikOutbox.service");
+    const realWait = outbox.waitForOutbox;
+    outbox.waitForOutbox = async () => {};
+    const { executeGroup } = require("../services/apiGroupActions.service");
+    const authUser = { username: "api-token:t", displayName: "t", apiToken: { name: "t" } };
+    const plan = {
+      group: {
+        name: "tak_RCSO Race",
+        agencySuffix: "rcso",
+        agencyName: "Riverbend County Sheriff's Office",
+        attributes: { private: "no", created_type: "Agency", created_type_detail: "Riverbend County Sheriff's Office" },
+      },
+    };
+    const groupsSvc = require("../services/groups.service");
+    // API and UI-style creates (no hooks), with different case and spacing.
+    const results = await Promise.allSettled([
+      ...Array.from({ length: 3 }, (_, i) => executeGroup({}, plan, authUser, { request: {}, requestId: `r${i}`, approvedBy: "matt" })),
+      groupsSvc.createGroup("tak_rcso   race", { attributes: {} }),
+      groupsSvc.createGroup("RCSO Race", { attributes: {} }),
+    ]);
+    assert.strictEqual(results.filter((x) => x.status === "fulfilled").length, 1, JSON.stringify(results.map((x) => x.reason?.message)));
+    assert.ok(results.filter((x) => x.status === "rejected").every((x) => /already exists/.test(x.reason.message)));
+    const rows = await db.query("SELECT count(*)::int AS n FROM groups WHERE regexp_replace(lower(name), '\\s+', ' ', 'g') IN ('tak_rcso race', 'rcso race')");
+    assert.strictEqual(rows.rows[0].n, 1);
+    const audits = await db.query("SELECT count(*)::int AS n FROM audit_events WHERE action = 'CREATE_GROUP' AND details->>'name' = 'tak_RCSO Race'");
+    // Renames take the same lock: renaming another group onto "RCSO Race"
+    // (any spacing/case) is refused; a group keeping its own name is fine.
+    const other = await groupsSvc.createGroup("tak_RCSO Other", { attributes: {} });
+    await assert.rejects(groupsSvc.renameGroup(other.uuid, "rcso  RACE"), (e) => e.code === "GROUP_EXISTS");
+    await assert.rejects(groupsSvc.patchGroupNameAndCn(other.uuid, "tak_RCSO race"), (e) => e.code === "GROUP_EXISTS");
+    const self = await groupsSvc.renameGroup(other.uuid, "tak_RCSO  other", { description: "same name, new spacing" });
+    assert.ok(self, "renaming a group to its own name (different spacing) is allowed");
+    // A create and a rename racing for the same new name: exactly one wins.
+    const mover = await groupsSvc.createGroup("tak_RCSO Mover", { attributes: {} });
+    const race2 = await Promise.allSettled([
+      groupsSvc.createGroup("tak_RCSO Target", { attributes: {} }),
+      groupsSvc.renameGroup(mover.uuid, "rcso target"),
+    ]);
+    assert.strictEqual(race2.filter((x) => x.status === "fulfilled").length, 1, JSON.stringify(race2.map((x) => x.reason?.message)));
+    const targets = await db.query("SELECT count(*)::int AS n FROM groups WHERE regexp_replace(lower(name), '^tak_', '') = 'rcso target'");
+    assert.strictEqual(targets.rows[0].n, 1);
+    // The preflight report groups names the same way.
+    await db.query("INSERT INTO groups (name, attributes, sync_status) VALUES ('rcso   mover2', '{}'::jsonb, 'synced'), ('tak_RCSO Mover2', '{}'::jsonb, 'synced')");
+    const { findDuplicates } = require("../services/templateGroupReport.service");
+    const dups = await findDuplicates();
+    assert.ok(dups.groupNames.some((d) => d.name === "rcso mover2" && d.groupIds.length === 2), JSON.stringify(dups.groupNames));
+    const apiWon = results.slice(0, 3).some((x) => x.status === "fulfilled");
+    assert.strictEqual(audits.rows[0].n, apiWon ? 1 : 0, "an audit event only if the API's create was the one made");
+    outbox.waitForOutbox = realWait;
+  }
+
   // The token API's last group check re-reads groups with a share lock, so a
   // concurrent change to the group (made private) waits for the create.
   const g = await directoryRepo.insertLocalGroup({ name: "tak_RCSO Main", attributes: { created_type: "Agency" } });

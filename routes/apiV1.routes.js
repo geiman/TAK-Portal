@@ -153,6 +153,34 @@ router.get("/users/search", requirePerm("page.users"), (req, res, next) => {
   return usersRoutes(req, res, next);
 });
 
+// Groups the token can see, with whether the API may write to each one.
+router.get("/groups", requirePerm("page.groups"), async (req, res) => {
+  try {
+    const groupsSvc = require("../services/groups.service");
+    const { publicGroup, isListable } = require("../services/apiGroupActions.service");
+    const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 50, 1), 100);
+    const page = Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), 1000);
+    const out = await groupsSvc.searchGroupsForAuthUser(req.authentikUser, {
+      q: String(req.query.q || "").slice(0, 100),
+      scope: String(req.query.scope || "all"),
+      page,
+      pageSize,
+      includeMutualAid: false,
+    });
+    const agencies = agenciesStore.load();
+    // Private and mutual aid groups are removed from each page, so a page can
+    // hold fewer than pageSize groups and no total is given; follow hasNext.
+    return res.json({
+      groups: (out.groups || []).filter((g) => isListable(g, agencies)).map((g) => publicGroup(g, req.authentikUser, agencies)),
+      page: Number(out.page || page),
+      pageSize,
+      hasNext: !!out.hasNext,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: errMessage(err) });
+  }
+});
+
 router.get("/mutual-aid", requirePerm("page.mutual_aid"), async (req, res) => {
   try {
     const items = await mutualAid.listForUserWithCertStatus(req.authentikUser);
@@ -217,6 +245,7 @@ router.post("/agencies/validate", propose("create_agency"));
 router.post("/agencies", needsApproval("/agencies/validate"));
 router.post("/mutual-aid/validate", propose("create_mutual_aid"));
 router.post("/mutual-aid", needsApproval("/mutual-aid/validate"));
+router.post("/groups/validate", propose("create_group"));
 
 // ---------------------------------------------------------------------------
 // Requests: status and execute

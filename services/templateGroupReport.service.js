@@ -117,7 +117,9 @@ async function findDuplicates({ query = db.query } = {}) {
       GROUP BY 1 HAVING count(*) > 1 ORDER BY 1 LIMIT ${DUPLICATE_LIMIT + 1}`
   );
   const groupNames = await query(
-    `SELECT lower(btrim(name)) AS key, array_agg(COALESCE(authentik_pk::text, id::text) ORDER BY COALESCE(authentik_pk::text, id::text)) AS group_ids
+    // Same comparison the portal uses when it creates or renames a group:
+    // case, spacing and the tak_ prefix don't make names different.
+    `SELECT regexp_replace(regexp_replace(lower(btrim(name)), '\\s+', ' ', 'g'), '^tak_', '') AS key, array_agg(COALESCE(authentik_pk::text, id::text) ORDER BY COALESCE(authentik_pk::text, id::text)) AS group_ids
        FROM groups
       WHERE pending_delete = false
       GROUP BY 1 HAVING count(*) > 1 ORDER BY 1 LIMIT ${DUPLICATE_LIMIT + 1}`
