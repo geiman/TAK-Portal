@@ -67,6 +67,15 @@ db.query = async (sql, params) => {
 };
 const directoryRepo = require("../services/directoryRepo.service");
 directoryRepo.rowToGroup = (r) => r._g;
+// Execute share-locks the approved groups by ID inside a transaction.
+const shareLocked = [];
+const TX = { query: async () => ({ rows: [] }) };
+db.withTransaction = async (fn) => fn(TX);
+directoryRepo.getGroupsByPksForShare = async (ids, client) => {
+  assert.strictEqual(client, TX, "share locks taken in the transaction");
+  shareLocked.push(...ids);
+  return GROUPS.filter((g) => ids.includes(g.pk)).map((g) => JSON.parse(JSON.stringify(g)));
+};
 
 const token = (perms = {}) =>
   apiTokens.buildAuthUserForToken(
@@ -127,6 +136,34 @@ const { validate, execute } = ACTIONS.create_template;
   assert.strictEqual(JSON.stringify(orig), before, "the live cache isn't mutated in place");
   assert.deepStrictEqual(saved.map((t) => [t.name, t.isDefault]), [["Patrol", false], ["New Default", true]]);
   assert.deepStrictEqual(events, ["API_CREATE_TEMPLATE_STARTED", "CREATE_TEMPLATE", "API_CREATE_TEMPLATE_COMPLETED"]);
+  assert.deepStrictEqual(shareLocked, ["g2"], "approved groups re-read under share locks");
+
+  // A group made private, renamed, or given to another agency after approval
+  // (after the digest check): refused, nothing saved.
+  {
+    const savedBefore = saved;
+    const vg = await validate({ agency: "rcso", name: "Late Change", groups: ["RCSO Night", "RCSO Patrol"] }, u);
+    const g2 = GROUPS.find((g) => g.pk === "g2");
+    const keep = JSON.stringify(g2);
+    for (const [change, re] of [
+      [() => (g2.attributes.private = "yes"), /can no longer be put in a template/],
+      [() => (g2.name = "tak_RCSO Nights Renamed"), /renamed or removed/],
+      [() => (g2.attributes.created_type_detail = "Other Town Police"), /changed owner/],
+      [() => (GROUPS.find((g) => g.pk === "g1").pk = "gone"), /renamed or removed/],
+    ]) {
+      change();
+      const n = TEMPLATES.length;
+      saved = null;
+      await assert.rejects(execute(vg.payload, vg.plan, u, ctx), (e) => e.statusCode === 409 && re.test(e.message) && /Nothing was created/.test(e.message));
+      assert.strictEqual(saved, null);
+      assert.strictEqual(TEMPLATES.length, n);
+      Object.assign(g2, JSON.parse(keep));
+      g2.attributes = JSON.parse(keep).attributes;
+      const g1 = GROUPS.find((g) => g.pk === "gone");
+      if (g1) g1.pk = "g1";
+    }
+    saved = savedBefore;
+  }
 
   // The default changed after approval: refused, nothing saved.
   TEMPLATES = saved;
@@ -147,6 +184,21 @@ const { validate, execute } = ACTIONS.create_template;
   durableFails = 1;
   await assert.rejects(execute(vd3.payload, vd3.plan, ud, ctx), (e) => e.statusCode === 500 && /Nothing was created/.test(e.message));
   assert.deepStrictEqual(saved.map((t) => [t.name, t.isDefault]), [["Patrol", true]]);
+  // The save succeeds but the locking transaction's COMMIT fails: still undone,
+  // and the raw database error isn't in the message.
+  {
+    TEMPLATES = [{ name: "Patrol", agencySuffix: "rcso", groups: [], isDefault: true }];
+    const vc = await validate({ agency: "rcso", name: "Commit Fails", groups: ["RCSO Night"], isDefault: true }, ud);
+    const realTx = db.withTransaction;
+    db.withTransaction = async (fn) => {
+      await fn(TX);
+      throw new Error("COMMIT failed: connection terminated");
+    };
+    await assert.rejects(execute(vc.payload, vc.plan, ud, ctx), (e) =>
+      e.statusCode === 500 && /Nothing was created/.test(e.message) && !/COMMIT/.test(e.message) && /COMMIT/.test(e.adminDetail));
+    db.withTransaction = realTx;
+    assert.deepStrictEqual(TEMPLATES.map((t) => [t.name, t.isDefault]), [["Patrol", true]]);
+  }
   // If someone set another default while the save was failing, the undo
   // doesn't hand the old one back (no two defaults).
   TEMPLATES = [{ name: "Patrol", agencySuffix: "rcso", groups: [], isDefault: true }];

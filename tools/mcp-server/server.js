@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // TAK Portal MCP server (stdio). Lets a local AI agent read user requests from
-// emails/spreadsheets and create TAK Portal users, agencies and mutual aid
-// through the portal's token API. Configure with:
+// emails/spreadsheets and propose TAK Portal users, agencies, mutual aid,
+// groups, templates and bulk group adds through the portal's token API. A
+// person approves each proposal in the portal before it can run. Configure with:
 //   TAK_PORTAL_URL    e.g. https://takportal.example.org
 //   TAK_PORTAL_TOKEN  a token from Server Settings > API Tokens (tpk_...)
 //   TAK_PORTAL_FILES_DIR  folder read_spreadsheet may read from (e.g. where
@@ -181,7 +182,7 @@ export function buildServer(portal) {
     "list_groups",
     {
       title: "List groups",
-      description: "List groups this token can see. Each has apiWritable (the API may create templates with it or add members to it) and protected. Private and mutual aid groups are not listed. Pages can be short; follow hasNext.",
+      description: "List groups this token can see. Each has apiWritable (the API may add members to it) and protected. Template use is separate: request_template accepts an apiWritable group, or a shared group (county, state, region) that the agency's existing templates already use; request_template reports any group it can't use. Private and mutual aid groups are not listed. Pages can be short; follow hasNext.",
       inputSchema: {
         query: z.string().max(100).optional().describe("Search text."),
         page: z.number().int().min(1).max(1000).optional(),

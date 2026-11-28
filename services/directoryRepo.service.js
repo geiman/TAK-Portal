@@ -290,26 +290,29 @@ async function getUsersByCallsignKeys(callsigns) {
   return byKey;
 }
 
-async function getUserById(id) {
+// Pass the transaction client when called inside one, so a writer holding a
+// pooled client never waits on the pool for a second (pool exhaustion).
+async function getUserById(id, client = null) {
   const raw = String(id || "").trim();
   if (!raw) return null;
+  const q = client || db;
   let r;
   if (isUuid(raw)) {
-    r = await db.query(
+    r = await q.query(
       `SELECT * FROM users WHERE id = $1::uuid OR authentik_pk = $2 LIMIT 1`,
       [raw, raw]
     );
   } else if (/^\d+$/.test(raw)) {
-    r = await db.query(`SELECT * FROM users WHERE authentik_pk = $1 LIMIT 1`, [raw]);
+    r = await q.query(`SELECT * FROM users WHERE authentik_pk = $1 LIMIT 1`, [raw]);
   } else {
-    r = await db.query(
+    r = await q.query(
       `SELECT * FROM users WHERE lower(username) = lower($1) LIMIT 1`,
       [raw]
     );
   }
   if (!r.rows[0]) return null;
   const user = rowToUser(r.rows[0]);
-  await attachGroups([user]);
+  await attachGroups([user], client);
   return user;
 }
 
@@ -908,7 +911,7 @@ async function setUserMembershipsTx(userUuid, groupIds, q) {
 }
 
 async function updateLocalGroup(id, patch, client) {
-  const existing = await getGroupById(id);
+  const existing = await getGroupById(id, client);
   if (!existing) return null;
   const q = client || db;
   const nextAttrs = patch.attributes ? patch.attributes : existing.attributes || {};
@@ -1020,7 +1023,7 @@ async function removeLocalMembersTx(groupId, userIds, q) {
 }
 
 async function updateLocalUser(id, patch, client) {
-  const existing = await getUserById(id);
+  const existing = await getUserById(id, client);
   if (!existing) return null;
   const q = client || db;
   const attrs = { ...(existing.attributes || {}), ...(patch.attributes || {}) };
@@ -1063,12 +1066,12 @@ async function updateLocalUser(id, patch, client) {
     ]
   );
   const user = rowToUser(r.rows[0]);
-  await attachGroups([user]);
+  await attachGroups([user], client);
   return user;
 }
 
 async function deleteLocalUser(id, client) {
-  const existing = await getUserById(id);
+  const existing = await getUserById(id, client);
   if (!existing) return;
   const q = client || db;
   await q.query("DELETE FROM users WHERE id = $1", [existing.uuid || existing.id]);

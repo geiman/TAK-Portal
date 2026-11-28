@@ -25,18 +25,11 @@ const mutualAid = require("../services/mutualAid.service");
 const permsSvc = require("../services/permissions.service");
 const apiRequests = require("../services/apiRequests.service");
 const apiActions = require("../services/apiActions.service");
-const { toSafeApiError } = require("../services/apiErrorPayload.service");
+const { publicApiMessage, adminErrorDetail } = require("../services/apiPublicError");
 const usersRoutes = require("./users.routes");
 
 function errMessage(err) {
-  try {
-    const safe = toSafeApiError(err);
-    if (typeof safe === "string") return safe;
-    if (safe && typeof safe.message === "string") return safe.message;
-  } catch (_) {
-    /* fall through */
-  }
-  return String(err?.message || err || "Request failed");
+  return publicApiMessage(err);
 }
 
 function requestInfo(req) {
@@ -116,8 +109,23 @@ router.get("/me", (req, res) => {
   const u = req.authentikUser;
   const agencies = agenciesStore.load();
   const allowed = new Set(u.allowedAgencySuffixes || []);
+  const t = u.apiToken || {};
+  // Only what the token needs about itself: not who made it or where it was last used.
   res.json({
-    token: u.apiToken,
+    token: {
+      id: t.id,
+      name: t.name,
+      allAgencies: !!t.allAgencies,
+      expiresAt: t.expiresAt || null,
+      permissions: {
+        canCreateAgencies: !!t.canCreateAgencies,
+        canCreateMutualAid: !!t.canCreateMutualAid,
+        canCreateGroups: !!t.canCreateGroups,
+        canCreateTemplates: !!t.canCreateTemplates,
+        canSetDefaultTemplate: !!t.canSetDefaultTemplate,
+        canAssignGroups: !!t.canAssignGroups,
+      },
+    },
     actingAs: u.displayName,
     agencies: agencies
       .filter((a) => allowed.has(accessSvc.normalizeSuffix(a?.suffix)))
@@ -318,30 +326,34 @@ router.post("/requests/:id/execute", async (req, res) => {
       await apiRequests.finish(claimed.id, { ok: false, error: msg, result: { preview: v.preview } });
       return res.status(409).json({ error: msg, preview: v.preview });
     }
-    const result = await def.execute(claimed.payload, v.plan, authUser, {
+    let result = await def.execute(claimed.payload, v.plan, authUser, {
       request: requestInfo(req),
       requestId: claimed.id,
       approvedBy: claimed.decided_by,
       // Heartbeat between steps; false means an admin marked it failed, so stop.
       stillRunning: () => apiRequests.heartbeat(claimed.id).catch(() => false),
     });
+    // Per-row raw errors are for reviewers only.
+    const { adminErrors, ...publicResult } = result || {};
+    result = publicResult;
     // A batch where no row was created is a failure, not "done".
     const ok = !result?.nothingDone;
     await apiRequests.finish(claimed.id, {
       ok,
       result,
       error: ok ? null : "No rows were created; see the result for each row's reason.",
+      errorDetail: adminErrors?.length ? adminErrors.join("\n") : null,
     });
     // Re-read: if an admin marked it failed meanwhile, finish() didn't apply.
     const latest = await apiRequests.getRequest(claimed.id).catch(() => null);
     return res.json({ ...apiRequests.toTokenView(latest || claimed), result });
   } catch (err) {
-    let msg = errMessage(err);
+    let msg = publicApiMessage(err, { strict: true });
     // Agency and mutual aid creation span several systems and aren't atomic.
     if (claimed.action !== "create_users") {
       msg += " Some parts may already exist (for example groups); check the Agencies, Mutual Aid and Groups pages before trying again.";
     }
-    await apiRequests.finish(claimed.id, { ok: false, error: msg }).catch(() => {});
+    await apiRequests.finish(claimed.id, { ok: false, error: msg, errorDetail: adminErrorDetail(err) }).catch(() => {});
     return res.status(err.statusCode || 400).json({ error: msg });
   } finally {
     clearInterval(beat);

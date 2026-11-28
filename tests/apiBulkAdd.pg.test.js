@@ -253,6 +253,50 @@ async function run() {
     const gone = await db.query("SELECT count(*)::int AS n FROM groups WHERE id = $1", [doomed]);
     assert.strictEqual(gone.rows[0].n, 0);
   }
+
+  // Bulk add against a group being deleted: the delete holds a member's lock
+  // (that user joined after approval) and then deletes the row. Bulk add must
+  // not hold the group row while waiting for that user, or the two deadlock.
+  {
+    const doomed2 = await group("tak_RCSO Doomed Two", own);
+    const g1 = await user("8rcso", "rcso");
+    await member(g1, patrol);
+    const v2 = await validate({ group: doomed2, usernames: ["8rcso"] }, authUser);
+    await member(g1, doomed2);
+    const del = await db.getPool().connect();
+    try {
+      await del.query("BEGIN");
+      await directoryRepo.lockUsersForMembershipChange([String(g1)], del);
+      const run = execute(v2.payload, v2.plan, authUser, ctx);
+      run.catch(() => {});
+      await new Promise((r) => setTimeout(r, 300));
+      await del.query("DELETE FROM groups WHERE id = $1", [doomed2]);
+      await del.query("COMMIT");
+      await assert.rejects(run, (e) => e.statusCode === 409 && /Nobody was added/.test(e.message));
+    } finally {
+      del.release();
+    }
+  }
+
+  // Writers inside a transaction use its client only: with every other pooled
+  // client busy, updating a user and a group still finishes instead of
+  // waiting on the pool for a second client.
+  {
+    const pool = db.getPool();
+    const held = [];
+    try {
+      while (held.length < pool.options.max - 1) held.push(await pool.connect());
+      const work = db.withTransaction(async (c) => {
+        await directoryRepo.updateLocalUser(String(e), { name: "Five" }, c);
+        await directoryRepo.updateLocalGroup(String(target), { name: "tak_RCSO Night" }, c);
+        await directoryRepo.deleteLocalUser(String(f), c);
+      });
+      const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("writer waited on the pool")), 3000));
+      await Promise.race([work, timeout]);
+    } finally {
+      for (const h of held) h.release();
+    }
+  }
 }
 
 (async () => {

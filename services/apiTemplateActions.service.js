@@ -15,6 +15,7 @@ const auditSvc = require("./auditLog.service");
 const auditDetails = require("./auditDetails.service");
 const { ALLOWED_ATAK_ROLES } = require("./preferencePackage.service");
 const db = require("./db");
+const directoryRepo = require("./directoryRepo.service");
 
 const MAX_NAME = 64;
 const MAX_GROUPS = 30;
@@ -25,9 +26,7 @@ const RESERVED_NAMES = new Set(["manual group selection"]);
 const FIELDS = new Set(["agency", "agencySuffix", "name", "groups", "role", "isDefault"]);
 
 function fail(message, statusCode = 400) {
-  const e = new Error(message);
-  e.statusCode = statusCode;
-  return e;
+  return require("./apiPublicError").publicError(message, statusCode);
 }
 
 const norm = (s) => String(s || "").trim().toLowerCase();
@@ -214,6 +213,27 @@ function stillMatches(list, plan) {
   return null;
 }
 
+// The approved groups as they are now, under share locks: every one still
+// there with the approved name, not protected, and not owned by an agency
+// outside the token's scope.
+function approvedGroupsProblem(t, rows, authUser) {
+  const agencies = agenciesStore.load();
+  const ids = Array.isArray(t.approvedGroupIds) ? t.approvedGroupIds : [];
+  for (let i = 0; i < ids.length; i++) {
+    const g = rows.find((r) => String(r.pk) === String(ids[i]) || String(r.uuid || r.id) === String(ids[i]));
+    if (!g || groupsSvc.groupNameKey(g.name) !== groupsSvc.groupNameKey(t.groups[i])) {
+      return `Group "${t.groups[i]}" was renamed or removed since the request was approved.`;
+    }
+    const c = groupPolicy.classifyProtectedGroup(g, { agencies });
+    if (c.protected) return `Group "${g.name}" can no longer be put in a template through the API (${c.reasons.join(", ")}).`;
+    const owners = groupPolicy.groupOwners(g, agencies);
+    if (owners.length > 1 || (owners.length === 1 && !accessSvc.isSuffixAllowed(authUser, owners[0].suffix))) {
+      return `Group "${g.name}" changed owner since the request was approved.`;
+    }
+  }
+  return null;
+}
+
 // The database write failed: take this template back out of the current
 // list and give the agency its old default back unless someone has set one
 // since. The template is found by the request ID it carries, so a rename in
@@ -254,27 +274,48 @@ async function executeTemplate(_payload, plan, authUser, ctx) {
     isDefault: t.isDefault,
   });
   return apiActions.withRunAudit(base, async () => {
-    // Nothing awaits between the check and the save below, and every other
-    // template writer also loads and saves without awaiting in between, so
-    // no change is lost. The list is copied first: load() returns the live
-    // cache.
-    const list = JSON.parse(JSON.stringify(templatesStore.load()));
-    const problem = stillMatches(list, plan);
-    if (problem) throw fail(`${problem} Nothing was created.`, 409);
-    if (t.isDefault) {
-      for (const x of list) if (norm(x?.agencySuffix) === t.agencySuffix) x.isDefault = false;
-    }
-    list.push({ ...t, apiRequestId: ctx.requestId });
+    // Share-lock the approved groups and re-check them, so a group made
+    // private, admin or another agency's after approval is refused, and
+    // can't change until the template is in the list. The template enters
+    // the list (saveDurable updates the cache at once) while the locks are
+    // held; the database write is awaited after commit so this transaction
+    // never waits on the pool for the persist connection.
+    let persist = null;
     try {
-      await templatesStore.saveDurable(list);
+      await db.withTransaction(async (c) => {
+        const rows = await directoryRepo.getGroupsByPksForShare(t.approvedGroupIds, c);
+        const problem = approvedGroupsProblem(t, rows, authUser) || null;
+        if (problem) throw fail(`${problem} Nothing was created.`, 409);
+        // Nothing awaits between the check and the save below, and every other
+        // template writer also loads and saves without awaiting in between, so
+        // no change is lost. The list is copied first: load() returns the live
+        // cache.
+        const list = JSON.parse(JSON.stringify(templatesStore.load()));
+        const listProblem = stillMatches(list, plan);
+        if (listProblem) throw fail(`${listProblem} Nothing was created.`, 409);
+        if (t.isDefault) {
+          for (const x of list) if (norm(x?.agencySuffix) === t.agencySuffix) x.isDefault = false;
+        }
+        list.push({ ...t, apiRequestId: ctx.requestId });
+        persist = templatesStore.saveDurable(list);
+        persist.catch(() => {}); // awaited below; don't let it reject unobserved meanwhile
+      });
+      await persist;
     } catch (err) {
+      // Failed before the save started (a check, or the locks): nothing to undo.
+      if (!persist) throw err;
+      // The save started, then it or the commit failed: let it settle, then
+      // take the template back out.
+      await persist.catch(() => {});
       const notes = await undoTemplate(t, ctx.requestId, plan.replacesDefault);
-      throw fail(
+      const e = fail(
         notes.length
-          ? `The template could not be saved (${err?.message || err}). Check the Templates page: ${notes.join("; ")}.`
-          : `The template could not be saved (${err?.message || err}). Nothing was created.`,
+          ? `The template could not be saved. Check the Templates page: ${notes.join("; ")}.`
+          : "The template could not be saved. Nothing was created.",
         500
       );
+      e.adminDetail = String(err?.message || err);
+      throw e;
     }
     agenciesStore.syncAutoApproveForAgencySuffix(t.agencySuffix);
     auditSvc.logEvent({

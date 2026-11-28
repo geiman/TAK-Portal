@@ -24,9 +24,7 @@ const INTEGRATION_PREFIX = "nodered-";
 const FIELDS = new Set(["group", "fromGroups", "fromAgencies", "usernames"]);
 
 function fail(message, statusCode = 400) {
-  const e = new Error(message);
-  e.statusCode = statusCode;
-  return e;
+  return require("./apiPublicError").publicError(message, statusCode);
 }
 
 const norm = (s) => String(s || "").trim().toLowerCase();
@@ -262,21 +260,23 @@ async function executeBulkAdd(_payload, plan, authUser, ctx) {
   const targetId = plan.target.id;
   await groupsSvc.bulkAddUsersToGroup(targetId, plan.userIds, {
     // Inside the write transaction: serialize member changes to this group,
-    // share-lock it and re-check it, then re-check every approved user.
+    // lock the approved users, share-lock the group and re-check both.
     beforeWrite: async (c) => {
       const q = c.query.bind(c);
       // Wait at most 15s for any lock below rather than holding a request open.
       await q("SET LOCAL lock_timeout = '15s'");
       await q("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`group-members:${targetId}`]);
+      // Users before the group row: every membership writer locks its users
+      // first (directoryRepo lockUsersForMembershipChange), and group delete
+      // locks the members before deleting the row. Taking the group first
+      // would deadlock with a delete. Once these locks are held nobody else
+      // can change these users' memberships until this commits, so the
+      // re-check below reads their final memberships.
+      await directoryRepo.lockUsersForMembershipChange(plan.userIds, c);
       const [g] = await directoryRepo.getGroupsByPksForShare([targetId], c);
       if (!g || !groupPolicy.isApiWritableGroup(g, authUser, { agencies })) {
         throw fail(`"${plan.target.name}" can no longer be changed through the API. Nobody was added.`, 409);
       }
-      // Every membership writer locks its users first (directoryRepo
-      // lockUsersForMembershipChange), so once these locks are held nobody
-      // else can change these users' memberships until this commits, and the
-      // re-check below reads their final memberships.
-      await directoryRepo.lockUsersForMembershipChange(plan.userIds, c);
       const users = await loadUsers(plan.userIds, q);
       const { eligible, skipped } = resolveEligibleBulkUsers(users, {
         authUser, agencies, targetId, onlyAgencies: plan.source.fromAgencies || null, ...checkers(),

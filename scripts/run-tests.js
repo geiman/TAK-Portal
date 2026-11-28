@@ -66,6 +66,7 @@ const TEST_FILES = [
   "activeUserGate.test.js",
   "appVersion.test.js",
   "apiTokens.test.js",
+  "apiPublicError.test.js",
   "apiPathGuard.test.js",
   "groupPolicy.test.js",
   "userCreateLocks.test.js",

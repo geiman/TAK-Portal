@@ -132,6 +132,8 @@ async function run() {
   const marked = await reqs.markStuckFailed(r6.id, { by: "matt" });
   assert.strictEqual(marked.status, "failed");
   assert.match(marked.error, /Some changes may have been made/);
+  assert.ok(!reqs.toTokenView(marked).error.includes("matt"), "token view doesn't name the admin");
+  assert.match(reqs.toReviewView(marked).errorDetail, /matt/);
   assert.strictEqual(await reqs.claimForExecute(r6.id, "tok_b"), null);
   assert.strictEqual(await reqs.heartbeat(r6.id), false, "a run marked failed learns it should stop");
   assert.strictEqual(await reqs.finish(r6.id, { ok: true }), null, "and can't overwrite the failed state");

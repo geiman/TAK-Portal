@@ -121,8 +121,10 @@
       // Everything that will run, unabridged, so nothing executed is hidden by the summary above.
       const exact = '<details style="margin-top:8px;"><summary>Show exact plan</summary><pre style="white-space:pre-wrap; word-break:break-word;">' +
         esc(JSON.stringify(it.plan, null, 2)) + "</pre></details>";
-      const outcome = it.error ? '<div class="apir-bad">' + esc(it.error) + "</div>" :
-        it.result ? '<div class="apir-hint">Result: ' + esc(JSON.stringify(it.result).slice(0, 400)) + "</div>" : "";
+      const detail = it.errorDetail ? '<details><summary>Error detail (admins only)</summary><pre style="white-space:pre-wrap; word-break:break-word;">' +
+        esc(it.errorDetail) + "</pre></details>" : "";
+      const outcome = (it.error ? '<div class="apir-bad">' + esc(it.error) + "</div>" :
+        it.result ? '<div class="apir-hint">Result: ' + esc(JSON.stringify(it.result).slice(0, 400)) + "</div>" : "") + detail;
       return '<div class="apir-item"><div class="apir-head"><div><strong>' + esc(LABELS[it.action] || it.action) + "</strong>" +
         ' from token <strong>' + esc(it.tokenName) + "</strong>" +
         '<div class="apir-hint">Proposed ' + esc(fmt(it.createdAt)) + " · expires " + esc(fmt(it.expiresAt)) +

@@ -22,9 +22,7 @@ const MAX_OPEN_PER_TOKEN = 20;
 const SCHEMA_VERSION = 1;
 
 function badRequest(message, statusCode = 400) {
-  const e = new Error(message);
-  e.statusCode = statusCode;
-  return e;
+  return require("./apiPublicError").publicError(message, statusCode);
 }
 
 /** JSON with object keys sorted at every level, so equal plans hash equally. */
@@ -89,6 +87,7 @@ function toReviewView(row) {
     agencySuffixes: row.agency_suffixes || [],
     decidedBy: row.decided_by || null,
     decisionNote: row.decision_note || null,
+    errorDetail: row.error_detail || null,
     finishedAt: row.finished_at || null,
   };
 }
@@ -202,13 +201,20 @@ async function heartbeat(id, { query = db.query } = {}) {
   return r.rows.length > 0;
 }
 
-async function finish(id, { ok, result = null, error = null }, { query = db.query } = {}) {
+// error is shown to the token; errorDetail only to portal reviewers.
+async function finish(id, { ok, result = null, error = null, errorDetail = null }, { query = db.query } = {}) {
   const r = await query(
     `UPDATE api_requests
-        SET status = $2, result = $3::jsonb, error = $4, finished_at = now()
+        SET status = $2, result = $3::jsonb, error = $4, error_detail = $5, finished_at = now()
       WHERE id = $1 AND status = 'executing'
       RETURNING *`,
-    [id, ok ? "done" : "failed", result == null ? null : JSON.stringify(result), error ? String(error).slice(0, 2000) : null]
+    [
+      id,
+      ok ? "done" : "failed",
+      result == null ? null : JSON.stringify(result),
+      error ? String(error).slice(0, 2000) : null,
+      errorDetail ? String(errorDetail).slice(0, 8000) : null,
+    ]
   );
   return r.rows[0] || null;
 }
@@ -221,14 +227,16 @@ async function markStuckFailed(id, { by }, { query = db.query } = {}) {
   const r = await query(
     `UPDATE api_requests
         SET status = 'failed', finished_at = now(),
-            error = $2
+            error = $2, error_detail = $4
       WHERE id = $1 AND status = 'executing'
         AND COALESCE(heartbeat_at, executed_at) < now() - ($3 || ' minutes')::interval
       RETURNING *`,
     [
       id,
-      `Marked failed by ${String(by || "an admin").slice(0, 100)} after it stopped while running. Some changes may have been made; check before proposing it again.`,
+      // Token-visible, so no admin name here.
+      "Marked failed by a portal admin after it stopped while running. Some changes may have been made; check before proposing it again.",
       String(STUCK_AFTER_MINUTES),
+      `Marked failed by ${String(by || "an admin").slice(0, 100)}.`,
     ]
   );
   return r.rows[0] || null;

@@ -73,6 +73,9 @@ Oh My Pi talking to a model served by oMLX.
   is still unreachable it is dropped with a server warning, and the request on
   the API Requests page still shows how the run ended. Revoking a token, or using *Revoke all*, takes effect
   immediately, including between rows of a batch that is already running.
+- **Errors stay generic for the token.** If a run fails because of Authentik, TAK,
+  the database or anything else outside the portal's own checks, the token gets a
+  generic message. The full error is under *Error detail* on the API Requests page.
 - **Identity headers are ignored** on `/api/v1`. Every request needs
   `Authorization: Bearer tpk_...`.
 
@@ -198,7 +201,7 @@ supports tools, such as recent Qwen instruct models.
 | `request_group` | Proposes a new agency group, `<abbreviation> <title>` |
 | `request_template` | Proposes a user template from groups the API may use |
 | `request_group_members` | Proposes adding eligible users to one group, from other groups, agencies or usernames. Add only |
-| `request_status` | Shows whether a request is pending, approved, rejected, expired, done or failed |
+| `request_status` | Shows whether a request is pending, approved, rejected, expired, executing, done or failed |
 | `execute_request` | Runs a request you approved. It runs once |
 
 No tool creates anything directly. The model proposes, you approve in the portal

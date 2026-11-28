@@ -16,6 +16,7 @@ const users = require("./users.service");
 const accessSvc = require("./access.service");
 const agenciesStore = require("./agencies.service");
 const mutualAid = require("./mutualAid.service");
+const { publicApiMessage, adminErrorDetail } = require("./apiPublicError");
 const auditSvc = require("./auditLog.service");
 const auditDetails = require("./auditDetails.service");
 const apiTokens = require("./apiTokens.service");
@@ -26,9 +27,7 @@ const MAX_BATCH = 200;
 const MAX_FIELD_LENGTH = 256;
 
 function fail(message, statusCode = 400) {
-  const e = new Error(message);
-  e.statusCode = statusCode;
-  return e;
+  return require("./apiPublicError").publicError(message, statusCode);
 }
 
 // ---------------------------------------------------------------------------
@@ -248,7 +247,7 @@ async function validateUsers(body, authUser) {
         ],
       });
     } catch (err) {
-      out.error = String(err?.message || err);
+      out.error = publicApiMessage(err);
     }
     results.push(out);
   }
@@ -268,6 +267,7 @@ async function executeUsers(payload, plan, authUser, ctx) {
   const rows = rowsFromBody(payload);
   const agencies = agenciesStore.load();
   const results = [];
+  const adminErrors = [];
   for (let i = 0; i < rows.length; i++) {
     const out = { index: i, ok: false, username: plan.users[i]?.username };
     // A revoked token, or an admin marking the run failed, stops the batch mid-way.
@@ -286,10 +286,10 @@ async function executeUsers(payload, plan, authUser, ctx) {
     }
     try {
       const built = buildUserPayload(rows[i], authUser, agencies);
-      if (built.error) throw new Error(built.error);
+      if (built.error) throw fail(built.error);
       // A group marked private or admin after approval is refused here too.
       const groupCheck = await checkRowGroups(plan.users[i]?.groupIds, authUser, agencies);
-      if (groupCheck.errors.length) throw new Error(groupCheck.errors.join(" "));
+      if (groupCheck.errors.length) throw fail(groupCheck.errors.join(" "), 409);
       const result = await users.createUser(built.payload, {
         ...userOpts(authUser),
         // Like CSV import: queue the Authentik sync for batches instead of
@@ -329,12 +329,14 @@ async function executeUsers(payload, plan, authUser, ctx) {
         syncPending: rows.length > 1 ? true : !!result?.syncPending,
       });
     } catch (err) {
-      out.error = String(err?.message || err);
+      out.error = publicApiMessage(err, { strict: true });
+      adminErrors.push(`Row ${i + 1} (${out.username || "?"}): ${adminErrorDetail(err)}`);
     }
     results.push(out);
   }
   const okCount = results.filter((r) => r.ok).length;
-  return { total: results.length, ok: okCount, failed: results.length - okCount, results, nothingDone: okCount === 0 };
+  // adminErrors is stripped by the route before anything reaches the token.
+  return { total: results.length, ok: okCount, failed: results.length - okCount, results, nothingDone: okCount === 0, adminErrors };
 }
 
 // ---------------------------------------------------------------------------

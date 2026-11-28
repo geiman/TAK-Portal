@@ -244,6 +244,11 @@ async function request(server, method, path, { token, body } = {}) {
     r = await request(server, "GET", "/api/v1/me", { token: gen.token });
     assert.strictEqual(r.status, 200);
     assert.deepStrictEqual(r.body.agencies.map((a) => a.suffix), ["rcso"]);
+    // Nothing about who made the token or where it was used.
+    for (const k of ["createdBy", "lastUsedIp", "lastUsedAt", "revokedBy", "tokenPrefix"]) {
+      assert.ok(!(k in r.body.token), `/me leaks ${k}`);
+    }
+    assert.strictEqual(typeof r.body.token.permissions.canCreateGroups, "boolean");
 
     r = await request(server, "GET", "/api/v1/agencies", { token: gen.token });
     assert.deepStrictEqual(r.body.map((a) => a.suffix), ["rcso"]);
@@ -272,9 +277,9 @@ async function request(server, method, path, { token, body } = {}) {
       row.status = "executing";
       return { ...row };
     };
-    apiRequests.finish = async (id, { ok, result, error }) => {
+    apiRequests.finish = async (id, { ok, result, error, errorDetail }) => {
       const row = store.get(id);
-      Object.assign(row, { status: ok ? "done" : "failed", result, error });
+      Object.assign(row, { status: ok ? "done" : "failed", result, error, error_detail: errorDetail });
       return row;
     };
     const approve = (id, by = "matt") => Object.assign(store.get(id), { status: "approved", decided_by: by });
@@ -432,6 +437,52 @@ async function request(server, method, path, { token, body } = {}) {
     r = await request(server, "POST", `/api/v1/requests/${allFailReq}/execute`, { token: gen.token });
     assert.strictEqual(r.body.status, "failed");
     assert.match(r.body.result.results[0].error, /changed since the request was approved/);
+
+    // Upstream failures (Authentik bodies, database errors) never reach the
+    // token; reviewers get the detail.
+    for (const thrown of [
+      new Error("Authentik operation failed and remains queued for retry: HTTP 400 {\"name\":[\"tak_OTH Secret exists\"]}"),
+      Object.assign(new Error("duplicate key value violates unique constraint \"users_pkey\""), { severity: "ERROR", code: "23505" }),
+      new Error("Some unexpected internal message about Other Town Police"),
+    ]) {
+      r = await request(server, "POST", "/api/v1/users/validate", {
+        token: gen.token,
+        body: { users: [{ badge: "6002", agency: "rcso", firstName: "U", lastName: "Pstream", email: "u@x.org" }] },
+      });
+      const upReq = r.body.requestId;
+      approve(upReq);
+      usersSvc.createUser = async (payload, opts) => {
+        if (opts.dryRun) return realCreate(payload, opts);
+        throw thrown;
+      };
+      r = await request(server, "POST", `/api/v1/requests/${upReq}/execute`, { token: gen.token });
+      const seen = JSON.stringify(r.body);
+      assert.ok(!seen.includes(thrown.message.slice(0, 30)), `leaked: ${seen}`);
+      assert.ok(!("adminErrors" in (r.body.result || {})), "admin detail stripped");
+      assert.match(r.body.result.results[0].error, /internal or upstream error/);
+      assert.ok(store.get(upReq).error_detail.includes(thrown.message), "reviewer sees the detail");
+      assert.ok(!JSON.stringify(store.get(upReq).result).includes(thrown.message.slice(0, 30)));
+      r = await request(server, "GET", `/api/v1/requests/${upReq}`, { token: gen.token });
+      assert.ok(!JSON.stringify(r.body).includes(thrown.message.slice(0, 30)), "status view hides it too");
+    }
+    usersSvc.createUser = realCreate;
+
+    // Validate previews too: a runtime or database error during the dry run
+    // shows as generic, a portal validation message as itself.
+    for (const [thrown, shown] of [
+      [new TypeError("Cannot read properties of undefined (reading 'agency_secret')"), /internal or upstream error/],
+      [Object.assign(new Error("could not serialize access"), { severity: "ERROR", code: "40001" }), /internal or upstream error/],
+      [new Error("Badge number must be digits."), /^Badge number must be digits\.$/],
+    ]) {
+      usersSvc.createUser = async () => {
+        throw thrown;
+      };
+      r = await request(server, "POST", "/api/v1/users/validate", {
+        token: gen.token,
+        body: { users: [{ badge: "6003", agency: "rcso", firstName: "V", lastName: "Al", email: "va@x.org" }] },
+      });
+      assert.match(r.body.preview.results[0].error, shown, JSON.stringify(r.body));
+    }
     usersSvc.createUser = realCreate;
 
     // A request saved by another schema version doesn't run.

@@ -18,9 +18,7 @@ const MAX_DESCRIPTION = 256;
 const GROUP_FIELDS = new Set(["agency", "agencySuffix", "title", "description"]);
 
 function fail(message, statusCode = 400) {
-  const e = new Error(message);
-  e.statusCode = statusCode;
-  return e;
+  return require("./apiPublicError").publicError(message, statusCode);
 }
 
 function pickGroupInput(body) {
