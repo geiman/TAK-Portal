@@ -82,6 +82,7 @@ const TEST_FILES = [
   "apiBulkAdd.test.js",
   "apiBulkAdd.pg.test.js",
   "uiGroupPermissions.test.js",
+  "caddyProxy.docker.test.js",
 ];
 
 const testsDir = path.join(__dirname, "..", "tests");

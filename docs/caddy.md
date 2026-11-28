@@ -55,3 +55,8 @@ takportal.your-domain-here.com {  # Your TAK Portal DNS Address
 
 TAK Portal's port (3000 above) must only be reachable from Caddy. Anyone who can
 reach it directly can send their own `X-Authentik-*` headers and skip Authentik.
+
+`tests/caddyProxy.docker.test.js` runs the Caddyfile above in Caddy 2.11.9 against stub
+Authentik and portal servers (`CADDY_TEST=1 node tests/caddyProxy.docker.test.js`, needs
+Docker; on Linux also set `CADDY_TEST_BIND=0.0.0.0` so the container can reach the stubs).
+Re-run it after changing this file or upgrading Caddy.
