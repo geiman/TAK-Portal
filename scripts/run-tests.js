@@ -70,6 +70,9 @@ const TEST_FILES = [
   "groupPolicy.test.js",
   "userCreateLocks.test.js",
   "userCreateLocks.pg.test.js",
+  "apiRequests.pg.test.js",
+  "sameOrigin.test.js",
+  "apiWriteBoundary.test.js",
 ];
 
 const testsDir = path.join(__dirname, "..", "tests");

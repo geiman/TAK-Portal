@@ -311,8 +311,10 @@ async function ensureGeoTitleGroup({
  * Ensure configured auto-create groups for a newly created agency.
  * Agency titles use ownership checks. County/State use the provisioned ledger.
  */
-async function ensureAutoCreateGroupsForAgency(agency, actor) {
-  const config = getAutoCreateConfig();
+// opts.config / opts.regionName: a settings snapshot taken before an approved
+// plan was checked, so the groups made are the ones that were approved.
+async function ensureAutoCreateGroupsForAgency(agency, actor, opts = {}) {
+  const config = opts.config || getAutoCreateConfig();
   const results = [];
   const createdGroups = [];
   let mainGroup = null;
@@ -354,8 +356,10 @@ async function ensureAutoCreateGroupsForAgency(agency, actor) {
     }
   }
 
-  const regionsSvc = require("./regions.service");
-  const regionName = regionsSvc.getRegionName(agency?.regionId);
+  const regionName =
+    "regionName" in opts
+      ? opts.regionName
+      : require("./regions.service").getRegionName(agency?.regionId);
   if (config.regionEnabled && regionName) {
     const titles = config.regionTitles.length
       ? config.regionTitles

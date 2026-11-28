@@ -22,10 +22,15 @@ const fakeFetch = async (url, init) => {
   return new Response(JSON.stringify({ ok: 1 }), { status: 200 });
 };
 const c = createPortalClient({ baseUrl: "https://portal.test/", token: "tpk_abc", fetchImpl: fakeFetch });
-await c.validateUsers([{ badge: "1" }]);
+await c.requestUsers([{ badge: "1" }]);
 assert.strictEqual(seen[0].url, "https://portal.test/api/v1/users/validate");
 assert.strictEqual(seen[0].init.headers.Authorization, "Bearer tpk_abc");
 assert.deepStrictEqual(JSON.parse(seen[0].init.body), { users: [{ badge: "1" }] });
+await c.executeRequest("a".repeat(32));
+assert.strictEqual(seen[1].url, `https://portal.test/api/v1/requests/${"a".repeat(32)}/execute`);
+assert.strictEqual(seen[1].init.method, "POST");
+await c.requestStatus("b".repeat(32));
+assert.strictEqual(seen[2].init.method, "GET");
 const redirecting = createPortalClient({
   baseUrl: "https://portal.test",
   token: "tpk_abc",
@@ -71,7 +76,7 @@ const portal = new Proxy(
   {
     get: (_, name) => async (arg) => {
       calls.push({ name, arg });
-      if (name === "createUsers") throw new Error("portal said no");
+      if (name === "executeRequest") throw new Error("portal said no");
       return { name };
     },
   }
@@ -83,30 +88,37 @@ const client = new Client({ name: "test", version: "1" });
 await client.connect(b);
 const { tools } = await client.listTools();
 const names = tools.map((t) => t.name).sort();
+// No tool creates anything directly; writes are proposals a person approves.
 assert.deepStrictEqual(names, [
-  "create_agency",
-  "create_mutual_aid",
-  "create_users",
+  "execute_request",
   "list_agencies",
   "list_mutual_aid",
   "read_spreadsheet",
+  "request_agency",
+  "request_mutual_aid",
+  "request_status",
+  "request_users",
   "search_users",
-  "validate_agency",
-  "validate_users",
   "whoami",
 ]);
-assert.ok(tools.find((t) => t.name === "validate_users").annotations.readOnlyHint);
+assert.ok(tools.find((t) => t.name === "request_status").annotations.readOnlyHint);
+assert.ok(!names.some((n) => n.startsWith("create_") || n.startsWith("approve")));
 
-const user = { badge: "1001", agency: "RCSO", firstName: "John", lastName: "Doe" };
-let r = await client.callTool({ name: "validate_users", arguments: { users: [user] } });
+const user = { badge: "1001", agency: "RCSO", firstName: "John", lastName: "Doe", email: "j@x.org" };
+let r = await client.callTool({ name: "request_users", arguments: { users: [user] } });
 assert.ok(!r.isError);
-assert.deepStrictEqual(calls.at(-1), { name: "validateUsers", arg: [user] });
-r = await client.callTool({ name: "create_users", arguments: { users: [user] } });
+assert.deepStrictEqual(calls.at(-1), { name: "requestUsers", arg: [user] });
+// Password isn't part of the schema; the zod object strips it.
+r = await client.callTool({ name: "request_users", arguments: { users: [{ ...user, password: "Known1!pass" }] } });
+assert.ok(!("password" in calls.at(-1).arg[0]));
+r = await client.callTool({ name: "execute_request", arguments: { requestId: "c".repeat(32) } });
 assert.ok(r.isError);
 assert.match(r.content[0].text, /portal said no/);
+r = await client.callTool({ name: "execute_request", arguments: { requestId: "../../users" } });
+assert.ok(r.isError, "request IDs must be hex");
 r = await client.callTool({ name: "read_spreadsheet", arguments: { path: xlsx } });
 assert.match(r.content[0].text, /john@example.org/);
-r = await client.callTool({ name: "validate_users", arguments: { users: [{ badge: "1" }] } });
+r = await client.callTool({ name: "request_users", arguments: { users: [{ badge: "1" }] } });
 assert.ok(r.isError, "schema rejects incomplete rows");
 
 await client.close();

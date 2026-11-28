@@ -269,6 +269,7 @@ function pageTitleForPath(pathname, portalTitle, serverAbbrev) {
     ["/cloudtak-marketplace", "CloudTAK Plugin Marketplace"],
     ["/access-control", "Access Control"],
     ["/settings/api-tokens", "API Tokens"],
+    ["/settings/api-requests", "API Requests"],
     ["/settings", "Server Settings"],
     ["/plugins", "ATAK Plugins"],
     ["/map", liveMapTitle],
@@ -992,7 +993,14 @@ app.use("/dashboard", require("./routes/dashboard.routes"));
 app.get("/access-control", requirePermission("page.access_control"), (req, res) =>
   res.render("access-control")
 );
-app.get("/settings/api-tokens", requireGlobalAdminRole, (req, res) => {
+// These pages approve API writes and mint tokens with one click, so another
+// site must not be able to frame them and trick an admin into clicking.
+function noFraming(req, res, next) {
+  res.set("X-Frame-Options", "DENY");
+  res.set("Content-Security-Policy", "frame-ancestors 'none'");
+  next();
+}
+app.get("/settings/api-tokens", requireGlobalAdminRole, noFraming, (req, res) => {
   const agencies = require("./services/agencies.service")
     .load()
     .map((a) => ({ name: a.name, suffix: a.suffix, abbreviation: a.groupPrefix || "" }))
@@ -1009,10 +1017,19 @@ app.get("/api/settings/api-preflight", requireGlobalAdminRole, async (req, res) 
     return res.status(500).json({ error: err?.message || "Report failed." });
   }
 });
+app.get("/settings/api-requests", requireGlobalAdminRole, noFraming, (req, res) => res.render("api-requests"));
+const { requireSameOrigin } = require("./services/sameOrigin.middleware");
 app.use(
   "/api/settings/api-tokens",
   requireGlobalAdminRole,
+  requireSameOrigin,
   require("./routes/apiTokensAdmin.routes")
+);
+app.use(
+  "/api/settings/api-requests",
+  requireGlobalAdminRole,
+  requireSameOrigin,
+  require("./routes/apiRequestsAdmin.routes")
 );
 app.use(
   "/api/access-control",

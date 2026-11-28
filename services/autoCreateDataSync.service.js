@@ -289,8 +289,8 @@ async function ensureGeoMission({
  * After groups are ensured for a new agency, create configured Data Sync missions.
  * Soft errors are returned in results; callers should not fail agency create.
  */
-async function ensureAutoCreateDataSyncForAgency(agency) {
-  const config = getAutoCreateDataSyncConfig();
+async function ensureAutoCreateDataSyncForAgency(agency, opts = {}) {
+  const config = opts.config || getAutoCreateDataSyncConfig();
   const groupsCfg = config.groups;
   const results = [];
   const createdMissions = [];

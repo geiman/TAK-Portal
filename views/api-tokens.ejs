@@ -22,9 +22,10 @@
 
   <div class="card">
     <p class="apit-hint">
-      API tokens let scripts and local AI agents (through the TAK Portal MCP server) create users,
-      and optionally agencies and mutual aid, without signing in to Authentik. A token is never a
-      global admin: it acts as an agency admin for the agencies you choose, can only create regular
+      API tokens let scripts and local AI agents (through the TAK Portal MCP server) propose new users,
+      and optionally agencies and mutual aid, without signing in to Authentik. Nothing a token proposes
+      runs until you approve it under <a href="/settings/api-requests">API Requests</a>. A token is never
+      a global admin: it acts as an agency admin for the agencies you choose, can only create regular
       users, and every action it takes appears in the Audit Log under the token's name.
       The token API is reachable only if your reverse proxy routes <code>/api/v1/*</code> to the portal
       (see docs/API-AND-MCP.md).

@@ -1,0 +1,412 @@
+// services/apiActions.service.js
+//
+// Writes the token API can propose. Each action has:
+//   validate(payload, authUser) -> { ok, plan, preview, agencySuffixes }
+//     runs every check and writes nothing; `plan` is the exact effective
+//     change (resolved usernames, group IDs, ...) that a person approves.
+//   execute(payload, plan, authUser, ctx) -> result
+//     makes the change. Only called after the request was approved and a
+//     fresh validate produced the same plan digest.
+//
+// Payloads come from an LLM reading outside email and spreadsheets, so they
+// are treated as hostile: fields are allowlisted and every check is server-side.
+
+const users = require("./users.service");
+const accessSvc = require("./access.service");
+const agenciesStore = require("./agencies.service");
+const mutualAid = require("./mutualAid.service");
+const auditSvc = require("./auditLog.service");
+const auditDetails = require("./auditDetails.service");
+const apiTokens = require("./apiTokens.service");
+
+const MAX_BATCH = 200;
+const MAX_FIELD_LENGTH = 256;
+
+function fail(message, statusCode = 400) {
+  const e = new Error(message);
+  e.statusCode = statusCode;
+  return e;
+}
+
+// ---------------------------------------------------------------------------
+// Agency resolution: accept suffix, abbreviation (group prefix) or full name.
+// ---------------------------------------------------------------------------
+function resolveAgency(ref, agencies) {
+  const key = String(ref || "").trim().toLowerCase();
+  if (!key) return { error: "Agency is required." };
+  const bySuffix = agencies.filter((a) => String(a?.suffix || "").trim().toLowerCase() === key);
+  if (bySuffix.length === 1) return { agency: bySuffix[0] };
+  const byPrefix = agencies.filter((a) => String(a?.groupPrefix || "").trim().toLowerCase() === key);
+  if (byPrefix.length === 1) return { agency: byPrefix[0] };
+  const byName = agencies.filter((a) => String(a?.name || "").trim().toLowerCase() === key);
+  if (byName.length === 1) return { agency: byName[0] };
+  if (bySuffix.length + byPrefix.length + byName.length > 1) {
+    return { error: `Agency "${ref}" matches more than one agency; use its suffix.` };
+  }
+  return { error: `Agency "${ref}" not found.` };
+}
+
+// ---------------------------------------------------------------------------
+// Users
+// ---------------------------------------------------------------------------
+const USER_FIELDS = [
+  "agency", "agencySuffix", "agencyAbbreviation", "template", "templateName", "permissions",
+  "badge", "badgeNumber", "username", "firstName", "lastName", "email", "password",
+  "radioCallsign", "role",
+];
+
+function buildUserPayload(raw, authUser, agencies) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  for (const f of USER_FIELDS) {
+    const v = r[f];
+    if (v == null) continue;
+    if (typeof v !== "string" && typeof v !== "number") return { error: `${f} must be text.` };
+    if (String(v).length > MAX_FIELD_LENGTH) {
+      return { error: `${f} must be ${MAX_FIELD_LENGTH} characters or fewer.` };
+    }
+  }
+  // A caller-chosen password would let a hostile spreadsheet create an account
+  // whose password the attacker knows. Users set their own from the email.
+  if (r.password != null && String(r.password) !== "") {
+    return { error: "The API does not accept passwords; the user sets one from the onboarding email." };
+  }
+  if (!String(r.email ?? "").trim()) {
+    return { error: "Email is required; the user sets their password from the onboarding email." };
+  }
+
+  const agencyRef = r.agency ?? r.agencySuffix ?? r.agencyAbbreviation;
+  const resolved = resolveAgency(agencyRef, agencies);
+  if (resolved.error) return { error: resolved.error };
+  const agency = resolved.agency;
+  if (!accessSvc.isSuffixAllowed(authUser, agency.suffix)) {
+    return { error: `This token does not have access to agency ${agency.name} (${agency.suffix}).` };
+  }
+
+  let template = String(r.template ?? r.templateName ?? "").trim();
+  if (!template) {
+    const tpls = users.getTemplatesForAgency(agency.suffix);
+    const def = tpls.find((t) => t.isDefault) || (tpls.length === 1 ? tpls[0] : null);
+    if (!def) {
+      const names = tpls.map((t) => t.name).filter(Boolean);
+      return {
+        error: names.length
+          ? `Template is required for ${agency.name}. Options: ${names.join(", ")}`
+          : `Agency ${agency.name} has no templates; create one in the portal first.`,
+      };
+    }
+    template = def.name;
+  }
+  if (template.toLowerCase() === "manual group selection") {
+    return { error: "Manual group selection is not available through the API; use a template." };
+  }
+
+  const permissions = String(r.permissions || "user").trim().toLowerCase();
+  if (permissions && permissions !== "user") {
+    return { error: "The API only creates regular users. Grant admin roles in the portal." };
+  }
+
+  return {
+    payload: {
+      badge: r.badge ?? r.badgeNumber ?? r.username,
+      agencySuffix: agency.suffix,
+      firstName: r.firstName,
+      lastName: r.lastName,
+      email: r.email,
+      radioCallsign: r.radioCallsign,
+      templateIndex: template,
+      role: r.role,
+      permissions: "user",
+    },
+  };
+}
+
+function rowsFromBody(body) {
+  if (Array.isArray(body?.users)) return body.users;
+  if (Array.isArray(body)) return body;
+  if (body && typeof body === "object" && Object.keys(body).length) return [body];
+  return [];
+}
+
+function createdByFor(authUser) {
+  return { username: authUser.username, displayName: authUser.displayName || authUser.username };
+}
+
+function userOpts(authUser) {
+  return {
+    createdBy: createdByFor(authUser),
+    creationMethod: "api",
+    allowAllAgencies: false,
+    allowedAgencySuffixesForAssign: authUser.allowedAgencySuffixes || [],
+  };
+}
+
+// Only the fields a person needs to judge the row; the raw input is kept apart.
+const USER_INPUT_FIELDS = ["badge", "badgeNumber", "username", "agency", "agencySuffix", "agencyAbbreviation",
+  "firstName", "lastName", "email", "template", "templateName", "radioCallsign", "role", "permissions"];
+
+function pickUserInput(raw) {
+  const out = {};
+  for (const f of USER_INPUT_FIELDS) if (raw && raw[f] != null) out[f] = raw[f];
+  return out;
+}
+
+async function validateUsers(body, authUser) {
+  const rows = rowsFromBody(body);
+  if (!rows.length) throw fail("Send { users: [ ... ] } with at least one user.");
+  if (rows.length > MAX_BATCH) throw fail(`At most ${MAX_BATCH} users per request.`);
+
+  const agencies = agenciesStore.load();
+  const seenUsernames = new Map();
+  const seenEmails = new Map();
+  const results = [];
+  const okInputs = [];
+  const planRows = [];
+  const suffixes = new Set();
+
+  for (let i = 0; i < rows.length; i++) {
+    const out = { index: i, ok: false };
+    try {
+      const built = buildUserPayload(rows[i], authUser, agencies);
+      if (built.error) throw new Error(built.error);
+      const check = await users.createUser(built.payload, { dryRun: true, ...userOpts(authUser) });
+      const uname = String(check.preview.username || "").toLowerCase();
+      const mail = String(check.preview.email || "").trim().toLowerCase();
+      if (seenUsernames.has(uname)) {
+        throw new Error(`Same username as row ${seenUsernames.get(uname)} in this request (${check.preview.username}).`);
+      }
+      if (mail && seenEmails.has(mail)) {
+        throw new Error(`Same email as row ${seenEmails.get(mail)} in this request (${check.preview.email}).`);
+      }
+      seenUsernames.set(uname, i);
+      if (mail) seenEmails.set(mail, i);
+      suffixes.add(check.preview.agencySuffix);
+      okInputs.push(pickUserInput(rows[i]));
+      // The full effect createUser would write: every stored attribute and
+      // group ID. Execute refuses any row whose effect differs.
+      planRows.push(check.effect);
+      Object.assign(out, {
+        ok: true,
+        username: check.preview.username,
+        preview: { ...check.preview, password: undefined },
+        warnings: check.warnings,
+      });
+    } catch (err) {
+      out.error = String(err?.message || err);
+    }
+    results.push(out);
+  }
+
+  const okCount = results.filter((r) => r.ok).length;
+  return {
+    ok: okCount > 0,
+    // Only rows that passed are proposed; execute revalidates exactly these.
+    payload: { users: okInputs },
+    plan: { users: planRows },
+    preview: { total: results.length, ok: okCount, failed: results.length - okCount, results },
+    agencySuffixes: [...suffixes].sort(),
+  };
+}
+
+async function executeUsers(payload, plan, authUser, ctx) {
+  const rows = rowsFromBody(payload);
+  const agencies = agenciesStore.load();
+  const results = [];
+  for (let i = 0; i < rows.length; i++) {
+    const out = { index: i, ok: false, username: plan.users[i]?.username };
+    // A revoked token, or an admin marking the run failed, stops the batch mid-way.
+    const stopReason = !(await apiTokens.isTokenActive(authUser.apiToken?.id))
+      ? "token revoked or expired"
+      : ctx.stillRunning && !(await ctx.stillRunning())
+      ? "request was marked failed"
+      : null;
+    if (stopReason) {
+      out.error = `Stopped: ${stopReason}.`;
+      results.push(out);
+      for (let j = i + 1; j < rows.length; j++) {
+        results.push({ index: j, ok: false, username: plan.users[j]?.username, error: `Not run: ${stopReason}.` });
+      }
+      break;
+    }
+    try {
+      const built = buildUserPayload(rows[i], authUser, agencies);
+      if (built.error) throw new Error(built.error);
+      const result = await users.createUser(built.payload, {
+        ...userOpts(authUser),
+        // Like CSV import: queue the Authentik sync for batches instead of
+        // waiting up to 8s per user.
+        bulk: rows.length > 1,
+        // Re-checked at the moment of writing, so a template edited after the
+        // digest check (or between rows) can't change what this row gets.
+        expectedEffect: plan.users[i],
+      });
+      auditSvc.logEvent({
+        actor: authUser,
+        request: ctx.request,
+        action: "CREATE_USER",
+        targetType: "user",
+        targetId: String(result?.user?.pk || ""),
+        details: {
+          username: result?.user?.username,
+          email: result?.user?.email,
+          name: result?.user?.name,
+          groups: Array.isArray(result?.groups) ? result.groups.map((g) => g?.name).filter(Boolean) : [],
+          created_method: "api",
+          api_token: authUser.apiToken?.name,
+          api_request: ctx.requestId,
+          approved_by: ctx.approvedBy,
+        },
+      });
+      Object.assign(out, {
+        ok: true,
+        username: result?.user?.username || out.username,
+        syncPending: rows.length > 1 ? true : !!result?.syncPending,
+      });
+    } catch (err) {
+      out.error = String(err?.message || err);
+    }
+    results.push(out);
+  }
+  const okCount = results.filter((r) => r.ok).length;
+  return { total: results.length, ok: okCount, failed: results.length - okCount, results, nothingDone: okCount === 0 };
+}
+
+// ---------------------------------------------------------------------------
+// Agencies
+// ---------------------------------------------------------------------------
+// Allowlist for the API only (the UI's normalizeAgency stays as is): no
+// allowedAdminGroupIds, adminGroups, isActive, disabled users or
+// sourceUserRequestId from a caller driven by outside email.
+const AGENCY_FIELDS = [
+  "name", "type", "county", "countyAbbrev", "state", "suffix", "groupPrefix", "color",
+  "stateFederalAgency", "usernameTokenPlacement", "regionId",
+];
+
+function pickAgencyInput(body) {
+  const out = {};
+  for (const f of AGENCY_FIELDS) {
+    const v = body?.[f];
+    if (v == null) continue;
+    if (f === "stateFederalAgency") {
+      if (typeof v !== "boolean") throw fail("stateFederalAgency must be true or false.");
+    } else if (typeof v !== "string" || v.length > MAX_FIELD_LENGTH) {
+      throw fail(`${f} must be text of at most ${MAX_FIELD_LENGTH} characters.`);
+    }
+    out[f] = v;
+  }
+  return out;
+}
+
+async function validateAgency(body) {
+  const agenciesRoutes = require("../routes/agencies.routes");
+  const input = pickAgencyInput(body);
+  const result = await agenciesRoutes.createAgencyFromPayload(input, { dryRun: true });
+  const a = result.preview || {};
+  // The groups, admin group and Data Sync settings are part of what's
+  // approved: a settings change after approval invalidates it.
+  const effects = agenciesRoutes.describeAgencyCreateEffects(a);
+  return {
+    ok: true,
+    payload: input,
+    plan: { agency: a, effects },
+    preview: { agency: a, effects },
+    agencySuffixes: [String(a.suffix || "").toLowerCase()].filter(Boolean),
+  };
+}
+
+async function executeAgency(payload, plan, authUser, ctx) {
+  const agenciesRoutes = require("../routes/agencies.routes");
+  const result = await agenciesRoutes.createAgencyFromPayload(pickAgencyInput(payload), {
+    actor: authUser,
+    request: ctx.request,
+    auditDetails: { api_token: authUser.apiToken?.name, api_request: ctx.requestId, approved_by: ctx.approvedBy },
+    expectedPlan: plan,
+    stillRunning: ctx.stillRunning,
+  });
+  return { agency: plan.agency.name, suffix: plan.agency.suffix, mainGroup: result?.mainGroup || null };
+}
+
+// ---------------------------------------------------------------------------
+// Mutual aid
+// ---------------------------------------------------------------------------
+function pickMutualAidInput(body) {
+  const out = {};
+  for (const f of ["type", "title", "expireAt"]) {
+    const v = body?.[f];
+    if (v == null) continue;
+    if (typeof v !== "string" || v.length > MAX_FIELD_LENGTH) throw fail(`${f} must be text.`);
+    out[f] = v;
+  }
+  if (body?.expireEnabled != null) {
+    if (typeof body.expireEnabled !== "boolean") throw fail("expireEnabled must be true or false.");
+    out.expireEnabled = body.expireEnabled;
+  }
+  return out;
+}
+
+async function validateMutualAid(body) {
+  const input = pickMutualAidInput(body);
+  const plan = await mutualAid.previewCreate(input);
+  return { ok: true, payload: input, plan: { mutualAid: plan }, preview: { mutualAid: plan }, agencySuffixes: [] };
+}
+
+async function executeMutualAid(payload, plan, authUser, ctx) {
+  const out = await mutualAid.create({
+    ...pickMutualAidInput(payload),
+    // Always a new "MA - " group with a generated password; see previewCreate.
+    groupMode: "new",
+    createdBy: mutualAid.buildCreatedByFromAuthUser(authUser),
+    authUser,
+    expectedPlan: plan.mutualAid,
+    stillRunning: ctx.stillRunning,
+  });
+  auditSvc.logEvent({
+    actor: authUser,
+    request: ctx.request,
+    action: "CREATE_MUTUAL_AID",
+    targetType: "mutual_aid",
+    targetId: String(out?.title || out?.id || ""),
+    details: {
+      summary: auditDetails.buildMutualAidSummary("CREATE_MUTUAL_AID", out),
+      type: out?.type,
+      title: out?.title,
+      expireEnabled: !!out?.expireEnabled,
+      expireAt: out?.expireAt || null,
+      groupMode: out?.groupMode,
+      groupName: out?.groupName,
+      username: out?.username,
+      passwordSource: out?.passwordSource || "generated",
+      api_token: authUser.apiToken?.name,
+      api_request: ctx.requestId,
+      approved_by: ctx.approvedBy,
+    },
+  });
+  return { id: out?.id, title: out?.title, username: out?.username, groupName: out?.groupName };
+}
+
+// flag: token permission required; perm: portal permission the token's role needs.
+const ACTIONS = {
+  create_users: { perm: "page.users", validate: validateUsers, execute: executeUsers },
+  create_agency: {
+    flag: "canCreateAgencies",
+    flagMessage: "This token cannot create agencies. Create a token with Can create agencies.",
+    validate: validateAgency,
+    execute: executeAgency,
+  },
+  create_mutual_aid: {
+    perm: "page.mutual_aid",
+    flag: "canCreateMutualAid",
+    flagMessage: "This token cannot create mutual aid. Create a token with Can create mutual aid.",
+    validate: validateMutualAid,
+    execute: executeMutualAid,
+  },
+};
+
+module.exports = {
+  ACTIONS,
+  MAX_BATCH,
+  resolveAgency,
+  buildUserPayload,
+  rowsFromBody,
+  pickAgencyInput,
+  pickMutualAidInput,
+};

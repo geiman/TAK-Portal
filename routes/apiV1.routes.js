@@ -4,14 +4,16 @@
 // docs/API-AND-MCP.md and tools/mcp-server). Mounted at /api/v1 behind
 // services/apiTokenAuth.middleware.js.
 //
-// Guard rails (on top of the normal service checks such as duplicate email,
-// agency active, password policy and agency scope):
-// - tokens are never global admins; they act as agency admins for their scope
-// - users created here are always regular users (no admin roles)
-// - agency creation needs a token with "can create agencies"
-// - mutual aid creation needs a token with "can create mutual aid"
-// - every create has a matching validate endpoint that writes nothing
-// - passwords are never returned
+// Reads answer directly. Writes never do: a validate endpoint runs every
+// check, writes nothing, and records a pending request. A person approves it
+// in the portal (Server Settings > API Requests); only then can the token run
+// it with POST /requests/:id/execute, which re-runs every check and refuses
+// if the result differs from what was approved.
+//
+// Other guard rails: tokens are never global admins and act as agency admins
+// for their own agencies only; users created here are always regular users,
+// with an email and no caller-chosen password; agency and mutual aid writes
+// need their own token flags; passwords are never returned.
 
 const express = require("express");
 const router = express.Router();
@@ -20,14 +22,11 @@ const users = require("../services/users.service");
 const accessSvc = require("../services/access.service");
 const agenciesStore = require("../services/agencies.service");
 const mutualAid = require("../services/mutualAid.service");
-const auditSvc = require("../services/auditLog.service");
-const auditDetails = require("../services/auditDetails.service");
 const permsSvc = require("../services/permissions.service");
+const apiRequests = require("../services/apiRequests.service");
+const apiActions = require("../services/apiActions.service");
 const { toSafeApiError } = require("../services/apiErrorPayload.service");
-const agenciesRoutes = require("./agencies.routes");
 const usersRoutes = require("./users.routes");
-
-const MAX_BATCH = 200;
 
 function errMessage(err) {
   try {
@@ -44,42 +43,23 @@ function requestInfo(req) {
   return { method: req.method, path: req.originalUrl || req.path, ip: req.ip };
 }
 
-function requirePerm(permissionId, underlyingPath) {
+function hasPerm(req, permissionId) {
+  const eff = req.effectivePermissionSet;
+  return !!(eff && permsSvc.can(eff, permissionId));
+}
+
+function requirePerm(permissionId) {
   return (req, res, next) => {
-    const eff = req.effectivePermissionSet;
-    const ok = permissionId
-      ? eff && permsSvc.can(eff, permissionId)
-      : eff && permsSvc.canAccessPath(eff, underlyingPath, req.method);
-    if (!ok) return res.status(403).json({ error: "This token is not allowed to do that." });
+    if (!hasPerm(req, permissionId)) return res.status(403).json({ error: "This token is not allowed to do that." });
     return next();
   };
 }
 
-function requireTokenFlag(flag, message) {
-  return (req, res, next) => {
-    if (!req.authentikUser?.apiToken?.[flag]) {
-      return res.status(403).json({ error: message });
-    }
-    return next();
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Agency resolution: accept suffix, abbreviation (group prefix) or full name.
-// ---------------------------------------------------------------------------
-function resolveAgency(ref, agencies) {
-  const key = String(ref || "").trim().toLowerCase();
-  if (!key) return { error: "Agency is required." };
-  const bySuffix = agencies.filter((a) => String(a?.suffix || "").trim().toLowerCase() === key);
-  if (bySuffix.length === 1) return { agency: bySuffix[0] };
-  const byPrefix = agencies.filter((a) => String(a?.groupPrefix || "").trim().toLowerCase() === key);
-  if (byPrefix.length === 1) return { agency: byPrefix[0] };
-  const byName = agencies.filter((a) => String(a?.name || "").trim().toLowerCase() === key);
-  if (byName.length === 1) return { agency: byName[0] };
-  if (bySuffix.length + byPrefix.length + byName.length > 1) {
-    return { error: `Agency "${ref}" matches more than one agency; use its suffix.` };
-  }
-  return { error: `Agency "${ref}" not found.` };
+/** Token flag and portal permission an action needs; null when allowed. */
+function actionDenied(req, def) {
+  if (def.perm && !hasPerm(req, def.perm)) return "This token is not allowed to do that.";
+  if (def.flag && !req.authentikUser?.apiToken?.[def.flag]) return def.flagMessage;
+  return null;
 }
 
 function agencySummary(a) {
@@ -107,250 +87,6 @@ function templateSummaries(suffix) {
   }));
 }
 
-// ---------------------------------------------------------------------------
-// Users: normalize one LLM/script-provided row into a createUser payload.
-// ---------------------------------------------------------------------------
-const USER_TEXT_FIELDS = [
-  "agency", "agencySuffix", "agencyAbbreviation", "template", "templateName", "permissions",
-  "badge", "badgeNumber", "username", "firstName", "lastName", "email", "password",
-  "radioCallsign", "role",
-];
-const MAX_FIELD_LENGTH = 256;
-
-function buildUserPayload(raw, authUser, agencies) {
-  const r = raw && typeof raw === "object" ? raw : {};
-  for (const f of USER_TEXT_FIELDS) {
-    const v = r[f];
-    if (v == null) continue;
-    if (typeof v !== "string" && typeof v !== "number") return { error: `${f} must be text.` };
-    if (String(v).length > MAX_FIELD_LENGTH) {
-      return { error: `${f} must be ${MAX_FIELD_LENGTH} characters or fewer.` };
-    }
-  }
-  const agencyRef = r.agency ?? r.agencySuffix ?? r.agencyAbbreviation;
-  const resolved = resolveAgency(agencyRef, agencies);
-  if (resolved.error) return { error: resolved.error };
-  const agency = resolved.agency;
-  if (!accessSvc.isSuffixAllowed(authUser, agency.suffix)) {
-    return { error: `This token does not have access to agency ${agency.name} (${agency.suffix}).` };
-  }
-
-  let template = String(r.template ?? r.templateName ?? "").trim();
-  if (!template) {
-    const tpls = users.getTemplatesForAgency(agency.suffix);
-    const def = tpls.find((t) => t.isDefault) || (tpls.length === 1 ? tpls[0] : null);
-    if (!def) {
-      const names = tpls.map((t) => t.name).filter(Boolean);
-      return {
-        error: names.length
-          ? `Template is required for ${agency.name}. Options: ${names.join(", ")}`
-          : `Agency ${agency.name} has no templates; create one in the portal first.`,
-      };
-    }
-    template = def.name;
-  }
-  if (template.toLowerCase() === "manual group selection") {
-    return { error: "Manual group selection is not available through the API; use a template." };
-  }
-
-  const permissions = String(r.permissions || "user").trim().toLowerCase();
-  if (permissions && permissions !== "user") {
-    return { error: "The API only creates regular users. Grant admin roles in the portal." };
-  }
-
-  return {
-    payload: {
-      badge: r.badge ?? r.badgeNumber ?? r.username,
-      agencySuffix: agency.suffix,
-      firstName: r.firstName,
-      lastName: r.lastName,
-      email: r.email,
-      password: r.password,
-      radioCallsign: r.radioCallsign,
-      templateIndex: template,
-      role: r.role,
-      permissions: "user",
-    },
-  };
-}
-
-function rowsFromBody(body) {
-  if (Array.isArray(body?.users)) return body.users;
-  if (Array.isArray(body)) return body;
-  if (body && typeof body === "object" && Object.keys(body).length) return [body];
-  return [];
-}
-
-function createdByFor(authUser) {
-  return { username: authUser.username, displayName: authUser.displayName || authUser.username };
-}
-
-async function processUsers(req, res, { dryRun }) {
-  const authUser = req.authentikUser;
-  const rows = rowsFromBody(req.body);
-  if (!rows.length) return res.status(400).json({ error: "Send { users: [ ... ] } with at least one user." });
-  if (rows.length > MAX_BATCH) return res.status(400).json({ error: `At most ${MAX_BATCH} users per request.` });
-
-  const agencies = agenciesStore.load();
-  const seenUsernames = new Map();
-  const seenEmails = new Map();
-  const results = [];
-
-  for (let i = 0; i < rows.length; i++) {
-    const out = { index: i, ok: false };
-    try {
-      const built = buildUserPayload(rows[i], authUser, agencies);
-      if (built.error) throw new Error(built.error);
-      const payload = built.payload;
-
-      // Always validate first so in-batch duplicates are caught before writes.
-      const check = await users.createUser(payload, {
-        dryRun: true,
-        createdBy: createdByFor(authUser),
-        creationMethod: "api",
-        allowAllAgencies: false,
-        allowedAgencySuffixesForAssign: authUser.allowedAgencySuffixes || [],
-      });
-      const uname = String(check.preview.username || "").toLowerCase();
-      const mail = String(check.preview.email || "").toLowerCase();
-      if (seenUsernames.has(uname)) {
-        throw new Error(`Same username as row ${seenUsernames.get(uname)} in this request (${check.preview.username}).`);
-      }
-      if (mail && seenEmails.has(mail)) {
-        throw new Error(`Same email as row ${seenEmails.get(mail)} in this request (${check.preview.email}).`);
-      }
-      seenUsernames.set(uname, i);
-      if (mail) seenEmails.set(mail, i);
-
-      if (dryRun) {
-        Object.assign(out, { ok: true, username: check.preview.username, preview: check.preview, warnings: check.warnings });
-      } else {
-        const result = await users.createUser(payload, {
-          createdBy: createdByFor(authUser),
-          creationMethod: "api",
-          // Like CSV import: for batches, queue the Authentik sync instead of
-          // waiting up to 8s per user (keeps large batches inside proxy timeouts).
-          bulk: rows.length > 1,
-          allowAllAgencies: false,
-          allowedAgencySuffixesForAssign: authUser.allowedAgencySuffixes || [],
-        });
-        auditSvc.logEvent({
-          actor: authUser,
-          request: requestInfo(req),
-          action: "CREATE_USER",
-          targetType: "user",
-          targetId: String(result?.user?.pk || ""),
-          details: {
-            username: result?.user?.username,
-            email: result?.user?.email,
-            name: result?.user?.name,
-            groups: Array.isArray(result?.groups) ? result.groups.map((g) => g?.name).filter(Boolean) : [],
-            created_method: "api",
-            api_token: authUser.apiToken?.name,
-          },
-        });
-        Object.assign(out, {
-          ok: true,
-          username: result?.user?.username || check.preview.username,
-          preview: check.preview,
-          warnings: check.warnings,
-          syncPending: rows.length > 1 ? true : !!result?.syncPending,
-        });
-      }
-    } catch (err) {
-      out.error = errMessage(err);
-    }
-    results.push(out);
-  }
-
-  const okCount = results.filter((r) => r.ok).length;
-  return res.json({
-    dryRun: !!dryRun,
-    total: results.length,
-    ok: okCount,
-    failed: results.length - okCount,
-    results,
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Routes
-// ---------------------------------------------------------------------------
-
-router.get("/me", (req, res) => {
-  const u = req.authentikUser;
-  const agencies = agenciesStore.load();
-  const allowed = new Set(u.allowedAgencySuffixes || []);
-  res.json({
-    token: u.apiToken,
-    actingAs: u.displayName,
-    agencies: agencies
-      .filter((a) => allowed.has(accessSvc.normalizeSuffix(a?.suffix)))
-      .map((a) => ({ name: a.name, suffix: a.suffix, abbreviation: a.groupPrefix || null })),
-    passwordPolicy: (() => {
-      try {
-        return require("../services/passwordPolicy.service").getViewModel(
-          require("../services/settings.service").getSettings() || {}
-        );
-      } catch (_) {
-        return null;
-      }
-    })(),
-  });
-});
-
-// Agencies the token can see, with their user templates.
-router.get("/agencies", (req, res) => {
-  const visible = accessSvc.filterAgenciesForUser(req.authentikUser, agenciesStore.load());
-  const includeTemplates = String(req.query.templates || "true").toLowerCase() !== "false";
-  res.json(
-    visible.map((a) => ({
-      ...agencySummary(a),
-      ...(includeTemplates ? { templates: templateSummaries(a.suffix) } : {}),
-    }))
-  );
-});
-
-router.get("/agencies/:ref/templates", (req, res) => {
-  const resolved = resolveAgency(req.params.ref, agenciesStore.load());
-  if (resolved.error) return res.status(404).json({ error: resolved.error });
-  if (!accessSvc.isSuffixAllowed(req.authentikUser, resolved.agency.suffix)) {
-    return res.status(403).json({ error: "This token does not have access to that agency." });
-  }
-  return res.json(templateSummaries(resolved.agency.suffix));
-});
-
-async function handleAgency(req, res, dryRun) {
-  try {
-    const result = await agenciesRoutes.createAgencyFromPayload(req.body || {}, {
-      actor: req.authentikUser,
-      request: requestInfo(req),
-      dryRun,
-    });
-    if (dryRun) return res.json({ ok: true, dryRun: true, preview: result.preview });
-    return res.json({ ok: true, dryRun: false, mainGroup: result.mainGroup || null });
-  } catch (err) {
-    return res.status(err.statusCode || 400).json({ ok: false, error: errMessage(err) });
-  }
-}
-
-const canCreateAgencies = requireTokenFlag(
-  "canCreateAgencies",
-  "This token cannot create agencies. Create a token with Can create agencies."
-);
-router.post("/agencies/validate", canCreateAgencies, (req, res) => handleAgency(req, res, true));
-router.post("/agencies", canCreateAgencies, (req, res) => handleAgency(req, res, false));
-
-// Users
-router.get("/users/search", requirePerm("page.users"), (req, res, next) => {
-  // Reuse the Users page search (agency scoping included).
-  req.url = "/search" + (req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "");
-  return usersRoutes(req, res, next);
-});
-router.post("/users/validate", requirePerm("page.users"), (req, res) => processUsers(req, res, { dryRun: true }));
-router.post("/users", requirePerm("page.users"), (req, res) => processUsers(req, res, { dryRun: false }));
-
-// Mutual aid
 // Allowlist, not a denylist: stored items carry the login password and an
 // enrollmentQr whose URL embeds it, and new secret fields may be added later.
 const MUTUAL_AID_PUBLIC_FIELDS = [
@@ -368,6 +104,54 @@ function publicMutualAid(item) {
   return out;
 }
 
+const APPROVAL_HINT =
+  "Nothing has been changed. A person must approve this request in TAK Portal (Server Settings > API Requests); " +
+  "then call POST /api/v1/requests/:id/execute. Check progress with GET /api/v1/requests/:id.";
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+router.get("/me", (req, res) => {
+  const u = req.authentikUser;
+  const agencies = agenciesStore.load();
+  const allowed = new Set(u.allowedAgencySuffixes || []);
+  res.json({
+    token: u.apiToken,
+    actingAs: u.displayName,
+    agencies: agencies
+      .filter((a) => allowed.has(accessSvc.normalizeSuffix(a?.suffix)))
+      .map((a) => ({ name: a.name, suffix: a.suffix, abbreviation: a.groupPrefix || null })),
+  });
+});
+
+// Agencies the token can see, with their user templates.
+router.get("/agencies", (req, res) => {
+  const visible = accessSvc.filterAgenciesForUser(req.authentikUser, agenciesStore.load());
+  const includeTemplates = String(req.query.templates || "true").toLowerCase() !== "false";
+  res.json(
+    visible.map((a) => ({
+      ...agencySummary(a),
+      ...(includeTemplates ? { templates: templateSummaries(a.suffix) } : {}),
+    }))
+  );
+});
+
+router.get("/agencies/:ref/templates", (req, res) => {
+  const resolved = apiActions.resolveAgency(req.params.ref, agenciesStore.load());
+  if (resolved.error) return res.status(404).json({ error: resolved.error });
+  if (!accessSvc.isSuffixAllowed(req.authentikUser, resolved.agency.suffix)) {
+    return res.status(403).json({ error: "This token does not have access to that agency." });
+  }
+  return res.json(templateSummaries(resolved.agency.suffix));
+});
+
+router.get("/users/search", requirePerm("page.users"), (req, res, next) => {
+  // Reuse the Users page search (agency scoping included).
+  req.url = "/search" + (req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "");
+  return usersRoutes(req, res, next);
+});
+
 router.get("/mutual-aid", requirePerm("page.mutual_aid"), async (req, res) => {
   try {
     const items = await mutualAid.listForUserWithCertStatus(req.authentikUser);
@@ -377,51 +161,160 @@ router.get("/mutual-aid", requirePerm("page.mutual_aid"), async (req, res) => {
   }
 });
 
-router.post(
-  "/mutual-aid",
-  requirePerm("page.mutual_aid"),
-  requireTokenFlag("canCreateMutualAid", "This token cannot create mutual aid. Create a token with Can create mutual aid."),
-  async (req, res) => {
+// ---------------------------------------------------------------------------
+// Writes: validate and propose
+// ---------------------------------------------------------------------------
+
+function propose(action) {
+  const def = apiActions.ACTIONS[action];
+  return async (req, res) => {
+    const denied = actionDenied(req, def);
+    if (denied) return res.status(403).json({ error: denied });
     const authUser = req.authentikUser;
+    let v;
     try {
-      const out = await mutualAid.create({
-        type: req.body?.type,
-        title: req.body?.title,
-        expireEnabled: req.body?.expireEnabled,
-        expireAt: req.body?.expireAt,
-        // Always a new "MA - " group with a generated password. Attaching to an
-        // existing group (e.g. an agency admin group) or choosing the password
-        // would let a caller mint a known-password login inside that group.
-        groupMode: "new",
-        createdBy: mutualAid.buildCreatedByFromAuthUser(authUser),
-        authUser,
-      });
-      auditSvc.logEvent({
-        actor: authUser,
-        request: requestInfo(req),
-        action: "CREATE_MUTUAL_AID",
-        targetType: "mutual_aid",
-        targetId: String(out?.title || out?.id || ""),
-        details: {
-          summary: auditDetails.buildMutualAidSummary("CREATE_MUTUAL_AID", out),
-          type: out?.type,
-          title: out?.title,
-          expireEnabled: !!out?.expireEnabled,
-          expireAt: out?.expireAt || null,
-          groupMode: out?.groupMode,
-          groupName: out?.groupName,
-          username: out?.username,
-          passwordSource: out?.passwordSource || "generated",
-          api_token: authUser.apiToken?.name,
-        },
-      });
-      return res.json({ ok: true, item: publicMutualAid(out) });
+      v = await def.validate(req.body || {}, authUser);
     } catch (err) {
-      const status = Number(err?.status || err?.statusCode) || 400;
-      return res.status(status).json({ ok: false, error: errMessage(err) });
+      return res.status(err.statusCode || 400).json({ ok: false, error: errMessage(err) });
     }
+    if (!v.ok) {
+      return res.json({ ok: false, requestId: null, preview: v.preview, message: "Nothing to approve; fix the errors and validate again." });
+    }
+    try {
+      const row = await apiRequests.createRequest({
+        token: authUser.apiToken,
+        action,
+        payload: v.payload,
+        plan: v.plan,
+        preview: v.preview,
+        agencySuffixes: v.agencySuffixes,
+      });
+      return res.json({
+        ok: true,
+        requestId: row.id,
+        status: "pending",
+        expiresAt: row.expires_at,
+        preview: v.preview,
+        message: APPROVAL_HINT,
+      });
+    } catch (err) {
+      return res.status(err.statusCode || 500).json({ ok: false, error: errMessage(err) });
+    }
+  };
+}
+
+function needsApproval(validatePath) {
+  return (req, res) =>
+    res.status(410).json({
+      error: `Direct creation was removed. Call POST /api/v1${validatePath}, have a person approve the request in the portal, then POST /api/v1/requests/:id/execute.`,
+    });
+}
+
+router.post("/users/validate", propose("create_users"));
+router.post("/users", needsApproval("/users/validate"));
+router.post("/agencies/validate", propose("create_agency"));
+router.post("/agencies", needsApproval("/agencies/validate"));
+router.post("/mutual-aid/validate", propose("create_mutual_aid"));
+router.post("/mutual-aid", needsApproval("/mutual-aid/validate"));
+
+// ---------------------------------------------------------------------------
+// Requests: status and execute
+// ---------------------------------------------------------------------------
+
+async function ownRequest(req) {
+  const row = await apiRequests.getRequest(req.params.id);
+  // Another token's request looks the same as a missing one.
+  if (!row || row.token_id !== req.authentikUser?.apiToken?.id) return null;
+  return row;
+}
+
+router.get("/requests/:id", async (req, res) => {
+  try {
+    const row = await ownRequest(req);
+    if (!row) return res.status(404).json({ error: "Request not found." });
+    return res.json(apiRequests.toTokenView(row));
+  } catch (err) {
+    return res.status(500).json({ error: errMessage(err) });
   }
-);
+});
+
+router.post("/requests/:id/execute", async (req, res) => {
+  const authUser = req.authentikUser;
+  let row;
+  try {
+    row = await ownRequest(req);
+  } catch (err) {
+    return res.status(500).json({ error: errMessage(err) });
+  }
+  if (!row) return res.status(404).json({ error: "Request not found." });
+  const status = apiRequests.effectiveStatus(row);
+  if (status !== "approved") {
+    const why = {
+      pending: "It has not been approved yet. Ask a person to approve it in the portal, then try again.",
+      rejected: "It was rejected in the portal.",
+      expired: "It expired. Validate again to make a new request.",
+      executing: "It is already running.",
+      done: "It already ran.",
+      failed: "It already ran and failed.",
+    }[status];
+    return res.status(409).json({ error: `Request is ${status}. ${why || ""}`.trim(), status });
+  }
+
+  const def = apiActions.ACTIONS[row.action];
+  if (!def) return res.status(400).json({ error: "Unknown action." });
+  if (Number(row.schema_version) !== apiRequests.SCHEMA_VERSION) {
+    return res.status(409).json({ error: "This request was made by an older portal version. Validate again to make a new request." });
+  }
+  const denied = actionDenied(req, def);
+  if (denied) return res.status(403).json({ error: denied });
+
+  // Exactly one caller moves it to "executing".
+  const claimed = await apiRequests.claimForExecute(row.id, authUser.apiToken.id).catch(() => null);
+  if (!claimed) return res.status(409).json({ error: "Request is no longer approved (already run, or expired)." });
+
+  // Keep the run visibly alive so it can't be mistaken for a stuck one.
+  const beat = setInterval(() => apiRequests.heartbeat(claimed.id).catch(() => {}), apiRequests.HEARTBEAT_MS);
+  if (typeof beat.unref === "function") beat.unref();
+  try {
+    // Re-run every check against current data; the plan must match what was approved.
+    const v = await def.validate(claimed.payload, authUser);
+    const digest = v.ok
+      ? apiRequests.planDigest({ action: claimed.action, tokenId: claimed.token_id, plan: v.plan })
+      : null;
+    if (!v.ok || digest !== claimed.plan_digest) {
+      const msg = "Something changed since this request was approved (for example a username or email was taken, or a template changed). Nothing was changed; validate again to make a new request.";
+      await apiRequests.finish(claimed.id, { ok: false, error: msg, result: { preview: v.preview } });
+      return res.status(409).json({ error: msg, preview: v.preview });
+    }
+    const result = await def.execute(claimed.payload, v.plan, authUser, {
+      request: requestInfo(req),
+      requestId: claimed.id,
+      approvedBy: claimed.decided_by,
+      // Heartbeat between steps; false means an admin marked it failed, so stop.
+      stillRunning: () => apiRequests.heartbeat(claimed.id).catch(() => false),
+    });
+    // A batch where no row was created is a failure, not "done".
+    const ok = !result?.nothingDone;
+    await apiRequests.finish(claimed.id, {
+      ok,
+      result,
+      error: ok ? null : "No rows were created; see the result for each row's reason.",
+    });
+    // Re-read: if an admin marked it failed meanwhile, finish() didn't apply.
+    const latest = await apiRequests.getRequest(claimed.id).catch(() => null);
+    return res.json({ ...apiRequests.toTokenView(latest || claimed), result });
+  } catch (err) {
+    let msg = errMessage(err);
+    // Agency and mutual aid creation span several systems and aren't atomic.
+    if (claimed.action !== "create_users") {
+      msg += " Some parts may already exist (for example groups); check the Agencies, Mutual Aid and Groups pages before trying again.";
+    }
+    await apiRequests.finish(claimed.id, { ok: false, error: msg }).catch(() => {});
+    return res.status(err.statusCode || 400).json({ error: msg });
+  } finally {
+    clearInterval(beat);
+  }
+});
 
 router.use((req, res) => res.status(404).json({ error: "Unknown API endpoint." }));
 
@@ -431,4 +324,4 @@ router.use((err, req, res, next) => {
 });
 
 module.exports = router;
-module.exports._internal = { resolveAgency, buildUserPayload, rowsFromBody, publicMutualAid };
+module.exports._internal = { publicMutualAid };

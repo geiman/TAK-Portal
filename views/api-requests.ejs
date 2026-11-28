@@ -1,0 +1,159 @@
+<%- include("partials/header") %>
+<%- include("partials/sidebar") %>
+
+<main class="main">
+  <h1>API Requests</h1>
+
+  <style>
+    .apir-hint { opacity: .8; font-size: .92em; }
+    .apir-item { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-top: 12px; }
+    .apir-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .apir-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    .apir-table th, .apir-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    .apir-bad { color: #f85149; }
+    .apir-warn { color: #d29922; }
+    .apir-status { font-weight: 600; text-transform: capitalize; }
+    .apir-actions { display: flex; gap: 8px; margin-top: 10px; }
+  </style>
+
+  <div class="card">
+    <p class="apir-hint">
+      API tokens can't change anything on their own. Each write they propose waits here. Check the
+      details below, which are exactly what will run, then approve or reject it. An approved request
+      can be run once, by the token that proposed it, within 30 minutes. If anything changed in the
+      meantime (for example a username was taken or a template was edited), it is refused and must
+      be proposed again.
+    </p>
+    <label style="display:flex; gap:6px; align-items:center;">
+      <input type="checkbox" id="apirAll" /> Show finished and older requests
+    </label>
+  </div>
+
+  <div class="card" id="apirList"><div class="apir-hint">Loading…</div></div>
+</main>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmt = (d) => (d ? new Date(d).toLocaleString() : "—");
+  const LABELS = { create_users: "Create users", create_agency: "Create agency", create_mutual_aid: "Create mutual aid" };
+
+  async function api(path, opts) {
+    const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || ("Request failed (" + r.status + ")"));
+    return body;
+  }
+
+  function kvTable(obj) {
+    const rows = Object.keys(obj || {})
+      .filter((k) => obj[k] !== null && obj[k] !== undefined && obj[k] !== "")
+      .map((k) => "<tr><th>" + esc(k) + "</th><td>" + esc(typeof obj[k] === "object" ? JSON.stringify(obj[k]) : obj[k]) + "</td></tr>");
+    return '<table class="apir-table">' + rows.join("") + "</table>";
+  }
+
+  function usersTable(preview) {
+    const rows = (preview.results || []).map((r) => {
+      if (!r.ok) {
+        return '<tr><td>' + (r.index + 1) + '</td><td colspan="5" class="apir-bad">Not included: ' + esc(r.error) + "</td></tr>";
+      }
+      const p = r.preview || {};
+      const warn = (r.warnings || []).map((w) => '<div class="apir-warn">' + esc(w) + "</div>").join("");
+      return "<tr><td>" + (r.index + 1) + "</td><td>" + esc(p.username) + "</td><td>" + esc(p.name) + "<div class=\"apir-hint\">" + esc(p.email) + "</div></td>" +
+        "<td>" + esc(p.agencyName || p.agencySuffix) + "</td><td>" + esc(p.template) + "</td><td>" + esc(p.role) + "</td><td>" + esc(p.radioCallsign) + "</td>" +
+        "<td>" + esc((p.groups || []).join(", ")) + warn + "</td></tr>";
+    });
+    return '<div class="apir-hint">' + esc(preview.ok) + " of " + esc(preview.total) + " rows will be created.</div>" +
+      '<table class="apir-table"><thead><tr><th>#</th><th>Username</th><th>Name / email</th><th>Agency</th><th>Template</th><th>Role</th><th>Callsign</th><th>Groups</th></tr></thead><tbody>' +
+      rows.join("") + "</tbody></table>";
+  }
+
+  function agencyDetails(p) {
+    const e = p.effects || {};
+    const groups = (e.groups || []).map((g) => "<li>" + esc(g.name) + ' <span class="apir-hint">(' + esc(g.scope) + ")</span></li>").join("");
+    return kvTable(p.agency) +
+      '<div style="margin-top:8px;"><strong>Also creates</strong><ul>' +
+      "<li>" + esc(e.adminGroup) + ' <span class="apir-hint">(agency admin group)</span></li>' + groups +
+      '<li class="apir-hint">Data Sync missions per the Auto Create Data Sync settings (shown in the exact plan below)</li></ul></div>';
+  }
+
+  function details(item) {
+    const p = item.preview || {};
+    if (item.action === "create_users") return usersTable(p);
+    if (item.action === "create_agency") return agencyDetails(p);
+    if (item.action === "create_mutual_aid") return kvTable(p.mutualAid);
+    return kvTable(p);
+  }
+
+  function render(items) {
+    if (!items.length) {
+      $("apirList").innerHTML = '<div class="apir-hint">No requests.</div>';
+      return;
+    }
+    $("apirList").innerHTML = items.map((it) => {
+      const actions = it.status === "pending"
+        ? '<div class="apir-actions"><button type="button" class="btn success apirDecide" data-id="' + esc(it.id) + '" data-approve="1">Approve</button>' +
+          '<button type="button" class="btn danger apirDecide" data-id="' + esc(it.id) + '" data-approve="0">Reject</button></div>'
+        : it.stuck
+        ? '<div class="apir-actions"><span class="apir-bad">Stopped while running.</span>' +
+          '<button type="button" class="btn danger apirStuck" data-id="' + esc(it.id) + '">Mark failed</button></div>'
+        : "";
+      // Everything that will run, unabridged, so nothing executed is hidden by the summary above.
+      const exact = '<details style="margin-top:8px;"><summary>Show exact plan</summary><pre style="white-space:pre-wrap; word-break:break-word;">' +
+        esc(JSON.stringify(it.plan, null, 2)) + "</pre></details>";
+      const outcome = it.error ? '<div class="apir-bad">' + esc(it.error) + "</div>" :
+        it.result ? '<div class="apir-hint">Result: ' + esc(JSON.stringify(it.result).slice(0, 400)) + "</div>" : "";
+      return '<div class="apir-item"><div class="apir-head"><div><strong>' + esc(LABELS[it.action] || it.action) + "</strong>" +
+        ' from token <strong>' + esc(it.tokenName) + "</strong>" +
+        '<div class="apir-hint">Proposed ' + esc(fmt(it.createdAt)) + " · expires " + esc(fmt(it.expiresAt)) +
+        (it.decidedBy ? " · " + esc(it.status === "rejected" ? "rejected" : "approved") + " by " + esc(it.decidedBy) : "") + "</div></div>" +
+        '<span class="apir-status">' + esc(it.status) + "</span></div>" +
+        details(it) + exact + outcome + actions + "</div>";
+    }).join("");
+  }
+
+  async function load() {
+    try {
+      const { items } = await api("/api/settings/api-requests" + ($("apirAll").checked ? "?status=all" : ""));
+      render(items || []);
+    } catch (e) {
+      $("apirList").innerHTML = '<div class="apir-bad">' + esc(e.message) + "</div>";
+    }
+  }
+
+  $("apirAll").addEventListener("change", load);
+  $("apirList").addEventListener("click", async (ev) => {
+    const stuck = ev.target.closest(".apirStuck");
+    if (stuck) {
+      if (!confirm("Mark this request failed? It won't run again. Some of its changes may already have been made.")) return;
+      try {
+        await api("/api/settings/api-requests/" + encodeURIComponent(stuck.dataset.id) + "/mark-failed", { method: "POST", body: "{}" });
+      } catch (e) {
+        alert(e.message);
+      }
+      return load();
+    }
+    const btn = ev.target.closest(".apirDecide");
+    if (!btn) return;
+    const approve = btn.dataset.approve === "1";
+    if (!confirm(approve ? "Approve this request? The token can then run it once." : "Reject this request?")) return;
+    btn.disabled = true;
+    try {
+      await api("/api/settings/api-requests/" + encodeURIComponent(btn.dataset.id) + (approve ? "/approve" : "/reject"), {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    } catch (e) {
+      alert(e.message);
+    }
+    load();
+  });
+
+  load();
+  setInterval(load, 15000);
+})();
+</script>
+</div>
+</body>
+</html>

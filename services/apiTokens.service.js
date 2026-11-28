@@ -171,6 +171,16 @@ async function findActiveToken(token) {
   return r.rows[0] || null;
 }
 
+/** Re-checked between steps of a long run, so revoking a token stops it. */
+async function isTokenActive(id) {
+  const r = await db.query(
+    `SELECT 1 FROM api_tokens
+      WHERE id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`,
+    [String(id || "")]
+  );
+  return r.rows.length > 0;
+}
+
 async function touchToken(id, ip) {
   try {
     await db.query(
@@ -243,5 +253,6 @@ module.exports = {
   touchToken,
   buildAuthUserForToken,
   tokenAgencySuffixes,
+  isTokenActive,
   rowToPublic,
 };

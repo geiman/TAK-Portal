@@ -194,7 +194,14 @@ async function request(server, method, path, { token, body } = {}) {
       template: payload.templateIndex,
       groups: [],
     };
-    if (opts.dryRun) return { dryRun: true, preview, warnings: [] };
+    const effect = {
+      username,
+      email: payload.email || null,
+      name: preview.name,
+      attributes: { agency: payload.agencySuffix, created_template: payload.templateIndex, radio_callsign: payload.radioCallsign || undefined },
+      groupIds: [],
+    };
+    if (opts.dryRun) return { dryRun: true, preview, effect, warnings: [] };
     created.push({ payload, opts });
     return { user: { pk: "1", username, email: payload.email, name: preview.name }, groups: [] };
   };
@@ -219,23 +226,61 @@ async function request(server, method, path, { token, body } = {}) {
     assert.deepStrictEqual(r.body.map((a) => a.suffix), ["rcso"]);
     assert.strictEqual(r.body[0].templates.length, 2);
 
-    // Validate: default template, abbreviation lookup, scope, admin refusal, in-batch dupes.
+    // In-memory request store; the real SQL is covered by apiRequests.pg.test.js.
+    const apiRequests = require("../services/apiRequests.service");
+    const store = new Map();
+    let nextId = 0;
+    const live = (row) => row && new Date(row.expires_at).getTime() > Date.now();
+    apiRequests.createRequest = async ({ token, action, payload, plan, preview, agencySuffixes }) => {
+      const id = String(++nextId).padStart(32, "0");
+      const row = {
+        id, token_id: token.id, token_name: token.name, action, payload, plan, preview,
+        agency_suffixes: agencySuffixes, status: "pending", created_at: new Date().toISOString(), schema_version: 1,
+        expires_at: new Date(Date.now() + 60000).toISOString(),
+        plan_digest: apiRequests.planDigest({ action, tokenId: token.id, plan }),
+      };
+      store.set(id, row);
+      return row;
+    };
+    apiRequests.getRequest = async (id) => store.get(String(id)) || null;
+    apiRequests.claimForExecute = async (id, tokenId) => {
+      const row = store.get(id);
+      if (!row || row.token_id !== tokenId || row.status !== "approved" || !live(row)) return null;
+      row.status = "executing";
+      return { ...row };
+    };
+    apiRequests.finish = async (id, { ok, result, error }) => {
+      const row = store.get(id);
+      Object.assign(row, { status: ok ? "done" : "failed", result, error });
+      return row;
+    };
+    const approve = (id, by = "matt") => Object.assign(store.get(id), { status: "approved", decided_by: by });
+    apiTokens.isTokenActive = async () => true;
+    const markedFailed = new Set();
+    apiRequests.heartbeat = async (id) => store.get(id)?.status === "executing" && !markedFailed.has(id);
+
+    // Validate: default template, abbreviation lookup, scope, admin refusal, in-batch dupes,
+    // no passwords, email required.
     r = await request(server, "POST", "/api/v1/users/validate", {
       token: gen.token,
       body: {
         users: [
           { badge: "1001", agency: "RCSO", firstName: "John", lastName: "Doe", email: "j@x.org" },
-          { badge: "1002", agency: "mvem", firstName: "Jane", lastName: "Smith" },
-          { badge: "1003", agency: "rcso", firstName: "Al", lastName: "Admin", permissions: "agency_admin" },
+          { badge: "1002", agency: "mvem", firstName: "Jane", lastName: "Smith", email: "jane@x.org" },
+          { badge: "1003", agency: "rcso", firstName: "Al", lastName: "Admin", permissions: "agency_admin", email: "al@x.org" },
           { badge: "1004", agency: "rcso", firstName: "Dup", lastName: "Email", email: "J@X.org" },
-          { badge: "1001", agency: "rcso", firstName: "Dup", lastName: "User" },
-          { badge: "1005", agency: "rcso", firstName: "Man", lastName: "Ual", template: "Manual Group Selection" },
+          { badge: "1001", agency: "rcso", firstName: "Dup", lastName: "User", email: "dup@x.org" },
+          { badge: "1005", agency: "rcso", firstName: "Man", lastName: "Ual", template: "Manual Group Selection", email: "m@x.org" },
+          { badge: "1006", agency: "rcso", firstName: "Pass", lastName: "Word", email: "p@x.org", password: "Known1!pass" },
+          { badge: "1007", agency: "rcso", firstName: "No", lastName: "Email" },
         ],
       },
     });
     assert.strictEqual(r.status, 200);
-    assert.strictEqual(r.body.dryRun, true);
-    const res = r.body.results;
+    assert.strictEqual(r.body.ok, true);
+    assert.match(r.body.requestId, /^[0-9a-f]{32}$/);
+    assert.strictEqual(r.body.status, "pending");
+    const res = r.body.preview.results;
     assert.strictEqual(res[0].ok, true);
     assert.strictEqual(res[0].preview.template, "Patrol");
     assert.match(res[1].error, /does not have access/);
@@ -243,29 +288,240 @@ async function request(server, method, path, { token, body } = {}) {
     assert.match(res[3].error, /Same email as row 0/);
     assert.match(res[4].error, /Same username as row 0/);
     assert.match(res[5].error, /Manual group selection/);
+    assert.match(res[6].error, /does not accept passwords/);
+    assert.match(res[7].error, /Email is required/);
     assert.strictEqual(created.length, 0, "validate writes nothing");
+    const usersReq = r.body.requestId;
+    assert.strictEqual(store.get(usersReq).payload.users.length, 1, "only passing rows are proposed");
+    assert.ok(!JSON.stringify(store.get(usersReq).payload).includes("Known1!pass"));
 
-    // Create: forced to regular user, scoped assign list, audited as the token.
-    r = await request(server, "POST", "/api/v1/users", {
-      token: gen.token,
-      body: { badge: "2001", agency: "rcso", firstName: "Kim", lastName: "Lee", template: "command" },
-    });
-    assert.strictEqual(r.body.ok, 1);
+    // Direct creation is gone.
+    r = await request(server, "POST", "/api/v1/users", { token: gen.token, body: { badge: "2001" } });
+    assert.strictEqual(r.status, 410);
+
+    // Can't run before a person approves it.
+    r = await request(server, "POST", `/api/v1/requests/${usersReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 409);
+    assert.strictEqual(r.body.status, "pending");
+    assert.strictEqual(created.length, 0);
+
+    // Another token can't see or run it.
+    const other = apiTokens.generateToken();
+    const prevFind = apiTokens.findActiveToken;
+    apiTokens.findActiveToken = async (t) =>
+      t === other.token ? row({ id: "ffffffffffff", name: "Other" }) : prevFind(t);
+    approve(usersReq);
+    r = await request(server, "GET", `/api/v1/requests/${usersReq}`, { token: other.token });
+    assert.strictEqual(r.status, 404);
+    r = await request(server, "POST", `/api/v1/requests/${usersReq}/execute`, { token: other.token });
+    assert.strictEqual(r.status, 404);
+    assert.strictEqual(created.length, 0);
+
+    // Approved: runs once, forced to regular user, scoped assign list, audited as the token with the approver.
+    r = await request(server, "GET", `/api/v1/requests/${usersReq}`, { token: gen.token });
+    assert.strictEqual(r.body.status, "approved");
+    assert.ok(!("payload" in r.body), "token view has no payload");
+    r = await request(server, "POST", `/api/v1/requests/${usersReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.strictEqual(r.body.status, "done");
+    assert.strictEqual(r.body.result.ok, 1);
     assert.strictEqual(created.length, 1);
     assert.strictEqual(created[0].payload.permissions, "user");
+    assert.ok(!("password" in created[0].payload));
     assert.strictEqual(created[0].opts.allowAllAgencies, false);
     assert.deepStrictEqual(created[0].opts.allowedAgencySuffixesForAssign, ["rcso"]);
     assert.strictEqual(created[0].opts.creationMethod, "api");
+    assert.deepStrictEqual(created[0].opts.expectedEffect, store.get(usersReq).plan.users[0], "write is bound to the approved effect");
     const audit = audits.find((a) => a.action === "CREATE_USER");
     assert.ok(audit && audit.actor.username === "api-token:abcdef123456");
+    assert.strictEqual(audit.details.approved_by, "matt");
+    assert.strictEqual(audit.details.api_request, usersReq);
+    r = await request(server, "POST", `/api/v1/requests/${usersReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 409, "runs only once");
+    assert.strictEqual(created.length, 1);
+
+    // Plan changed after approval (template now resolves to other groups): refused, nothing created.
+    r = await request(server, "POST", "/api/v1/users/validate", {
+      token: gen.token,
+      body: { users: [{ badge: "3001", agency: "rcso", firstName: "Kim", lastName: "Lee", template: "command", email: "k@x.org" }] },
+    });
+    const changedReq = r.body.requestId;
+    approve(changedReq);
+    const realCreate = usersSvc.createUser;
+    usersSvc.createUser = async (payload, opts) => {
+      const out = await realCreate(payload, opts);
+      if (opts.dryRun) out.effect.groupIds = ["g-admins"];
+      return out;
+    };
+    r = await request(server, "POST", `/api/v1/requests/${changedReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 409);
+    assert.match(r.body.error, /changed since this request was approved/);
+    assert.strictEqual(store.get(changedReq).status, "failed");
+    assert.strictEqual(created.length, 1);
+    usersSvc.createUser = realCreate;
+
+    // Expired approval can't run.
+    r = await request(server, "POST", "/api/v1/users/validate", {
+      token: gen.token,
+      body: { users: [{ badge: "4001", agency: "rcso", firstName: "Ex", lastName: "Pired", email: "e@x.org" }] },
+    });
+    const expiredReq = r.body.requestId;
+    Object.assign(approve(expiredReq), { expires_at: new Date(Date.now() - 1000).toISOString() });
+    r = await request(server, "POST", `/api/v1/requests/${expiredReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 409);
+    assert.strictEqual(r.body.status, "expired");
+
+    // Revoked mid-batch: remaining rows don't run.
+    r = await request(server, "POST", "/api/v1/users/validate", {
+      token: gen.token,
+      body: {
+        users: [
+          { badge: "5001", agency: "rcso", firstName: "A", lastName: "One", email: "a1@x.org" },
+          { badge: "5002", agency: "rcso", firstName: "B", lastName: "Two", email: "b2@x.org" },
+        ],
+      },
+    });
+    const revokeReq = r.body.requestId;
+    approve(revokeReq);
+    let checks = 0;
+    apiTokens.isTokenActive = async () => ++checks < 2;
+    r = await request(server, "POST", `/api/v1/requests/${revokeReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.body.result.ok, 1);
+    assert.match(r.body.result.results[1].error, /revoked/);
+    apiTokens.isTokenActive = async () => true;
+    assert.strictEqual(created.length, 2);
+
+    // Every row fails at write time (e.g. the template changed between rows): failed, not done.
+    r = await request(server, "POST", "/api/v1/users/validate", {
+      token: gen.token,
+      body: { users: [{ badge: "6001", agency: "rcso", firstName: "F", lastName: "Ail", email: "f@x.org" }] },
+    });
+    const allFailReq = r.body.requestId;
+    approve(allFailReq);
+    usersSvc.createUser = async (payload, opts) => {
+      if (opts.dryRun) return realCreate(payload, opts);
+      const e = new Error("This user's details changed since the request was approved");
+      e.code = "PLAN_CHANGED";
+      throw e;
+    };
+    r = await request(server, "POST", `/api/v1/requests/${allFailReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.body.status, "failed");
+    assert.match(r.body.result.results[0].error, /changed since the request was approved/);
+    usersSvc.createUser = realCreate;
+
+    // A request saved by another schema version doesn't run.
+    r = await request(server, "POST", "/api/v1/users/validate", {
+      token: gen.token,
+      body: { users: [{ badge: "7001", agency: "rcso", firstName: "V", lastName: "Er", email: "v@x.org" }] },
+    });
+    Object.assign(approve(r.body.requestId), { schema_version: 999 });
+    r = await request(server, "POST", `/api/v1/requests/${r.body.requestId}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 409);
+    assert.match(r.body.error, /older portal version/);
+
+    // An admin marks the run failed between rows: the rest don't run, and the
+    // response reflects the stored state rather than "done".
+    r = await request(server, "POST", "/api/v1/users/validate", {
+      token: gen.token,
+      body: {
+        users: [
+          { badge: "8001", agency: "rcso", firstName: "C", lastName: "One", email: "c1@x.org" },
+          { badge: "8002", agency: "rcso", firstName: "D", lastName: "Two", email: "d2@x.org" },
+        ],
+      },
+    });
+    const markReq = r.body.requestId;
+    approve(markReq);
+    let beats = 0;
+    const realBeat = apiRequests.heartbeat;
+    apiRequests.heartbeat = async (id) => {
+      if (++beats === 2) {
+        markedFailed.add(id);
+        Object.assign(store.get(id), { status: "failed", error: "Marked failed by matt" });
+      }
+      return realBeat(id);
+    };
+    const before = created.length;
+    const realFinish = apiRequests.finish;
+    apiRequests.finish = async (id, args) => (store.get(id).status === "executing" ? realFinish(id, args) : null);
+    r = await request(server, "POST", `/api/v1/requests/${markReq}/execute`, { token: gen.token });
+    assert.strictEqual(created.length, before + 1, "second row not run");
+    assert.match(r.body.result.results[1].error, /marked failed/);
+    assert.strictEqual(r.body.status, "failed", "response shows the stored state");
+    apiRequests.heartbeat = realBeat;
+    apiRequests.finish = realFinish;
 
     // Agencies need the flag.
     r = await request(server, "POST", "/api/v1/agencies/validate", { token: gen.token, body: { name: "X" } });
     assert.strictEqual(r.status, 403);
 
+    // Agency fields are allowlisted: admin group grants and request links never reach the store.
+    activeRow = row({ all_agencies: true, agency_suffixes: [], can_create_agencies: true });
+    const agenciesRoutes = require("../routes/agencies.routes");
+    const savedAgencyCreate = agenciesRoutes.createAgencyFromPayload;
+    const agencyCalls = [];
+    agenciesRoutes.createAgencyFromPayload = async (input, opts) => {
+      agencyCalls.push({ input, opts });
+      return opts.dryRun ? { dryRun: true, preview: { ...input } } : { mainGroup: { name: "tak_NEW" } };
+    };
+    r = await request(server, "POST", "/api/v1/agencies/validate", {
+      token: gen.token,
+      body: {
+        name: "New Agency", suffix: "new", groupPrefix: "NEW", state: "TN", color: "Blue",
+        allowedAdminGroupIds: ["g-admins"], adminGroups: ["authentik Admins"], sourceUserRequestId: "abc", isActive: false,
+      },
+    });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    for (const bad of ["allowedAdminGroupIds", "adminGroups", "sourceUserRequestId", "isActive"]) {
+      assert.ok(!(bad in agencyCalls[0].input), `${bad} must not pass through`);
+    }
+    // The groups and Data Sync settings it will create are part of the plan.
+    const agencyReq = r.body.requestId;
+    assert.ok(store.get(agencyReq).plan.effects.adminGroup, "admin group in plan");
+    assert.ok(Array.isArray(store.get(agencyReq).plan.effects.groups));
+    assert.ok("dataSyncSettings" in store.get(agencyReq).plan.effects);
+    approve(agencyReq);
+    r = await request(server, "POST", `/api/v1/requests/${agencyReq}/execute`, { token: gen.token });
+    assert.strictEqual(r.body.status, "done");
+    assert.ok(!("allowedAdminGroupIds" in agencyCalls.at(-1).input));
+    assert.deepStrictEqual(agencyCalls.at(-1).opts.expectedPlan, store.get(agencyReq).plan, "write bound to approved plan");
+    assert.deepStrictEqual(agencyCalls.at(-1).opts.auditDetails, {
+      api_token: "Test token", api_request: agencyReq, approved_by: "matt",
+    });
+
+    // A settings change between approval and execute (e.g. auto-create groups) invalidates it.
+    r = await request(server, "POST", "/api/v1/agencies/validate", {
+      token: gen.token,
+      body: { name: "Other Agency", suffix: "oth", groupPrefix: "OTH", state: "TN", color: "Blue" },
+    });
+    const agencyReq2 = r.body.requestId;
+    approve(agencyReq2);
+    const realDescribe = agenciesRoutes.describeAgencyCreateEffects;
+    agenciesRoutes.describeAgencyCreateEffects = (a) => ({ ...realDescribe(a), groups: [{ scope: "state", name: "tak_TN Interop" }] });
+    r = await request(server, "POST", `/api/v1/requests/${agencyReq2}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 409);
+    agenciesRoutes.describeAgencyCreateEffects = realDescribe;
+
+    // A failure part-way through an agency create says some parts may exist.
+    r = await request(server, "POST", "/api/v1/agencies/validate", {
+      token: gen.token,
+      body: { name: "Third Agency", suffix: "thd", groupPrefix: "THD", state: "TN", color: "Blue" },
+    });
+    approve(r.body.requestId);
+    agenciesRoutes.createAgencyFromPayload = async (input, opts) => {
+      if (opts.dryRun) return { dryRun: true, preview: { ...input } };
+      throw new Error("Data Sync down");
+    };
+    r = await request(server, "POST", `/api/v1/requests/${r.body.requestId}/execute`, { token: gen.token });
+    assert.match(r.body.error, /Some parts may already exist/);
+    agenciesRoutes.createAgencyFromPayload = savedAgencyCreate;
+
     // Mutual aid needs the flag, and passwords never come back.
-    r = await request(server, "POST", "/api/v1/mutual-aid", { token: gen.token, body: { type: "EVENT", title: "Fair" } });
+    activeRow = row();
+    r = await request(server, "POST", "/api/v1/mutual-aid/validate", { token: gen.token, body: { type: "EVENT", title: "Fair" } });
     assert.strictEqual(r.status, 403);
+    r = await request(server, "POST", "/api/v1/mutual-aid", { token: gen.token, body: { type: "EVENT", title: "Fair" } });
+    assert.strictEqual(r.status, 410);
     activeRow = row({ can_create_mutual_aid: true });
     let createArgs = null;
     const secretItem = (title, type) => ({
@@ -273,24 +529,33 @@ async function request(server, method, path, { token, body } = {}) {
       title,
       type,
       username: "ma-fair",
+      groupName: "MA - Fair",
       password: "secret!",
       enrollmentQr: { enrollUrl: "tak://com.atakmap.app/enroll?token=secret!" },
       somethingNew: "secret!",
+    });
+    mutualAid.previewCreate = async (o) => ({
+      type: o.type, title: o.title, username: "ma-fair", groupName: "MA - Fair", expireEnabled: false, expireAt: null,
     });
     mutualAid.create = async (o) => {
       createArgs = o;
       return secretItem(o.title, o.type);
     };
     // Caller can't pick an existing group (e.g. an admin group) or the password.
-    r = await request(server, "POST", "/api/v1/mutual-aid", {
+    r = await request(server, "POST", "/api/v1/mutual-aid/validate", {
       token: gen.token,
       body: { type: "EVENT", title: "Fair", groupMode: "existing", existingGroupId: "admins", password: "Known1!pass" },
     });
     assert.strictEqual(r.status, 200);
+    assert.strictEqual(createArgs, null, "validate creates nothing");
+    approve(r.body.requestId);
+    r = await request(server, "POST", `/api/v1/requests/${r.body.requestId}/execute`, { token: gen.token });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
     assert.strictEqual(createArgs.groupMode, "new");
+    assert.strictEqual(createArgs.expectedPlan.username, "ma-fair", "write bound to approved plan");
     assert.ok(!("existingGroupId" in createArgs));
     assert.ok(!("password" in createArgs));
-    assert.strictEqual(r.body.item.username, "ma-fair");
+    assert.strictEqual(r.body.result.username, "ma-fair");
     assert.ok(!JSON.stringify(r.body).includes("secret!"), "no secret anywhere in the response");
 
     const savedList = mutualAid.listForUserWithCertStatus;

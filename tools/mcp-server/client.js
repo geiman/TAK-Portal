@@ -58,11 +58,11 @@ export function createPortalClient({ baseUrl, token, fetchImpl = globalThis.fetc
       if (agency) qs.set("agencySuffix", agency);
       return call("GET", `/users/search?${qs}`);
     },
-    validateUsers: (users) => call("POST", "/users/validate", { users }),
-    createUsers: (users) => call("POST", "/users", { users }),
-    validateAgency: (agency) => call("POST", "/agencies/validate", agency),
-    createAgency: (agency) => call("POST", "/agencies", agency),
+    requestUsers: (users) => call("POST", "/users/validate", { users }),
+    requestAgency: (agency) => call("POST", "/agencies/validate", agency),
     listMutualAid: () => call("GET", "/mutual-aid"),
-    createMutualAid: (item) => call("POST", "/mutual-aid", item),
+    requestMutualAid: (item) => call("POST", "/mutual-aid/validate", item),
+    requestStatus: (id) => call("GET", `/requests/${encodeURIComponent(id)}`),
+    executeRequest: (id) => call("POST", `/requests/${encodeURIComponent(id)}/execute`, {}),
   };
 }

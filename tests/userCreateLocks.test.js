@@ -112,6 +112,30 @@ function fakeClient({ usernames = [], emails = {} } = {}) {
   await usersSvc.createUser(base, { waitForOutbox: false });
   assert.deepStrictEqual(order, ["lock", "lock", "insert"]);
 
+  // The dry run reports the full effect (no timestamp); a real create with a
+  // matching expectedEffect writes, a mismatching one writes nothing.
+  const dry = await usersSvc.createUser({ ...base, badge: "1002" }, { dryRun: true });
+  assert.ok(dry.effect && !("created_at" in dry.effect.attributes));
+  assert.deepStrictEqual(dry.effect.groupIds, ["g1"]);
+  order.length = 0;
+  await usersSvc.createUser({ ...base, badge: "1002" }, { waitForOutbox: false, expectedEffect: dry.effect });
+  assert.deepStrictEqual(order, ["lock", "lock", "insert"]);
+  // Template now resolves to another group after approval.
+  directoryRepo.getGroupsByNames = async () => [{ pk: "g-admins", name: "RCSO - Patrol" }];
+  order.length = 0;
+  await assert.rejects(
+    usersSvc.createUser({ ...base, badge: "1002" }, { waitForOutbox: false, expectedEffect: dry.effect }),
+    (e) => e.code === "PLAN_CHANGED"
+  );
+  assert.deepStrictEqual(order, [], "nothing locked or written");
+  // Agency color changed after approval: also refused.
+  directoryRepo.getGroupsByNames = async () => [{ pk: "g1", name: "RCSO - Patrol" }];
+  agenciesStore.load = () => [{ name: "Riverbend County Sheriff's Office", suffix: "rcso", groupPrefix: "RCSO", color: "Red" }];
+  await assert.rejects(
+    usersSvc.createUser({ ...base, badge: "1002" }, { waitForOutbox: false, expectedEffect: dry.effect }),
+    (e) => e.code === "PLAN_CHANGED"
+  );
+
   Object.assign(agenciesStore, { load: saved.load });
   templatesStore.load = saved.tpl;
   Object.assign(directoryRepo, {

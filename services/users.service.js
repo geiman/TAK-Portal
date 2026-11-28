@@ -1512,6 +1512,20 @@ async function createUser(
   const folderRaw = String(getString("AUTHENTIK_USER_PATH", "")).trim();
   if (folderRaw) payload.path = normalizePath(folderRaw);
 
+  // Everything this create would write, minus the timestamp. The token API's
+  // approval binds to this, and the real create refuses to write if it no
+  // longer matches (a template, group or agency changed after approval).
+  const { created_at: _createdAt, ...effectAttributes } = attributes;
+  const effect = {
+    username,
+    email: mail || null,
+    name,
+    path: payload.path || null,
+    attributes: effectAttributes,
+    groupIds: groupsToApply.map((g) => String(g.pk)).sort(),
+    hasPassword: !!pwd,
+  };
+
   // Validate-only mode (API /api/v1 and the MCP server): every check above has
   // run, nothing has been written. Report what would be created.
   if (opts.dryRun === true) {
@@ -1542,10 +1556,21 @@ async function createUser(
         role: resolvedRole,
         radioCallsign: radioCall || null,
         groups: groupsToApply.map((g) => g.name),
+        groupIds: groupsToApply.map((g) => String(g.pk)),
         password: pwd ? "provided" : mail ? "set by user from onboarding email" : "none",
       },
+      effect,
       warnings,
     };
+  }
+
+  if (opts.expectedEffect) {
+    const { canonicalJson } = require("./apiRequests.service");
+    if (canonicalJson(effect) !== canonicalJson(opts.expectedEffect)) {
+      const err = new Error("This user's details changed since the request was approved (template, groups or agency). Not created.");
+      err.code = "PLAN_CHANGED";
+      throw err;
+    }
   }
 
   const groupPks = groupsToApply.map((g) => String(g.pk));
@@ -1655,10 +1680,14 @@ async function createDirectoryUser(
   const displayName = String(name || "").trim();
   if (!displayName) throw new Error("Name is required");
 
+  // opts.frozenPath (null = no folder): a path already approved, used as-is so
+  // a settings change during an earlier await can't move the user elsewhere.
   const folderRaw =
-    pathOverride != null && String(pathOverride).trim()
-      ? String(pathOverride).trim()
-      : String(getString("AUTHENTIK_USER_PATH", "")).trim();
+    "frozenPath" in opts
+      ? String(opts.frozenPath || "").trim()
+      : pathOverride != null && String(pathOverride).trim()
+        ? String(pathOverride).trim()
+        : String(getString("AUTHENTIK_USER_PATH", "")).trim();
   const payloadPath = folderRaw ? normalizePath(folderRaw) : undefined;
   const ids = (Array.isArray(groupPks) ? groupPks : []).map((x) => String(x).trim()).filter(Boolean);
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;

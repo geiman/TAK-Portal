@@ -16,24 +16,33 @@ Oh My Pi talking to a model served by oMLX.
   Users get their groups from the agency's templates.
 - **The usual checks still run**, because the API calls the same `createUser`
   code as the Users page: duplicate usernames, duplicate emails
-  (`USERS_BLOCK_DUPLICATE_EMAIL`), the password policy, inactive agencies and
-  unknown templates.
-- **Validate first.** Every create has a validate endpoint that runs all the
-  checks and writes nothing. A batch also catches duplicates inside itself.
+  (`USERS_BLOCK_DUPLICATE_EMAIL`), inactive agencies and unknown templates.
+- **Every user needs an email, and the API never takes a password.** Users set
+  their password from the onboarding email, so a hostile spreadsheet can't
+  create an account whose password someone else knows.
+- **A person approves every change.** The token can only propose a change. A
+  validate endpoint runs every check, writes nothing and records a pending
+  request. A global admin approves or rejects it under Server Settings, then API
+  Requests. The page shows exactly what will run. Only then can the token run it,
+  once, within 30 minutes. Running it repeats every check and refuses if anything
+  changed since approval, for example a username was taken or a template was
+  edited. The LLM can't approve anything, even if an email tells it to.
 - **Optional permissions.** Creating agencies needs an All agencies token with
   *Can create agencies*. Creating mutual aid needs *Can create mutual aid*.
 - **No passwords come back.** Mutual aid passwords stay in the portal. Open the
   Mutual Aid page for the packet and QR code.
-- **Audited.** Every create is logged in the Audit Log with the actor
-  `<token name> (API token)` and `created_method: api`. Revoking a token, or using
-  *Revoke all*, takes effect immediately.
+- **Audited.** Approvals and rejections are logged with your name. Every create
+  is logged with the actor `<token name> (API token)`, `created_method: api`, the
+  request ID and who approved it. Revoking a token, or using *Revoke all*, takes
+  effect immediately, including between rows of a batch that is already running.
 - **Identity headers are ignored** on `/api/v1`. Every request needs
   `Authorization: Bearer tpk_...`.
 
 ## 1. Deploy
 
-Update the portal as usual. Migration `011_api_tokens.sql` runs automatically at
-startup and creates the `api_tokens` table. You don't need any new settings or
+Update the portal as usual. Migrations `011_api_tokens.sql` to
+`013_api_requests.sql` run automatically at startup. They create the
+`api_tokens` and `api_requests` tables and two indexes on `users`. You don't need any new settings or
 `.env` values.
 
 ## 2. Route `/api/v1` around Authentik in Caddy
@@ -129,24 +138,25 @@ supports tools, such as recent Qwen instruct models.
 
 | Tool | What it does |
 | --- | --- |
-| `whoami` | Shows the token's agencies, permissions and password policy |
+| `whoami` | Shows the token's agencies and permissions |
 | `list_agencies` | Lists agencies with abbreviation, suffix and templates |
 | `search_users` | Searches existing users, to check for existing accounts |
 | `read_spreadsheet` | Reads a local `.xlsx`, `.csv` or `.tsv` file into rows. Old `.xls` files must be saved as `.xlsx` first |
-| `validate_users` | Runs every check and writes nothing. Returns a per-row preview, warnings and errors |
-| `create_users` | Creates up to 200 users. Rows succeed or fail independently |
-| `validate_agency` / `create_agency` | Checks or creates a new agency and its groups |
-| `list_mutual_aid` / `create_mutual_aid` | Lists or creates mutual aid entries |
+| `request_users` | Checks up to 200 users and proposes creating the ones that pass. Returns a per-row preview, warnings, errors and a request ID |
+| `request_agency` | Checks and proposes a new agency and its groups |
+| `list_mutual_aid` / `request_mutual_aid` | Lists mutual aid entries, or proposes a new one |
+| `request_status` | Shows whether a request is pending, approved, rejected, expired, done or failed |
+| `execute_request` | Runs a request you approved. It runs once |
 
-The server's instructions tell the model to validate, show you the preview, and
-create only after you confirm.
+No tool creates anything directly. The model proposes, you approve in the portal
+(Server Settings, then API Requests), and then the model runs the approved request.
 
 Example prompt:
 
 > Here is an email from the Riverbend County Sheriff's Office asking for accounts
 > for the people in the attached roster at ~/Downloads/roster.xlsx. Create them
-> in TAK Portal under RCSO with their default template. Validate first and show
-> me the list before creating anything.
+> in TAK Portal under RCSO with their default template. Show me the preview, then
+> wait until I've approved it in the portal.
 
 ## HTTP API reference
 
@@ -154,35 +164,51 @@ All requests use `Authorization: Bearer tpk_...` and send and receive JSON.
 
 | Method & path | Body / query | Notes |
 | --- | --- | --- |
-| `GET /api/v1/me` | | Token info, agencies in scope, password policy |
+| `GET /api/v1/me` | | Token info and agencies in scope |
 | `GET /api/v1/agencies` | `?templates=false` | Agencies in scope, with templates |
 | `GET /api/v1/agencies/:ref/templates` | | `:ref` is a suffix, abbreviation or name |
 | `GET /api/v1/users/search` | `?q=&agencySuffix=&page=&pageSize=` | Same search as the Users page |
-| `POST /api/v1/users/validate` | `{ "users": [ ... ] }` | Writes nothing |
-| `POST /api/v1/users` | `{ "users": [ ... ] }` or one user object | Up to 200 per request |
-| `POST /api/v1/agencies/validate` | agency object | Needs *Can create agencies* |
-| `POST /api/v1/agencies` | agency object | Needs *Can create agencies* |
+| `POST /api/v1/users/validate` | `{ "users": [ ... ] }` or one user object | Up to 200 per request. Proposes the rows that pass |
+| `POST /api/v1/agencies/validate` | agency object | Needs *Can create agencies*. Only the agency fields below are used |
 | `GET /api/v1/mutual-aid` | | Passwords and enrollment QR data removed |
-| `POST /api/v1/mutual-aid` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |
+| `POST /api/v1/mutual-aid/validate` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |
+| `GET /api/v1/requests/:id` | | Status, preview and result of the token's own request |
+| `POST /api/v1/requests/:id/execute` | | Runs an approved request once. `409` if it isn't approved, already ran, expired or changed |
+
+The old `POST /api/v1/users`, `/agencies` and `/mutual-aid` return `410`.
+The validate endpoints write nothing except the pending request. A token can
+have at most 20 requests waiting at once.
+
+Agency fields: `name`, `type`, `county`, `countyAbbrev`, `state`, `suffix`,
+`groupPrefix`, `color`, `stateFederalAgency`, `usernameTokenPlacement`,
+`regionId`. Admin group settings are set in the portal.
 
 User row fields:
 
-- Required: `badge`, `agency` (suffix, abbreviation or exact name), `firstName`, `lastName`.
-- Optional: `email`, `password`, `template` (defaults to the agency's default template), `radioCallsign`, `role`.
+- Required: `badge`, `agency` (suffix, abbreviation or exact name), `firstName`, `lastName`, `email`.
+- Optional: `template` (defaults to the agency's default template), `radioCallsign`, `role`.
+- Not accepted: `password`. A row with one is refused.
 
-Batch responses look like this:
+A validate response looks like this:
 
 ```json
 {
-  "dryRun": true, "total": 2, "ok": 1, "failed": 1,
-  "results": [
-    { "index": 0, "ok": true, "username": "1001rcso",
-      "preview": { "name": "Doe, John", "template": "Patrol", "groups": ["RCSO - Patrol"] },
-      "warnings": [] },
-    { "index": 1, "ok": false, "error": "A user with this email address already exists (jdoe.rcso)." }
-  ]
+  "ok": true, "requestId": "3f2a…", "status": "pending", "expiresAt": "…",
+  "preview": {
+    "total": 2, "ok": 1, "failed": 1,
+    "results": [
+      { "index": 0, "ok": true, "username": "1001rcso",
+        "preview": { "name": "Doe, John", "template": "Patrol", "groups": ["RCSO - Patrol"] },
+        "warnings": [] },
+      { "index": 1, "ok": false, "error": "A user with this email address already exists (jdoe.rcso)." }
+    ]
+  },
+  "message": "Nothing has been changed. A person must approve this request in TAK Portal …"
 }
 ```
+
+After you approve it, `POST /api/v1/requests/<requestId>/execute` returns the
+request with `status: "done"` and a `result` of the same per-row shape.
 
 A created row can report `"syncPending": true`. That means the user was saved in
 the portal and is still being pushed to Authentik in the background. Batches of

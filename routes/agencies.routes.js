@@ -440,6 +440,71 @@ function agencyErrorMessage(err, fallback) {
   return err?.message || fallback;
 }
 
+/**
+ * Everything creating this agency would also create, from current settings:
+ * its admin group, auto-created agency/county/region/state groups, and the
+ * Auto Create Data Sync settings that decide which missions are made. Used by
+ * the token API so an approval covers these effects too.
+ */
+// Read once so the plan check and the writes after it use the same settings,
+// even if an admin edits them while a write is in flight.
+function snapshotAgencyCreateSettings(a) {
+  return {
+    config: autoCreateGroupsSvc.getAutoCreateConfig(),
+    regionName: require("../services/regions.service").getRegionName(a?.regionId),
+    dataSyncConfig: autoCreateDataSyncSvc.getAutoCreateDataSyncConfig(),
+  };
+}
+
+function describeAgencyCreateEffects(a, snap = snapshotAgencyCreateSettings(a)) {
+  const config = snap.config;
+  const groups = [];
+  if (config.agencyEnabled) {
+    for (const t of config.agencyTitles.length ? config.agencyTitles : ["Main"]) {
+      const n = autoCreateGroupsSvc.buildAgencyGroupName(a.groupPrefix, t);
+      if (n) groups.push({ scope: "agency", name: n });
+    }
+  }
+  const county = String(a?.county || "").trim();
+  if (config.countyEnabled && county && !a?.stateFederalAgency) {
+    for (const t of config.countyTitles.length ? config.countyTitles : ["Interop"]) {
+      const n = autoCreateGroupsSvc.buildCountyGroupName(county, t);
+      if (n) groups.push({ scope: "county (if missing)", name: n });
+    }
+  }
+  const regionName = snap.regionName;
+  if (config.regionEnabled && regionName) {
+    for (const t of config.regionTitles.length ? config.regionTitles : ["Interop"]) {
+      const n = autoCreateGroupsSvc.buildRegionGroupName(regionName, t);
+      if (n) groups.push({ scope: "region (if missing)", name: n });
+    }
+  }
+  const state = String(a?.state || "").trim().toUpperCase();
+  if (config.stateEnabled && state) {
+    for (const t of config.stateTitles.length ? config.stateTitles : ["Interop"]) {
+      const n = autoCreateGroupsSvc.buildStateGroupName(state, t);
+      if (n) groups.push({ scope: "state (if missing)", name: n });
+    }
+  }
+  return {
+    adminGroup: getAgencyAdminGroupName(a),
+    groups,
+    regionName: regionName || null,
+    dataSyncSettings: snap.dataSyncConfig,
+  };
+}
+
+// Token API runs pass stillRunning; if the request was marked failed while
+// this run was paused, stop before the next step instead of writing more.
+async function assertStillRunning(opts) {
+  if (typeof opts.stillRunning !== "function") return;
+  if (await opts.stillRunning()) return;
+  const e = new Error("The request was marked failed while it was running. Stopped; some changes may have been made.");
+  e.statusCode = 409;
+  e.code = "STOPPED";
+  throw e;
+}
+
 async function createAgencyFromPayload(body, opts = {}) {
   const actor = opts.actor || null;
   const requestInfo = opts.request || {};
@@ -489,13 +554,31 @@ async function createAgencyFromPayload(body, opts = {}) {
     return { dryRun: true, preview: a };
   }
 
+  // Token API: refuse before the first write if the agency or what it would
+  // also create (admin/auto groups, Data Sync settings) differs from what a
+  // person approved.
+  const snap = snapshotAgencyCreateSettings(a);
+  if (opts.expectedPlan) {
+    const { canonicalJson } = require("../services/apiRequests.service");
+    const actual = { agency: a, effects: describeAgencyCreateEffects(a, snap) };
+    if (canonicalJson(actual) !== canonicalJson(opts.expectedPlan)) {
+      const e = new Error("The agency or the groups it would create changed since the request was approved. Nothing was created.");
+      e.statusCode = 409;
+      e.code = "PLAN_CHANGED";
+      throw e;
+    }
+  }
+
   try {
     await ensureAgencyAdminGroupExists(a);
+    await assertStillRunning(opts);
     autoCreateResult = await autoCreateGroupsSvc.ensureAutoCreateGroupsForAgency(
       a,
-      actor
+      actor,
+      { config: snap.config, regionName: snap.regionName }
     );
   } catch (groupErr) {
+    if (groupErr?.code === "STOPPED") throw groupErr;
     const e = new Error(
       agencyErrorMessage(groupErr, "Failed to create required agency groups")
     );
@@ -504,8 +587,11 @@ async function createAgencyFromPayload(body, opts = {}) {
   }
 
   let dsResult = null;
+  await assertStillRunning(opts);
   try {
-    dsResult = await autoCreateDataSyncSvc.ensureAutoCreateDataSyncForAgency(a);
+    dsResult = await autoCreateDataSyncSvc.ensureAutoCreateDataSyncForAgency(a, {
+      config: snap.dataSyncConfig,
+    });
   } catch (dsErr) {
     console.warn(
       "[agencies] Auto Create Data Sync failed:",
@@ -581,7 +667,7 @@ async function createAgencyFromPayload(body, opts = {}) {
     action: "CREATE_AGENCY",
     targetType: "agency",
     targetId: String(a?.suffix || ""),
-    details: a,
+    details: { ...a, ...(opts.auditDetails || {}) },
   });
 
   const mainGroup = mainGroupResult
@@ -1923,3 +2009,4 @@ router.post("/:index/auto-approve/disable", (req, res) => {
 
 module.exports = router;
 module.exports.createAgencyFromPayload = createAgencyFromPayload;
+module.exports.describeAgencyCreateEffects = describeAgencyCreateEffects;
