@@ -721,8 +721,11 @@ app.use(
   requireCloudtakMarketplaceEnabled,
   require("./routes/cloudtakMarketplace.routes")
 );
-app.use("/api/integrations", requirePermission("page.integrations"), require("./routes/integrations.routes"));
-app.use("/api/ssh", requirePermission("page.integrations"), require("./routes/ssh.routes"));
+// Integrations and SSH are global-admin only, whatever the permission
+// overrides say: they run remote commands, hand out integration private keys
+// and put service accounts in any group.
+app.use("/api/integrations", requireGlobalAdminRole, requirePermission("page.integrations"), require("./routes/integrations.routes"));
+app.use("/api/ssh", requireGlobalAdminRole, requirePermission("page.integrations"), require("./routes/ssh.routes"));
 app.use("/api/map", requireMapAccess, requireLiveMapEnabled, require("./routes/map.routes"));
 app.use(
   "/api/channel-patch",
@@ -1140,7 +1143,7 @@ app.get("/mutual-aid", requirePermission("page.mutual_aid"), (req, res) => {
   }
   res.render("mutual-aid", { enrollmentFlyerHtml, flyerUserAgreement });
 }); //require Global Admin
-app.get("/integrations", requirePermission("page.integrations"), (req, res) =>
+app.get("/integrations", requireGlobalAdminRole, requirePermission("page.integrations"), (req, res) =>
   res.render("integrations")
 );
 

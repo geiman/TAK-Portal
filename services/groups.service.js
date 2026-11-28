@@ -1246,6 +1246,30 @@ async function loadUserPksByAgencySuffixes({
   return pks;
 }
 
+// Source groups for mass assign/unassign: an agency admin may only use
+// groups they can see on the Groups page, so the source can't be used to
+// learn the members of other groups.
+async function assertUserMaySeeGroups(authUser, groupIds) {
+  if (accessSvc.getAgencyAccess(authUser || null).isGlobalAdmin) return;
+  for (const id of groupIds) {
+    const g = await getGroupById(id);
+    if (!g || accessSvc.filterGroupsForUser(authUser, [g]).length !== 1) {
+      const e = new Error("You do not have permission to use that source group.");
+      e.status = 403;
+      e.statusCode = 403;
+      throw e;
+    }
+  }
+}
+
+function assertUserMayModifyGroup(authUser, group) {
+  if (accessSvc.canUserModifyGroup(authUser || null, group)) return;
+  const e = new Error("You do not have permission to change members of that group.");
+  e.status = 403;
+  e.statusCode = 403;
+  throw e;
+}
+
 // ---------- Mass assign / unassign ----------
 async function massAssignUsersToGroup({ groupId, suffixes, sourceGroupIds, userIds, authUser, onProgress } = {}) {
   const emitProgress = (p) => {
@@ -1255,8 +1279,11 @@ async function massAssignUsersToGroup({ groupId, suffixes, sourceGroupIds, userI
   const gid = normalizeId(groupId);
   if (!gid) throw new Error("Target group is required");
 
-  // Block protected groups
-  await assertGroupNotActionLocked(gid);
+  // Block protected groups, and groups this admin may not change: an agency
+  // admin may only add to / remove from groups their agency owns (or that the
+  // agency was granted on the Agencies page), never e.g. the global admin group.
+  const targetGroup = await assertGroupNotActionLocked(gid);
+  assertUserMayModifyGroup(authUser, targetGroup);
 
   // Strategy 1: explicit users
   const explicitUsers = normalizeIdList(userIds);
@@ -1279,6 +1306,7 @@ async function massAssignUsersToGroup({ groupId, suffixes, sourceGroupIds, userI
 
   // Strategy 2: users with an existing group (allow multiple)
   const srcGids = normalizeIdList(sourceGroupIds);
+  await assertUserMaySeeGroups(authUser, srcGids);
   if (srcGids.length) {
     emitProgress({ phase: "matching", total: srcGids.length, processed: 0, matched: 0 });
     const memberPks = await directoryRepo.listUserPksByGroupIds(srcGids);
@@ -1406,8 +1434,11 @@ async function massUnassignUsersFromGroup({ groupId, suffixes, sourceGroupIds, u
   const gid = normalizeId(groupId);
   if (!gid) throw new Error("Target group is required");
 
-  // Block protected groups
-  await assertGroupNotActionLocked(gid);
+  // Block protected groups, and groups this admin may not change: an agency
+  // admin may only add to / remove from groups their agency owns (or that the
+  // agency was granted on the Agencies page), never e.g. the global admin group.
+  const targetGroup = await assertGroupNotActionLocked(gid);
+  assertUserMayModifyGroup(authUser, targetGroup);
 
   // Strategy 1: explicit users
   const explicitUsers = normalizeIdList(userIds);
@@ -1432,6 +1463,7 @@ async function massUnassignUsersFromGroup({ groupId, suffixes, sourceGroupIds, u
 
   // Strategy 2: users with an existing group (allow multiple)
   const srcGids = normalizeIdList(sourceGroupIds);
+  await assertUserMaySeeGroups(authUser, srcGids);
   if (srcGids.length) {
     emitProgress({ phase: "matching", total: srcGids.length, processed: 0, matched: 0 });
     const memberPks = await directoryRepo.listUserPksByGroupIds(srcGids);

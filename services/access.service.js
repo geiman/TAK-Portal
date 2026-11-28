@@ -746,14 +746,16 @@ function canUserModifyGroup(authUser, group) {
   const access = getAgencyAccess(authUser);
   if (access.isGlobalAdmin) return true;
   if (!group || group.pk == null) return false;
-  const pk = String(group.pk).trim();
+  // A group is known by its Authentik pk or its portal UUID; records (agency
+  // grants, mutual aid) may hold either, so every alias is checked.
+  const ids = [...new Set([group.pk, group.uuid, group.id, group.authentik_pk].map((v) => String(v ?? "").trim()).filter(Boolean))];
   const allowedExtraIds = getAllowedAdminGroupIdsForUser(authUser);
-  if (allowedExtraIds && pk && allowedExtraIds.has(pk)) return true;
+  if (allowedExtraIds && ids.some((id) => allowedExtraIds.has(id))) return true;
   try {
     const mutualAidSvc = require("./mutualAid.service");
     if (
       typeof mutualAidSvc.userCanModifyMutualAidGroup === "function" &&
-      mutualAidSvc.userCanModifyMutualAidGroup(authUser, pk)
+      ids.some((id) => mutualAidSvc.userCanModifyMutualAidGroup(authUser, id))
     ) {
       return true;
     }

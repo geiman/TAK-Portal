@@ -399,6 +399,11 @@ router.post("/", async (req, res) => {
             "You may only create agency-specific groups for your own agency.",
         });
       }
+      // Not a name the portal treats as an admin, mutual aid or locked group.
+      const reasons = require("../services/groupPolicy.service").protectedNameReasons(name);
+      if (reasons.length) {
+        return res.status(403).json({ error: `You can't give a group that name (${reasons.join(", ")}).` });
+      }
     }
 
     if (matchedAgency && !agencies.isAgencyActive(matchedAgency)) {
@@ -526,6 +531,17 @@ router.patch("/:groupId", async (req, res) => {
     const description = hasDescription ? String(req.body.description || "").trim() : undefined;
 
     const before = await groups.getGroupById(req.params.groupId).catch(() => null);
+    // Agency admins may only rename groups they may change, and not to a name
+    // the portal treats as an admin, mutual aid or locked group.
+    if (!access.isGlobalAdmin) {
+      if (!before || !accessSvc.canUserModifyGroup(authUser, before)) {
+        return res.status(403).json({ error: "You do not have permission to change that group." });
+      }
+      const reasons = require("../services/groupPolicy.service").protectedNameReasons(name);
+      if (reasons.length) {
+        return res.status(403).json({ error: `You can't give a group that name (${reasons.join(", ")}).` });
+      }
+    }
     const out = await groups.renameGroup(req.params.groupId, name, {
       description,
       private: access.isGlobalAdmin ? privateStatus : undefined,
@@ -567,6 +583,10 @@ router.delete("/:groupId", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
     const before = await groups.getGroupById(req.params.groupId).catch(() => null);
+    // Agency admins may only delete groups they may change.
+    if (!accessSvc.getAgencyAccess(authUser).isGlobalAdmin && (!before || !accessSvc.canUserModifyGroup(authUser, before))) {
+      return res.status(403).json({ error: "You do not have permission to delete that group." });
+    }
     const out = await groups.deleteGroupWithCleanup(req.params.groupId);
 
     auditSvc.logEvent({
@@ -614,7 +634,7 @@ router.post("/mass-assign", async (req, res) => {
 
     res.json({ success: true, ...out });
   } catch (err) {
-    res.status(400).json({ error: toErrorPayload(err) });
+    res.status(err?.statusCode || err?.status || 400).json({ error: toErrorPayload(err) });
   }
 });
 
@@ -778,7 +798,7 @@ router.post("/mass-unassign", async (req, res) => {
 
     res.json({ success: true, ...out });
   } catch (err) {
-    res.status(400).json({ error: toErrorPayload(err) });
+    res.status(err?.statusCode || err?.status || 400).json({ error: toErrorPayload(err) });
   }
 });
 

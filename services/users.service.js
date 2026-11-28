@@ -3065,8 +3065,25 @@ async function setUserGroups(userId, groupIds, opts = {}) {
     };
   }
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
+  let writtenPks = groupPks;
   const outboxId = await db.withTransaction(async (c) => {
-    await directoryRepo.setUserMemberships(userBefore.uuid || userBefore.id, groupPks, c);
+    let finalPks = groupPks;
+    // opts.keepGroups(currentGroups) -> groups to keep: decided on the
+    // memberships as they are now, with the user's membership lock held, so a
+    // change another admin made a moment ago isn't undone by this replace.
+    if (typeof opts.keepGroups === "function") {
+      const uid = userBefore.uuid || userBefore.id;
+      await directoryRepo.lockUsersForMembershipChange([String(uid)], c);
+      const cur = await c.query(
+        "SELECT g.* FROM group_members gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = $1 AND g.pending_delete = false",
+        [uid]
+      );
+      const keep = opts.keepGroups(cur.rows.map(directoryRepo.rowToGroup)) || [];
+      const keepPks = keep.map((g) => (g.authentik_pk != null ? String(g.authentik_pk) : null)).filter(Boolean);
+      finalPks = [...new Set([...groupPks.map(String), ...keepPks])];
+    }
+    writtenPks = finalPks;
+    await directoryRepo.setUserMemberships(userBefore.uuid || userBefore.id, finalPks, c);
     if (payload.attributes) {
       await directoryRepo.updateLocalUser(userBefore.uuid || userBefore.id, { attributes: payload.attributes }, c);
     }
@@ -3079,7 +3096,7 @@ async function setUserGroups(userId, groupIds, opts = {}) {
         username: userBefore.username,
         payload: {
           authentikPk: userBefore.authentik_pk,
-          groupPks,
+          groupPks: finalPks,
           patch: payload.attributes ? { attributes: payload.attributes } : undefined,
         },
       },
@@ -3100,7 +3117,7 @@ async function setUserGroups(userId, groupIds, opts = {}) {
     scheduleDebouncedGroupsEmail({
       user: userBefore,
       beforeIds: userBefore?.groups || [],
-      afterIds: groupPks,
+      afterIds: writtenPks,
     });
   } catch (e) {
     console.error(
@@ -3108,7 +3125,7 @@ async function setUserGroups(userId, groupIds, opts = {}) {
       e?.message || e
     );
   }
-  return groupPks;
+  return writtenPks;
 }
 
 async function toggleUserActive(userId, isActive, opts = {}) {

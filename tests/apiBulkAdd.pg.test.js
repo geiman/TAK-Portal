@@ -216,6 +216,22 @@ async function run() {
     assert.deepStrictEqual(now.rows.map((r) => String(r.group_id)), [String(target)]);
   }
 
+  // A portal replace that keeps the groups the admin can't change decides
+  // that on the memberships at write time: one added after the page loaded stays.
+  {
+    const usersSvc = require("../services/users.service");
+    await db.query("DELETE FROM group_members WHERE user_id = $1", [e]);
+    await member(e, target);
+    await member(e, adminG); // added by someone else "after the page loaded"
+    const written = await usersSvc.setUserGroups(String(e), [String(patrol)], {
+      keepGroups: (current) => current.filter((g) => String(g.uuid || g.id) === String(adminG)),
+    });
+    const rows = await db.query("SELECT group_id FROM group_members WHERE user_id = $1 ORDER BY group_id", [e]);
+    assert.deepStrictEqual(rows.rows.map((r) => String(r.group_id)).sort(), [String(patrol), String(adminG)].sort());
+    assert.strictEqual(written.length, 2);
+    await db.query("DELETE FROM group_members WHERE user_id = $1 AND group_id = $2", [e, adminG]);
+  }
+
   // Deleting a group while a replacement holds one of its members' locks and
   // re-adds that group: no deadlock; the delete waits, then removes it.
   {
