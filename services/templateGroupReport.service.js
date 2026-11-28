@@ -74,7 +74,8 @@ async function buildTemplateGroupReport({
       for (const g of matches) {
         const c = policy.classifyProtectedGroup(g, { agencies });
         if (c.protected) issues.push({ group: name, groupId: String(g.pk), kind: "protected", reasons: c.reasons });
-        const owners = agencies.filter((a) => agenciesStore.isAgencyOwnedGroup(g, a));
+        // Same ownership rule the API uses when it checks a user's groups.
+        const owners = policy.groupOwners(g, agencies);
         if (!owners.length) {
           issues.push({ group: name, groupId: String(g.pk), kind: "shared" });
         } else if (owners.length > 1) {

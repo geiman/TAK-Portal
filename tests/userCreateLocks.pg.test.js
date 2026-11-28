@@ -158,6 +158,28 @@ async function run() {
     c2.release();
   }
 
+  // The token API's last group check re-reads groups with a share lock, so a
+  // concurrent change to the group (made private) waits for the create.
+  const g = await directoryRepo.insertLocalGroup({ name: "tak_RCSO Main", attributes: { created_type: "Agency" } });
+  const c3 = await db.getPool().connect();
+  const c4 = await db.getPool().connect();
+  try {
+    await c3.query("BEGIN");
+    const [byUuid] = await directoryRepo.getGroupsByPksForShare([g.pk], c3);
+    assert.strictEqual(byUuid?.name, "tak_RCSO Main");
+    assert.deepStrictEqual(await directoryRepo.getGroupsByPksForShare(["00000000-0000-0000-0000-000000000000", "999"], c3), []);
+    let updated = false;
+    const upd = c4
+      .query("UPDATE groups SET is_private = true WHERE id = $1", [g.pk])
+      .finally(() => (updated = true));
+    await new Promise((res) => setTimeout(res, 400));
+    assert.strictEqual(updated, false, "update should wait for the share lock");
+    await c3.query("COMMIT");
+    await upd;
+  } finally {
+    c3.release();
+    c4.release();
+  }
 }
 
 (async () => {

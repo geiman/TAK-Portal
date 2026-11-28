@@ -102,6 +102,30 @@ function classifyProtectedGroup(group, { agencies = agenciesStore.load() } = {})
   return { protected: reasons.length > 0, reasons };
 }
 
+/**
+ * Agencies that own a group. Current groups carry created_type=Agency and the
+ * agency's full name. Older ones may carry only the abbreviation, or nothing,
+ * and the portal still assigns them to an agency by name prefix
+ * (findAgencyForGroup); those count as owned here too, so an old group of an
+ * out-of-scope agency isn't mistaken for a shared one.
+ */
+const GEOGRAPHIC_TYPES = new Set(["state", "county", "region"]);
+
+function groupOwners(group, agencies = agenciesStore.load()) {
+  const list = Array.isArray(agencies) ? agencies : [];
+  const strict = list.filter((a) => agenciesStore.isAgencyOwnedGroup(group, a));
+  if (strict.length) return strict;
+  // Geographic groups are shared even if their name starts with some agency's
+  // prefix (an agency "TN" must not claim "tak_TN Interop"). Every other type
+  // still gets the name check: old agency groups were sometimes tagged Global
+  // or Generic, and refusing a real Global group that looks like an agency's
+  // is the safer mistake (the preflight report lists it).
+  const type = String(group?.attributes?.created_type || "").trim().toLowerCase();
+  if (GEOGRAPHIC_TYPES.has(type)) return [];
+  const legacy = agenciesStore.findAgencyForGroup(group, list);
+  return legacy ? [legacy] : [];
+}
+
 /** The in-scope agency that owns this group, or null. */
 function owningAgencyInScope(group, authUser, agencies = agenciesStore.load()) {
   const owner = (Array.isArray(agencies) ? agencies : []).filter((a) => agenciesStore.isAgencyOwnedGroup(group, a));
@@ -120,7 +144,45 @@ function isApiWritableGroup(group, authUser, { agencies = agenciesStore.load() }
   return !classifyProtectedGroup(group, { agencies }).protected;
 }
 
+/**
+ * Groups a new API-created user would join (from their template). Refused:
+ * protected groups, groups more than one agency claims, and groups owned by
+ * an agency outside the token's scope. Groups no agency owns (shared
+ * county/state/region ones an admin put in the template) are allowed and
+ * returned so the approver sees them.
+ * Returns { errors: string[], shared: [{ id, name }] }.
+ */
+function checkUserGroupsForApi(groupIds, groups, authUser, { agencies = agenciesStore.load() } = {}) {
+  const byId = new Map((Array.isArray(groups) ? groups : []).map((g) => [String(g?.pk), g]));
+  const errors = [];
+  const shared = [];
+  for (const id of Array.isArray(groupIds) ? groupIds : []) {
+    const g = byId.get(String(id));
+    if (!g) {
+      errors.push(`Group ${id} from the template was not found.`);
+      continue;
+    }
+    const c = classifyProtectedGroup(g, { agencies });
+    if (c.protected) {
+      errors.push(`Template group "${g.name}" can't be assigned through the API (${c.reasons.join(", ")}).`);
+      continue;
+    }
+    const owners = groupOwners(g, agencies);
+    if (owners.length > 1) {
+      errors.push(`Template group "${g.name}" is claimed by more than one agency; fix it in the portal.`);
+    } else if (owners.length === 1 && !accessSvc.isSuffixAllowed(authUser, owners[0].suffix)) {
+      // Don't name the other agency: it's outside this token's scope.
+      errors.push(`Template group "${g.name}" belongs to an agency this token can't access.`);
+    } else if (!owners.length) {
+      shared.push({ id: String(g.pk), name: g.name });
+    }
+  }
+  return { errors, shared };
+}
+
 module.exports = {
+  groupOwners,
+  checkUserGroupsForApi,
   nameKeys,
   privilegedGroupNameSet,
   protectedNameReasons,

@@ -320,12 +320,21 @@ async function ensureAutoCreateGroupsForAgency(agency, actor, opts = {}) {
   let mainGroup = null;
   let ledger = loadLedger();
   let ledgerDirty = false;
+  // opts.stillRunning (token API): checked before each group; once false the
+  // rest are skipped and the result says stopped, so the caller can still
+  // audit the groups already made.
+  let stopped = false;
+  const halted = async () => {
+    if (!stopped && typeof opts.stillRunning === "function" && !(await opts.stillRunning())) stopped = true;
+    return stopped;
+  };
 
   if (config.agencyEnabled) {
     const titles = config.agencyTitles.length
       ? config.agencyTitles
       : ["Main"];
     for (const title of titles) {
+      if (await halted()) break;
       const result = await ensureAgencyTitleGroup(agency, title, actor);
       results.push(result);
       if (!mainGroup) mainGroup = result;
@@ -342,6 +351,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor, opts = {}) {
     for (const title of titles) {
       const name = buildCountyGroupName(county, title);
       if (!name) continue;
+      if (await halted()) break;
       const result = await ensureGeoTitleGroup({
         scope: "county",
         detail: county,
@@ -367,6 +377,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor, opts = {}) {
     for (const title of titles) {
       const name = buildRegionGroupName(regionName, title);
       if (!name) continue;
+      if (await halted()) break;
       const result = await ensureGeoTitleGroup({
         scope: "region",
         detail: regionName,
@@ -389,6 +400,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor, opts = {}) {
     for (const title of titles) {
       const name = buildStateGroupName(state, title);
       if (!name) continue;
+      if (await halted()) break;
       const result = await ensureGeoTitleGroup({
         scope: "state",
         detail: state,
@@ -412,6 +424,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor, opts = {}) {
     createdGroups,
     results,
     config,
+    stopped,
   };
 }
 

@@ -1252,6 +1252,12 @@ async function create({
   if (userPk == null) {
     throw new Error("Mutual aid user was created locally but Authentik pk is not available yet.");
   }
+  if (typeof stillRunning === "function" && !(await stillRunning())) {
+    const e = new Error(`The request was marked failed while it was running. Stopped after creating group ${desiredGroupName} and user ${username}; the mutual aid entry was not saved.`);
+    e.statusCode = 409;
+    e.code = "STOPPED";
+    throw e;
+  }
 
   // 4) Persist record (stores password so QR can be regenerated later)
   // createdBy:

@@ -128,6 +128,24 @@ function fakeClient({ usernames = [], emails = {} } = {}) {
     (e) => e.code === "PLAN_CHANGED"
   );
   assert.deepStrictEqual(order, [], "nothing locked or written");
+  // groupGuard runs inside the transaction, after the locks and before the
+  // insert, with the transaction's client and the exact membership IDs.
+  directoryRepo.getGroupsByNames = async () => [{ pk: "g1", name: "RCSO - Patrol" }];
+  order.length = 0;
+  let guardArgs = null;
+  await assert.rejects(
+    usersSvc.createUser({ ...base, badge: "1003" }, {
+      waitForOutbox: false,
+      groupGuard: async (ids, c) => { guardArgs = { ids, same: c === client }; order.push("guard"); throw new Error("GUARD"); },
+    }),
+    /GUARD/
+  );
+  assert.deepStrictEqual(order, ["lock", "lock", "guard"], "guard refuses before insert");
+  assert.deepStrictEqual(guardArgs, { ids: ["g1"], same: true });
+  order.length = 0;
+  await usersSvc.createUser({ ...base, badge: "1003" }, { waitForOutbox: false, groupGuard: async () => { order.push("guard"); } });
+  assert.deepStrictEqual(order, ["lock", "lock", "guard", "insert"]);
+
   // Agency color changed after approval: also refused.
   directoryRepo.getGroupsByNames = async () => [{ pk: "g1", name: "RCSO - Patrol" }];
   agenciesStore.load = () => [{ name: "Riverbend County Sheriff's Office", suffix: "rcso", groupPrefix: "RCSO", color: "Red" }];

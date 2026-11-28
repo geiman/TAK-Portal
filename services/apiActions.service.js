@@ -18,6 +18,8 @@ const mutualAid = require("./mutualAid.service");
 const auditSvc = require("./auditLog.service");
 const auditDetails = require("./auditDetails.service");
 const apiTokens = require("./apiTokens.service");
+const groupPolicy = require("./groupPolicy.service");
+const directoryRepo = require("./directoryRepo.service");
 
 const MAX_BATCH = 200;
 const MAX_FIELD_LENGTH = 256;
@@ -30,20 +32,26 @@ function fail(message, statusCode = 400) {
 
 // ---------------------------------------------------------------------------
 // Agency resolution: accept suffix, abbreviation (group prefix) or full name.
+// Callers pass only the agencies the token can see, so an out-of-scope agency
+// reads as "not found" and its name never appears in an error.
 // ---------------------------------------------------------------------------
-function resolveAgency(ref, agencies) {
+function resolveAgency(ref, agencies, { suffixOnly = false } = {}) {
   const key = String(ref || "").trim().toLowerCase();
   if (!key) return { error: "Agency is required." };
-  const bySuffix = agencies.filter((a) => String(a?.suffix || "").trim().toLowerCase() === key);
-  if (bySuffix.length === 1) return { agency: bySuffix[0] };
-  const byPrefix = agencies.filter((a) => String(a?.groupPrefix || "").trim().toLowerCase() === key);
-  if (byPrefix.length === 1) return { agency: byPrefix[0] };
-  const byName = agencies.filter((a) => String(a?.name || "").trim().toLowerCase() === key);
-  if (byName.length === 1) return { agency: byName[0] };
-  if (bySuffix.length + byPrefix.length + byName.length > 1) {
-    return { error: `Agency "${ref}" matches more than one agency; use its suffix.` };
+  const list = Array.isArray(agencies) ? agencies : [];
+  const fields = suffixOnly ? ["suffix"] : ["suffix", "groupPrefix", "name"];
+  // Collect across every field: "rcso" could be one agency's suffix and
+  // another's abbreviation, and picking either silently would be a guess.
+  const matches = list.filter((a) => fields.some((f) => String(a?.[f] || "").trim().toLowerCase() === key));
+  if (matches.length === 1) return { agency: matches[0] };
+  if (matches.length > 1) {
+    return { error: `Agency "${ref}" matches more than one agency; send agencySuffix instead.` };
   }
   return { error: `Agency "${ref}" not found.` };
+}
+
+function visibleAgencies(authUser, agencies) {
+  return accessSvc.filterAgenciesForUser(authUser, agencies);
 }
 
 // ---------------------------------------------------------------------------
@@ -74,13 +82,13 @@ function buildUserPayload(raw, authUser, agencies) {
     return { error: "Email is required; the user sets their password from the onboarding email." };
   }
 
-  const agencyRef = r.agency ?? r.agencySuffix ?? r.agencyAbbreviation;
-  const resolved = resolveAgency(agencyRef, agencies);
+  const resolved =
+    r.agencySuffix != null
+      ? resolveAgency(r.agencySuffix, visibleAgencies(authUser, agencies), { suffixOnly: true })
+      : resolveAgency(r.agency ?? r.agencyAbbreviation, visibleAgencies(authUser, agencies));
   if (resolved.error) return { error: resolved.error };
   const agency = resolved.agency;
-  if (!accessSvc.isSuffixAllowed(authUser, agency.suffix)) {
-    return { error: `This token does not have access to agency ${agency.name} (${agency.suffix}).` };
-  }
+  if (!accessSvc.isSuffixAllowed(authUser, agency.suffix)) return { error: "Agency not found." };
 
   let template = String(r.template ?? r.templateName ?? "").trim();
   if (!template) {
@@ -144,6 +152,45 @@ function userOpts(authUser) {
 const USER_INPUT_FIELDS = ["badge", "badgeNumber", "username", "agency", "agencySuffix", "agencyAbbreviation",
   "firstName", "lastName", "email", "template", "templateName", "radioCallsign", "role", "permissions"];
 
+// The template's groups must pass the API group policy; checked at validate
+// and again right before each row is written.
+async function checkRowGroups(groupIds, authUser, agencies) {
+  const ids = Array.isArray(groupIds) ? groupIds : [];
+  const groups = ids.length ? await directoryRepo.getGroupsByPks(ids) : [];
+  return groupPolicy.checkUserGroupsForApi(ids, groups, authUser, { agencies });
+}
+
+// Run by createUser inside its transaction, right before the membership
+// write, on share-locked group rows: a group made private or admin after the
+// earlier checks is refused here rather than assigned.
+function groupGuardFor(authUser) {
+  return async (groupIds, client) => {
+    const groups = await directoryRepo.getGroupsByPksForShare(groupIds, client);
+    const res = groupPolicy.checkUserGroupsForApi(groupIds, groups, authUser, { agencies: agenciesStore.load() });
+    if (res.errors.length) {
+      const e = new Error(res.errors.join(" "));
+      e.code = "GROUP_POLICY";
+      throw e;
+    }
+  };
+}
+
+// The existing account's username is shown only if the token could see it.
+async function redactEmailConflict(err, authUser) {
+  if (err?.code !== "EMAIL_ALREADY_EXISTS") return err;
+  let visible = false;
+  try {
+    const existing = err.existingUsername ? await directoryRepo.getUserByUsername(err.existingUsername) : null;
+    visible = !!existing?.agency && accessSvc.isSuffixAllowed(authUser, existing.agency);
+  } catch (_) {
+    visible = false;
+  }
+  if (visible) return err;
+  const e = new Error("A user with this email address already exists.");
+  e.code = err.code;
+  return e;
+}
+
 function pickUserInput(raw) {
   const out = {};
   for (const f of USER_INPUT_FIELDS) if (raw && raw[f] != null) out[f] = raw[f];
@@ -168,7 +215,11 @@ async function validateUsers(body, authUser) {
     try {
       const built = buildUserPayload(rows[i], authUser, agencies);
       if (built.error) throw new Error(built.error);
-      const check = await users.createUser(built.payload, { dryRun: true, ...userOpts(authUser) });
+      const check = await users.createUser(built.payload, { dryRun: true, ...userOpts(authUser) }).catch(async (e) => {
+        throw await redactEmailConflict(e, authUser);
+      });
+      const groupCheck = await checkRowGroups(check.effect.groupIds, authUser, agencies);
+      if (groupCheck.errors.length) throw new Error(groupCheck.errors.join(" "));
       const uname = String(check.preview.username || "").toLowerCase();
       const mail = String(check.preview.email || "").trim().toLowerCase();
       if (seenUsernames.has(uname)) {
@@ -187,8 +238,13 @@ async function validateUsers(body, authUser) {
       Object.assign(out, {
         ok: true,
         username: check.preview.username,
-        preview: { ...check.preview, password: undefined },
-        warnings: check.warnings,
+        preview: { ...check.preview, password: undefined, sharedGroups: groupCheck.shared },
+        warnings: [
+          ...(Array.isArray(check.warnings) ? check.warnings : []),
+          ...(groupCheck.shared.length
+            ? [`Also joins shared groups no agency owns: ${groupCheck.shared.map((g) => g.name).join(", ")}.`]
+            : []),
+        ],
       });
     } catch (err) {
       out.error = String(err?.message || err);
@@ -230,6 +286,9 @@ async function executeUsers(payload, plan, authUser, ctx) {
     try {
       const built = buildUserPayload(rows[i], authUser, agencies);
       if (built.error) throw new Error(built.error);
+      // A group marked private or admin after approval is refused here too.
+      const groupCheck = await checkRowGroups(plan.users[i]?.groupIds, authUser, agencies);
+      if (groupCheck.errors.length) throw new Error(groupCheck.errors.join(" "));
       const result = await users.createUser(built.payload, {
         ...userOpts(authUser),
         // Like CSV import: queue the Authentik sync for batches instead of
@@ -238,6 +297,9 @@ async function executeUsers(payload, plan, authUser, ctx) {
         // Re-checked at the moment of writing, so a template edited after the
         // digest check (or between rows) can't change what this row gets.
         expectedEffect: plan.users[i],
+        groupGuard: groupGuardFor(authUser),
+      }).catch(async (e) => {
+        throw await redactEmailConflict(e, authUser);
       });
       auditSvc.logEvent({
         actor: authUser,

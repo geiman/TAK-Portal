@@ -296,6 +296,13 @@ async function ensureAutoCreateDataSyncForAgency(agency, opts = {}) {
   const createdMissions = [];
   let ledger = loadLedger();
   let ledgerDirty = false;
+  // opts.stillRunning (token API): checked before each mission; see
+  // ensureAutoCreateGroupsForAgency.
+  let stopped = false;
+  const halted = async () => {
+    if (!stopped && typeof opts.stillRunning === "function" && !(await opts.stillRunning())) stopped = true;
+    return stopped;
+  };
 
   // Agency
   if (
@@ -312,7 +319,7 @@ async function ensureAutoCreateDataSyncForAgency(agency, opts = {}) {
       agency?.groupPrefix,
       config.agency.groupTitle
     );
-    if (missionName && groupName) {
+    if (missionName && groupName && !(await halted())) {
       try {
         const result = await createMissionIfMissing(missionName, groupName);
         result.scope = "agency";
@@ -348,7 +355,7 @@ async function ensureAutoCreateDataSyncForAgency(agency, opts = {}) {
       county,
       config.county.groupTitle
     );
-    if (missionName && groupName) {
+    if (missionName && groupName && !(await halted())) {
       try {
         const result = await ensureGeoMission({
           scope: "county",
@@ -389,7 +396,7 @@ async function ensureAutoCreateDataSyncForAgency(agency, opts = {}) {
       state,
       config.state.groupTitle
     );
-    if (missionName && groupName) {
+    if (missionName && groupName && !(await halted())) {
       try {
         const result = await ensureGeoMission({
           scope: "state",
@@ -420,7 +427,7 @@ async function ensureAutoCreateDataSyncForAgency(agency, opts = {}) {
     saveLedger(ledger);
   }
 
-  return { createdMissions, results, config };
+  return { createdMissions, results, config, stopped };
 }
 
 module.exports = {

@@ -283,7 +283,8 @@ async function request(server, method, path, { token, body } = {}) {
     const res = r.body.preview.results;
     assert.strictEqual(res[0].ok, true);
     assert.strictEqual(res[0].preview.template, "Patrol");
-    assert.match(res[1].error, /does not have access/);
+    // Out-of-scope agencies read as not found, so their names never leak.
+    assert.match(res[1].error, /not found/);
     assert.match(res[2].error, /only creates regular users/);
     assert.match(res[3].error, /Same email as row 0/);
     assert.match(res[4].error, /Same username as row 0/);

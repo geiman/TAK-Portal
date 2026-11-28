@@ -495,14 +495,16 @@ function describeAgencyCreateEffects(a, snap = snapshotAgencyCreateSettings(a)) 
 }
 
 // Token API runs pass stillRunning; if the request was marked failed while
-// this run was paused, stop before the next step instead of writing more.
-async function assertStillRunning(opts) {
-  if (typeof opts.stillRunning !== "function") return;
-  if (await opts.stillRunning()) return;
-  const e = new Error("The request was marked failed while it was running. Stopped; some changes may have been made.");
+// this run was paused, it stops before the next write instead of carrying on.
+async function isStillRunning(opts) {
+  return typeof opts.stillRunning !== "function" || !!(await opts.stillRunning());
+}
+
+function stoppedError(detail) {
+  const e = new Error(`The request was marked failed while it was running. Stopped${detail ? `: ${detail}` : ""}.`);
   e.statusCode = 409;
   e.code = "STOPPED";
-  throw e;
+  return e;
 }
 
 async function createAgencyFromPayload(body, opts = {}) {
@@ -569,16 +571,17 @@ async function createAgencyFromPayload(body, opts = {}) {
     }
   }
 
+  if (!(await isStillRunning(opts))) throw stoppedError("nothing was created");
+
+  let adminGroupResult = null;
   try {
-    await ensureAgencyAdminGroupExists(a);
-    await assertStillRunning(opts);
+    adminGroupResult = await ensureAgencyAdminGroupExists(a);
     autoCreateResult = await autoCreateGroupsSvc.ensureAutoCreateGroupsForAgency(
       a,
       actor,
-      { config: snap.config, regionName: snap.regionName }
+      { config: snap.config, regionName: snap.regionName, stillRunning: opts.stillRunning }
     );
   } catch (groupErr) {
-    if (groupErr?.code === "STOPPED") throw groupErr;
     const e = new Error(
       agencyErrorMessage(groupErr, "Failed to create required agency groups")
     );
@@ -587,24 +590,33 @@ async function createAgencyFromPayload(body, opts = {}) {
   }
 
   let dsResult = null;
-  await assertStillRunning(opts);
-  try {
-    dsResult = await autoCreateDataSyncSvc.ensureAutoCreateDataSyncForAgency(a, {
-      config: snap.dataSyncConfig,
-    });
-  } catch (dsErr) {
-    console.warn(
-      "[agencies] Auto Create Data Sync failed:",
-      dsErr?.message || dsErr
-    );
+  let stopped = !!autoCreateResult?.stopped;
+  if (!stopped) {
+    try {
+      dsResult = await autoCreateDataSyncSvc.ensureAutoCreateDataSyncForAgency(a, {
+        config: snap.dataSyncConfig,
+        stillRunning: opts.stillRunning,
+      });
+    } catch (dsErr) {
+      console.warn(
+        "[agencies] Auto Create Data Sync failed:",
+        dsErr?.message || dsErr
+      );
+    }
+    stopped = !!dsResult?.stopped || !(await isStillRunning(opts));
   }
 
-  agencies.push(a);
-  store.save(agencies);
+  // A stopped run doesn't save the agency, so it can be created again once
+  // someone has looked at what was made; groups/missions it did make are
+  // still audited below.
+  if (!stopped) {
+    agencies.push(a);
+    store.save(agencies);
+  }
 
   const mainGroupResult = autoCreateResult?.mainGroup || null;
 
-  const linkedRequest = sourceUserRequestId
+  const linkedRequest = sourceUserRequestId && !stopped
     ? userRequestsSvc.markAgencyCreated(
         sourceUserRequestId,
         a,
@@ -659,6 +671,29 @@ async function createAgencyFromPayload(body, opts = {}) {
       "[agencies] Auto Create Data Sync errors:",
       dsErrors.map((e) => e.error || e.missionName).join("; ")
     );
+  }
+
+  if (stopped) {
+    // A normal run's CREATE_AGENCY event covers the admin group; a stopped
+    // run has no such event, so a newly made admin group is audited itself.
+    if (adminGroupResult?.created) {
+      auditSvc.logEvent({
+        actor,
+        request: requestInfo,
+        action: "CREATE_GROUP",
+        targetType: "group",
+        targetId: String(adminGroupResult.name || ""),
+        details: {
+          name: adminGroupResult.name,
+          created_type: "Agency",
+          created_type_detail: a.name || null,
+          ...(opts.auditDetails || {}),
+          stopped: true,
+        },
+      });
+    }
+    const made = [adminGroupResult?.created ? adminGroupResult.name : null, ...newlyCreated.map((c) => c.group?.name || c.name), ...createdMissions.map((m) => m.missionName)].filter(Boolean);
+    throw stoppedError(`agency not saved; ${made.length ? `created: ${made.join(", ")}` : "no new groups or missions were created"}`);
   }
 
   auditSvc.logEvent({

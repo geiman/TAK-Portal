@@ -73,6 +73,8 @@ const TEST_FILES = [
   "apiRequests.pg.test.js",
   "sameOrigin.test.js",
   "apiWriteBoundary.test.js",
+  "apiUserPolicy.test.js",
+  "apiDryRunSpies.test.js",
 ];
 
 const testsDir = path.join(__dirname, "..", "tests");

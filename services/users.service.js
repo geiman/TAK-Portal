@@ -1318,6 +1318,7 @@ async function createUser(
         `A user with this email address already exists (${existingUsername}).`
       );
       err.code = "EMAIL_ALREADY_EXISTS";
+      err.existingUsername = existingUsername;
       throw err;
     }
   }
@@ -1363,7 +1364,8 @@ async function createUser(
       for (const n of accessSvc.getAllAgencyAdminGroupNames(ag) || []) neededNames.push(n);
     }
     if (grantAllAgencies) {
-      await accessSvc.ensureAllAgenciesAdminGroup();
+      // Creating the group is a write; a dry run must not make one.
+      if (opts.dryRun !== true) await accessSvc.ensureAllAgenciesAdminGroup();
       neededNames.push(accessSvc.ALL_AGENCIES_ADMIN_GROUP_NAME);
     }
   }
@@ -1438,10 +1440,12 @@ async function createUser(
       }
       if (grantAllAgencies) {
         const allGroup = byNameLower.get(accessSvc.ALL_AGENCIES_ADMIN_GROUP_NAME.toLowerCase());
-        if (!allGroup) {
+        if (allGroup) {
+          extra.push(allGroup);
+        } else if (opts.dryRun !== true) {
           throw new Error("Cannot assign all agencies: the all-agencies admin group was not found in Authentik.");
         }
-        extra.push(allGroup);
+        // Dry run: the real create makes the group first, so its absence is fine here.
       }
       if (!extra.length) {
         throw new Error("Cannot assign Agency Admin: agency admin group was not found in Authentik.");
@@ -1582,6 +1586,9 @@ async function createUser(
       email: mail,
       blockDuplicateEmail: isDuplicateEmailBlockEnabled(),
     });
+    // Token API: a last check of the groups, in the same transaction as the
+    // membership write (see apiActions.groupGuardFor).
+    if (typeof opts.groupGuard === "function") await opts.groupGuard(groupPks, c);
     const local = await directoryRepo.insertLocalUser(
       {
         username: payload.username,
@@ -1653,6 +1660,7 @@ async function lockAndRecheckNewUser(c, { username, email, blockDuplicateEmail }
     if (r.rows[0]) {
       const err = new Error(`A user with this email address already exists (${r.rows[0].username}).`);
       err.code = "EMAIL_ALREADY_EXISTS";
+      err.existingUsername = r.rows[0].username;
       throw err;
     }
   }

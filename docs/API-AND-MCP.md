@@ -14,6 +14,15 @@ Oh My Pi talking to a model served by oMLX.
   the same agency scoping the UI uses applies to it.
 - **Only regular users.** The API refuses admin roles and manual group selection.
   Users get their groups from the agency's templates.
+- **Template groups are checked.** A row is refused if its template includes an
+  admin, private, locked or mutual aid group, a group more than one agency
+  claims, or a group owned by an agency the token can't access. Shared groups
+  that no agency owns (county, state, region) are allowed and listed on the
+  approval page. `GET /api/settings/api-preflight` (global admins) lists templates
+  that would fail.
+- **Out-of-scope details stay hidden.** Agencies outside the token's scope read
+  as "not found", and a duplicate-email error names the existing account only
+  if the token can see it.
 - **The usual checks still run**, because the API calls the same `createUser`
   code as the Users page: duplicate usernames, duplicate emails
   (`USERS_BLOCK_DUPLICATE_EMAIL`), inactive agencies and unknown templates.
@@ -185,7 +194,9 @@ Agency fields: `name`, `type`, `county`, `countyAbbrev`, `state`, `suffix`,
 
 User row fields:
 
-- Required: `badge`, `agency` (suffix, abbreviation or exact name), `firstName`, `lastName`, `email`.
+- Required: `badge`, `agency` (suffix, abbreviation or exact name) or `agencySuffix`
+  (suffix only), `firstName`, `lastName`, `email`. If `agency` matches more than one
+  agency (for example one's suffix and another's abbreviation), use `agencySuffix`.
 - Optional: `template` (defaults to the agency's default template), `radioCallsign`, `role`.
 - Not accepted: `password`. A row with one is refused.
 

@@ -138,10 +138,11 @@ router.get("/agencies", (req, res) => {
 });
 
 router.get("/agencies/:ref/templates", (req, res) => {
-  const resolved = apiActions.resolveAgency(req.params.ref, agenciesStore.load());
-  if (resolved.error) return res.status(404).json({ error: resolved.error });
-  if (!accessSvc.isSuffixAllowed(req.authentikUser, resolved.agency.suffix)) {
-    return res.status(403).json({ error: "This token does not have access to that agency." });
+  // Only visible agencies are searched, so out-of-scope and missing look the same.
+  const visible = accessSvc.filterAgenciesForUser(req.authentikUser, agenciesStore.load());
+  const resolved = apiActions.resolveAgency(req.params.ref, visible);
+  if (resolved.error || !accessSvc.isSuffixAllowed(req.authentikUser, resolved.agency.suffix)) {
+    return res.status(404).json({ error: resolved.error || "Agency not found." });
   }
   return res.json(templateSummaries(resolved.agency.suffix));
 });

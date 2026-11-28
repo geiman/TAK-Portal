@@ -115,10 +115,70 @@ const db = require("../services/db");
   // Still running: carries on to the end.
   await agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan, stillRunning: async () => true });
   assert.ok(seen.groups && seen.ds);
+
+  // Agency: the group step reports it stopped partway -> no Data Sync, agency
+  // not saved, the groups it did make are still audited, then STOPPED.
+  seen = {};
+  let saves = 0;
+  const audited = [];
+  agenciesStore.save = () => { saves += 1; };
+  auditSvc.logEvent = (ev) => audited.push(ev.action);
+  autoGroups.ensureAutoCreateGroupsForAgency = async (_a, _actor, o) => {
+    seen.groups = o;
+    return { stopped: true, createdGroups: [{ name: "tak_RCSO Main", group: { pk: "g9", name: "tak_RCSO Main" } }] };
+  };
+  await assert.rejects(
+    agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan, stillRunning: async () => true }),
+    (e) => e.code === "STOPPED" && /not saved/.test(e.message) && /RCSO Main/.test(e.message) && /AgencyAdmin/.test(e.message)
+  );
+  assert.strictEqual(typeof seen.groups.stillRunning, "function", "helper gets the liveness check");
+  assert.strictEqual(seen.ds, undefined, "no Data Sync after a stop");
+  assert.strictEqual(saves, 0, "agency not saved");
+  assert.deepStrictEqual(audited, ["CREATE_GROUP", "CREATE_GROUP"], "auto group and new admin group audited, no CREATE_AGENCY");
+
+  // The admin group already existed (owned by this agency): not audited, not
+  // listed as created.
+  audited.length = 0;
+  groupsSvc.createGroup = async () => { throw new Error("group name already exists"); };
+  directoryRepo.getGroupById = async (n) => ({ pk: "adm", name: n, attributes: { created_type: "Agency", created_type_detail: input.name } });
+  autoGroups.ensureAutoCreateGroupsForAgency = async () => ({ stopped: true, createdGroups: [] });
+  await assert.rejects(
+    agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan, stillRunning: async () => true }),
+    (e) => e.code === "STOPPED" && !/AgencyAdmin/.test(e.message) && /no new groups/.test(e.message)
+  );
+  assert.deepStrictEqual(audited, []);
+
   autoGroups.ensureAutoCreateGroupsForAgency = realAutoGroups;
   autoDataSync.ensureAutoCreateDataSyncForAgency = realAutoDataSync;
   agenciesStore.save = realSave;
   auditSvc.logEvent = realLog;
+
+  // The real group helper checks before every group.
+  const made = [];
+  groupsSvc.createGroup = async (n) => { made.push(n); return { pk: n, name: n }; };
+  let calls = 0;
+  const twoTitles = { agencyEnabled: true, agencyTitles: ["Main", "Ops"], countyEnabled: false, regionEnabled: false, stateEnabled: true, stateTitles: ["Interop"], countyTitles: [], regionTitles: [] };
+  const gr = await autoGroups.ensureAutoCreateGroupsForAgency(dry.preview, null, {
+    config: twoTitles, regionName: null, stillRunning: async () => ++calls <= 1,
+  });
+  assert.strictEqual(gr.stopped, true);
+  assert.deepStrictEqual(made, ["tak_RCSO Main"], "stops before the second group and the state group");
+  assert.strictEqual(gr.createdGroups.length, 1);
+  // Without stillRunning (UI): everything is made.
+  made.length = 0;
+  const all = await autoGroups.ensureAutoCreateGroupsForAgency(dry.preview, null, { config: { ...twoTitles, stateEnabled: false }, regionName: null });
+  assert.strictEqual(all.stopped, false);
+  assert.strictEqual(made.length, 2);
+
+  // The real mission helper checks before every mission.
+  const dsCfg = {
+    groups: { agencyEnabled: true, countyEnabled: false, stateEnabled: false },
+    agency: { enabled: true, missionTitle: "Active Incident", groupTitle: "Main" },
+    county: { enabled: false }, state: { enabled: false },
+  };
+  const ds = await autoDataSync.ensureAutoCreateDataSyncForAgency(dry.preview, { config: dsCfg, stillRunning: async () => false });
+  assert.strictEqual(ds.stopped, true);
+  assert.strictEqual(ds.results.length, 0, "no mission attempted");
 
   // Mutual aid: the user lands in the approved folder even if the setting
   // changes while the group is being created.
@@ -142,6 +202,21 @@ const db = require("../services/db");
     (e) => e.code === "STOPPED"
   );
   assert.strictEqual(dirUserOpts, null);
+
+  // Mutual aid: marked failed while the user was being made -> record not saved.
+  const maStore = require("../services/mutualAid.store");
+  const realMaSave = maStore.save;
+  let maSaves = 0;
+  maStore.save = () => { maSaves += 1; };
+  usersSvc.createDirectoryUser = async () => ({ user: { pk: "u1" } });
+  let maCalls = 0;
+  await assert.rejects(
+    mutualAid.create({ type: "EVENT", title: "County Fair", groupMode: "new", expectedPlan: maPlan, stillRunning: async () => ++maCalls <= 1 }),
+    (e) => e.code === "STOPPED" && /not saved/.test(e.message)
+  );
+  assert.strictEqual(maCalls, 2);
+  assert.strictEqual(maSaves, 0);
+  maStore.save = realMaSave;
   usersSvc.createDirectoryUser = realCreateDirUser;
 
   // createDirectoryUser honours frozenPath, including "no folder", over the setting.

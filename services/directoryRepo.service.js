@@ -457,6 +457,23 @@ async function getGroupsByPks(pks) {
   return r.rows.map(rowToGroup);
 }
 
+// Inside a transaction: re-read groups and hold a share lock on their rows,
+// so a concurrent change (made private, renamed, deleted) waits until the
+// caller's transaction ends and the caller decides on current values.
+async function getGroupsByPksForShare(pks, client) {
+  const list = (Array.isArray(pks) ? pks : []).map((x) => String(x).trim()).filter(Boolean);
+  if (!list.length) return [];
+  const uuids = list.filter(isUuid);
+  const r = await client.query(
+    `SELECT * FROM groups
+     WHERE pending_delete = false
+       AND (id = ANY($1::uuid[]) OR authentik_pk = ANY($2::text[]))
+     FOR SHARE`,
+    [uuids, list]
+  );
+  return r.rows.map(rowToGroup);
+}
+
 async function getGroupsByNames(names) {
   const list = (Array.isArray(names) ? names : [])
     .map((n) => String(n || "").trim().toLowerCase())
@@ -1262,6 +1279,7 @@ module.exports = {
   countCurrentTemplateByAgencySuffix,
   countGroupsMatching,
   getGroupsByPks,
+  getGroupsByPksForShare,
   getGroupsByNames,
   getGroupById,
   searchUsersPaged,
