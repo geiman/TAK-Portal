@@ -243,6 +243,30 @@ async function run() {
     outbox.waitForOutbox = realWait;
   }
 
+  // An API template's approved group IDs survive a restart (stored in the
+  // extra column); UI templates store none.
+  {
+    const pgCache = require("../services/pgCache");
+    await pgCache.replaceTemplates([
+      { name: "Api", agencySuffix: "rcso", role: "Team Member", groups: ["tak_RCSO Race"], isDefault: false, approvedGroupIds: ["g1", 2], apiRequestId: "req1" },
+      { name: "Ui", agencySuffix: "rcso", role: "Team Member", groups: ["tak_RCSO Race"], isDefault: false },
+    ]);
+    pgCache.caches.templates = [];
+    await pgCache.hydrate();
+    const byName = Object.fromEntries(pgCache.caches.templates.map((t) => [t.name, t]));
+    assert.deepStrictEqual(byName.Api.approvedGroupIds, ["g1", "2"]);
+    assert.strictEqual(byName.Api.apiRequestId, "req1");
+    assert.ok(!("approvedGroupIds" in byName.Ui));
+    // Saves run one at a time and the database ends with the latest list.
+    const saves = [];
+    for (let i = 0; i < 5; i++) {
+      saves.push(pgCache.replaceTemplates([{ name: `T${i}`, agencySuffix: "rcso", groups: [], isDefault: false }]));
+    }
+    await Promise.all(saves);
+    const rows = await db.query("SELECT name FROM agency_templates");
+    assert.deepStrictEqual(rows.rows.map((r) => r.name), ["T4"]);
+  }
+
   // The token API's last group check re-reads groups with a share lock, so a
   // concurrent change to the group (made private) waits for the create.
   const g = await directoryRepo.insertLocalGroup({ name: "tak_RCSO Main", attributes: { created_type: "Agency" } });

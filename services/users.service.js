@@ -1169,6 +1169,7 @@ function getTemplatesForAgency(agencySuffix) {
       ? t.groups.map(g => String(g).trim()).filter(Boolean)
       : [],
     isDefault: !!t.isDefault,
+    ...(Array.isArray(t.approvedGroupIds) ? { approvedGroupIds: t.approvedGroupIds.map(String) } : {}),
   }));
 }
 
@@ -1415,6 +1416,32 @@ async function createUser(
     selectedGroups = (selectedTemplate.groups || [])
       .map(n => byNameLower.get(String(n).trim().toLowerCase()))
       .filter(Boolean);
+    // A template made through the token API keeps the group IDs a person
+    // approved. If a name now finds a different group (renamed elsewhere,
+    // a new group took the name, a duplicate came in from Authentik), stop
+    // rather than hand out a group nobody approved. Editing the template in
+    // the portal clears approvedGroupIds.
+    // Every name must still find its group, and the groups found must be
+    // exactly the approved ones; a missing group would quietly give users
+    // fewer groups than were approved.
+    if (Array.isArray(selectedTemplate.approvedGroupIds)) {
+      const approved = new Set(selectedTemplate.approvedGroupIds.map(String));
+      const names = (selectedTemplate.groups || []).map((n) => String(n).trim()).filter(Boolean);
+      const missing = names.filter((n) => !byNameLower.get(n.toLowerCase()));
+      const found = new Set(selectedGroups.map((g) => String(g.pk)));
+      const changed = selectedGroups.filter((g) => !approved.has(String(g.pk)));
+      const sameSet = found.size === approved.size && [...approved].every((id) => found.has(id));
+      if (missing.length || changed.length || !sameSet) {
+        const what = missing.length
+          ? `can't find ${missing.join(", ")}`
+          : changed.length
+            ? `now points at a group that wasn't approved (${changed.map((g) => g.name).join(", ")})`
+            : "no longer matches the groups that were approved";
+        throw new Error(
+          `Template "${templateNameUsed}" ${what}. Open the template in the portal, check its groups and save it.`
+        );
+      }
+    }
   }
 
   let groupsToApply = [...new Map(selectedGroups.map(g => [g.pk, g])).values()];

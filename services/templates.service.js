@@ -10,6 +10,12 @@ function save(data) {
   pgCache.replaceTemplates(Array.isArray(data) ? data : []);
 }
 
+// Like save(), but resolves only once the database has the new list and
+// rejects if it couldn't be written (save() only logs that).
+function saveDurable(data) {
+  return pgCache.replaceTemplates(Array.isArray(data) ? data : []);
+}
+
 function getDefaultTemplateForAgency(agencySuffix) {
   const sfx = String(agencySuffix || "").trim().toLowerCase();
   if (!sfx) return null;
@@ -36,4 +42,4 @@ function countVisibleToUser({ isGlobalAdmin, allowedAgencySuffixes } = {}) {
   ).length;
 }
 
-module.exports = { load, save, FILE, getDefaultTemplateForAgency, countVisibleToUser };
+module.exports = { load, save, saveDurable, FILE, getDefaultTemplateForAgency, countVisibleToUser };

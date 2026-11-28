@@ -128,6 +128,24 @@ function fakeClient({ usernames = [], emails = {} } = {}) {
     (e) => e.code === "PLAN_CHANGED"
   );
   assert.deepStrictEqual(order, [], "nothing locked or written");
+  // A template made through the API keeps its approved group IDs; if a name
+  // now finds a different group, createUser refuses before writing anything.
+  templatesStore.load = () => [{ name: "Patrol", groups: ["RCSO - Patrol"], isDefault: true, agencySuffix: "rcso", approvedGroupIds: ["g-old"] }];
+  directoryRepo.getGroupsByNames = async () => [{ pk: "g1", name: "RCSO - Patrol" }];
+  order.length = 0;
+  await assert.rejects(usersSvc.createUser({ ...base, badge: "1004" }, { waitForOutbox: false }), /wasn't approved/);
+  await assert.rejects(usersSvc.createUser({ ...base, badge: "1004" }, { dryRun: true }), /wasn't approved/);
+  assert.deepStrictEqual(order, [], "nothing locked or written");
+  templatesStore.load = () => [{ name: "Patrol", groups: ["RCSO - Patrol"], isDefault: true, agencySuffix: "rcso", approvedGroupIds: ["g1"] }];
+  const ok = await usersSvc.createUser({ ...base, badge: "1004" }, { dryRun: true });
+  assert.deepStrictEqual(ok.effect.groupIds, ["g1"]);
+  // An approved group that no longer resolves (renamed or deleted elsewhere) also stops it.
+  templatesStore.load = () => [{ name: "Patrol", groups: ["RCSO - Patrol", "RCSO - Gone"], isDefault: true, agencySuffix: "rcso", approvedGroupIds: ["g1", "g2"] }];
+  await assert.rejects(usersSvc.createUser({ ...base, badge: "1004" }, { dryRun: true }), /can't find RCSO - Gone/);
+  templatesStore.load = () => [{ name: "Patrol", groups: ["RCSO - Patrol"], isDefault: true, agencySuffix: "rcso", approvedGroupIds: ["g1", "g2"] }];
+  await assert.rejects(usersSvc.createUser({ ...base, badge: "1004" }, { dryRun: true }), /no longer matches/);
+  templatesStore.load = () => [{ name: "Patrol", groups: ["RCSO - Patrol"], isDefault: true, agencySuffix: "rcso" }];
+
   // groupGuard runs inside the transaction, after the locks and before the
   // insert, with the transaction's client and the exact membership IDs.
   directoryRepo.getGroupsByNames = async () => [{ pk: "g1", name: "RCSO - Patrol" }];

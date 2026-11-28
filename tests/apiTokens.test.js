@@ -649,6 +649,9 @@ async function request(server, method, path, { token, body } = {}) {
     r = await request(server, "POST", "/api/v1/groups/validate", { token: gen.token, body: { agency: "rcso", title: "Patrol" } });
     assert.strictEqual(r.status, 403);
     assert.match(r.body.error, /Can create agency groups/);
+    r = await request(server, "POST", "/api/v1/templates/validate", { token: gen.token, body: { agency: "rcso", name: "X", groups: ["a"] } });
+    assert.strictEqual(r.status, 403);
+    assert.match(r.body.error, /Can create templates/);
     const groupsSvc = require("../services/groups.service");
     const savedSearch = groupsSvc.searchGroupsForAuthUser;
     let searchArgs = null;

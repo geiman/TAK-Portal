@@ -37,7 +37,7 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmt = (d) => (d ? new Date(d).toLocaleString() : "—");
-  const LABELS = { create_users: "Create users", create_agency: "Create agency", create_mutual_aid: "Create mutual aid", create_group: "Create group" };
+  const LABELS = { create_users: "Create users", create_agency: "Create agency", create_mutual_aid: "Create mutual aid", create_group: "Create group", create_template: "Create template" };
 
   async function api(path, opts) {
     const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
@@ -83,6 +83,13 @@
     if (item.action === "create_users") return usersTable(p);
     if (item.action === "create_agency") return agencyDetails(p);
     if (item.action === "create_mutual_aid") return kvTable(p.mutualAid);
+    if (item.action === "create_template") {
+      const t = p.template || {};
+      const warn = (p.warnings || []).map((w) => '<div class="apir-warn">' + esc(w) + "</div>").join("");
+      return kvTable({ name: t.name, agency: p.agencyName || t.agencySuffix, role: t.role, default: t.isDefault ? "yes" : "no" }) +
+        '<div style="margin-top:8px;"><strong>Users made from it join</strong><ul>' +
+        (t.groups || []).map((g) => "<li>" + esc(g) + "</li>").join("") + "</ul></div>" + warn;
+    }
     if (item.action === "create_group") {
       const g = p.group || {};
       return kvTable({ name: g.name, agency: g.agencyName, description: (g.attributes || {}).description, private: "no" });

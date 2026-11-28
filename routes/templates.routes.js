@@ -97,6 +97,8 @@ async function runBulkTemplateGroupUpdate({
       ...tpl,
       groups: nextGroups,
     };
+    // Groups now chosen by name in the portal, not the ones approved for an API template.
+    delete templates[idx].approvedGroupIds;
     updated += 1;
     touched.push({
       index: idx,
@@ -443,6 +445,8 @@ router.put("/:index", async (req, res) => {
     ...templates[idx],
     ...t
   };
+  // Groups now chosen by name in the portal, not the ones approved for an API template.
+  delete templates[idx].approvedGroupIds;
 
   store.save(templates);
   agenciesSvc.syncAutoApproveForAgencySuffix(existing?.agencySuffix);
@@ -528,8 +532,25 @@ router.delete("/:index", async (req, res) => {
     return res.status(500).json({ error: err?.message || "Template delete blocked: current_template sync failed" });
   }
 
-  templates.splice(idx, 1);
-  store.save(templates);
+  // The list may have changed during the await above (another edit, an API
+  // template): find this template again in the current list by name and
+  // agency, and save that list, so no other change is lost.
+  const current = store.load();
+  const at = current.findIndex(
+    (x) =>
+      String(x?.name || "").trim().toLowerCase() === String(existing?.name || "").trim().toLowerCase() &&
+      String(x?.agencySuffix || "").trim().toLowerCase() === String(existing?.agencySuffix || "").trim().toLowerCase()
+  );
+  if (at < 0) {
+    // Renamed, moved or removed while users were being updated: say what
+    // already happened instead of a bare "not found".
+    return res.status(409).json({
+      error: `The template changed while it was being deleted, so it was left as it is. Users on it were already switched to Manual Group Selection (${currentTemplateSync?.updated ?? 0} updated). Reload the Templates page and check it.`,
+      currentTemplateSync,
+    });
+  }
+  current.splice(at, 1);
+  store.save(current);
   agenciesSvc.syncAutoApproveForAgencySuffix(existing?.agencySuffix);
 
   auditSvc.logEvent({

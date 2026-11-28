@@ -38,12 +38,19 @@ Oh My Pi talking to a model served by oMLX.
   edited. The LLM can't approve anything, even if an email tells it to.
 - **Optional permissions.** Creating agencies needs an All agencies token with
   *Can create agencies*. Creating mutual aid needs *Can create mutual aid*.
-  Creating groups needs *Can create agency groups*. These are off unless you
+  Creating groups needs *Can create agency groups*; templates need *Can create
+  templates*, and making one an agency's default also needs *Can set an
+  agency's default template*. These are off unless you
   tick them, and a token sending anything but `true`/`false` for one is refused.
 - **Groups.** The API only makes plain Agency groups, named
   `<agency abbreviation> <title>` (title in plain ASCII), for an active agency in the token's scope. It
   can't make private, county, state, region or global groups, or a name the
   portal treats as an admin, mutual aid or locked group.
+- **Templates.** Every group in an API template must exist (one match, ignoring
+  case and spacing), not be protected, and either belong to an agency in the
+  token's scope or be a shared group the agency's existing templates already
+  use. The approval page warns when the template becomes the default of an
+  agency that auto-approves access requests.
 - **No passwords come back.** Mutual aid passwords stay in the portal. Open the
   Mutual Aid page for the packet and QR code.
 - **Audited.** Approvals and rejections are logged with your name. Every create
@@ -113,7 +120,7 @@ Go to Server Settings, then API Tokens, and create a token:
 
 - Give it a name you'll recognise in the Audit Log, for example "Mac mini, local LLM".
 - Scope it to the agencies you create users for, or to All agencies.
-- Tick *Can create agencies*, *Can create mutual aid* or *Can create agency groups* only if you want the agent to do that.
+- Tick *Can create agencies*, *Can create mutual aid*, *Can create agency groups* or the template options only if you want the agent to do that.
 - Set an expiration (the default is 90 days).
 
 Copy the token. It is shown only once.
@@ -205,6 +212,7 @@ All requests use `Authorization: Bearer tpk_...` and send and receive JSON.
 | `POST /api/v1/agencies/validate` | agency object | Needs *Can create agencies*. Only the agency fields below are used |
 | `GET /api/v1/groups` | `?q=&scope=&page=&pageSize=` (max 100) | Groups the token can see, each with `apiWritable` and `protected`. Private and mutual aid groups are left out, so pages can be short; follow `hasNext` |
 | `POST /api/v1/groups/validate` | `{ agency or agencySuffix, title, description? }` | Needs *Can create agency groups*. Proposes the group `<abbreviation> <title>` |
+| `POST /api/v1/templates/validate` | `{ agency or agencySuffix, name, groups: [names], role?, isDefault? }` | Needs *Can create templates* (and *Can set an agency's default template* for `isDefault`) |
 | `GET /api/v1/mutual-aid` | | Passwords and enrollment QR data removed |
 | `POST /api/v1/mutual-aid/validate` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |
 | `GET /api/v1/requests/:id` | | Status, preview and result of the token's own request |

@@ -246,6 +246,7 @@ router.post("/agencies", needsApproval("/agencies/validate"));
 router.post("/mutual-aid/validate", propose("create_mutual_aid"));
 router.post("/mutual-aid", needsApproval("/mutual-aid/validate"));
 router.post("/groups/validate", propose("create_group"));
+router.post("/templates/validate", propose("create_template"));
 
 // ---------------------------------------------------------------------------
 // Requests: status and execute

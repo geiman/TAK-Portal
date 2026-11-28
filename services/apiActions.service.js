@@ -543,10 +543,19 @@ const ACTIONS = {
     validate: (body, authUser) => require("./apiGroupActions.service").validateGroup(body, authUser),
     execute: (payload, plan, authUser, ctx) => require("./apiGroupActions.service").executeGroup(payload, plan, authUser, ctx),
   },
+  create_template: {
+    perm: "page.templates",
+    flag: "canCreateTemplates",
+    flagMessage: "This token cannot create templates. Create a token with Can create templates.",
+    validate: (body, authUser) => require("./apiTemplateActions.service").validateTemplate(body, authUser),
+    execute: (payload, plan, authUser, ctx) => require("./apiTemplateActions.service").executeTemplate(payload, plan, authUser, ctx),
+  },
 };
 
 module.exports = {
   ACTIONS,
+  withRunAudit,
+  runAuditBase,
   MAX_BATCH,
   resolveAgency,
   buildUserPayload,
