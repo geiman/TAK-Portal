@@ -183,6 +183,10 @@ const row = (extra = {}) => ({ badge: "101", firstName: "A", lastName: "B", emai
   nextError = conflict("555rcso");
   v = await apiActions.ACTIONS.create_users.validate({ users: [row()] }, tokenUser);
   assert.match(v.preview.results[0].error, /555rcso/, "in-scope owner is named");
+  // In scope but portal-hidden: not named.
+  directoryRepo.getUserByUsername = async (u) => ({ username: u, agency: "rcso", attributes: { tak_portal_hidden: "true" } });
+  v = await apiActions.ACTIONS.create_users.validate({ users: [row()] }, tokenUser);
+  assert.strictEqual(v.preview.results[0].error, "A user with this email address already exists.", "hidden owner is not named");
   directoryRepo.getUserByUsername = async () => { throw new Error("db down"); };
   v = await apiActions.ACTIONS.create_users.validate({ users: [row()] }, tokenUser);
   assert.strictEqual(v.preview.results[0].error, "A user with this email address already exists.", "lookup failure redacts");

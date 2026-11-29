@@ -149,17 +149,22 @@ function applyHunk(lines, hunk) {
       block.push(hunk.ops[cursor].text);
       cursor += 1;
     }
+    // Prefer inserting immediately after the previous matched context/delete
+    // line. Looking forward first skips weak context like `};` (filtered out of
+    // anchors) and can drop the block after a type/interface closes — which is
+    // exactly how Replay's hub/index.ts patch produced `replay?: boolean` as a
+    // parse error between SubmitCotsRequest and HubClient.
     let dest = null;
-    for (let i = cursor; i < hunk.ops.length; i++) {
+    for (let i = start - 1; i >= 0; i--) {
       if (at.has(i)) {
-        dest = at.get(i);
+        dest = at.get(i) + 1;
         break;
       }
     }
     if (dest == null) {
-      for (let i = start - 1; i >= 0; i--) {
+      for (let i = cursor; i < hunk.ops.length; i++) {
         if (at.has(i)) {
-          dest = at.get(i) + 1;
+          dest = at.get(i);
           break;
         }
       }
@@ -212,19 +217,212 @@ function listPatches(dir, out = []) {
   return out;
 }
 
-function wireCotsReplayFlag(ctRoot) {
-  const pool = path.join(ctRoot, "api/stateful/lib/connection-pool.ts");
-  if (!fs.existsSync(pool)) return [];
-  const poolText = fs.readFileSync(pool, "utf8");
-  if (!/opts\s*:\s*\{\s*replay\?: boolean\s*\}/.test(poolText) && !/opts\.replay/.test(poolText)) return [];
+// Replay (v1.5.0+) ships layout variants next to the main patch:
+// atlas-database.ts.patch, atlas-database.ts.v13.114.1.patch, …
+const VARIANT_PATCH_RE = /\.v\d+(?:\.\d+)*\.patch$/i;
+
+function isVersionedPatchVariant(patchPath) {
+  return VARIANT_PATCH_RE.test(path.basename(String(patchPath || "")));
+}
+
+/** Main patch path for a family (variants collapse onto the non-.v name). */
+function patchFamilyKey(patchPath) {
+  const full = String(patchPath || "");
+  const base = path.basename(full);
+  if (!VARIANT_PATCH_RE.test(base)) return full;
+  return path.join(path.dirname(full), base.replace(VARIANT_PATCH_RE, ".patch"));
+}
+
+/**
+ * Group main + .v* alternatives the same way Replay install.sh does: try the
+ * main patch first, then each variant in name order, and use only the first
+ * that applies. Applying every atlas-database variant would corrupt the file.
+ */
+function groupPatchFamilies(patchPaths) {
+  const map = new Map();
+  for (const p of patchPaths || []) {
+    const key = patchFamilyKey(p);
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(p);
+  }
+  for (const group of map.values()) {
+    group.sort((a, b) => {
+      const am = isVersionedPatchVariant(a) ? 1 : 0;
+      const bm = isVersionedPatchVariant(b) ? 1 : 0;
+      if (am !== bm) return am - bm;
+      return String(a).localeCompare(String(b));
+    });
+  }
+  return map;
+}
+
+/**
+ * Strict gate when choosing among layout variants: every meaningful "-" line
+ * in the patch must already appear in the checkout. The fuzzy drifted matcher
+ * can otherwise accept the main atlas-database patch against a later layout
+ * (anchors on shared context only) and never try .v13.114.1 / .v13.117.2.
+ */
+function patchMinusLinesPresent(sourceText, patchText) {
+  const src = new Set(
+    String(sourceText || "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\n$/, "")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((t) => isAnchor(t))
+  );
+  for (const file of parsePatch(patchText)) {
+    for (const hunk of file.hunks || []) {
+      for (const op of hunk.ops || []) {
+        if (op.kind !== "-") continue;
+        if (!isAnchor(op.text)) continue;
+        if (!src.has(String(op.text).trim())) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Test / fixture targets are optional — runtime does not need them. */
+function isOptionalPatchTarget(target) {
+  const t = String(target || "").replace(/\\/g, "/");
+  if (!t) return false;
+  if (/(^|\/)test\//.test(t)) return true;
+  if (/(^|\/)fixtures\//.test(t)) return true;
+  if (/\.test\.(ts|js|mjs|cjs|json)$/.test(t)) return true;
+  return false;
+}
+
+/**
+ * Fix a prior drifted-apply bug: Replay's `replay?: boolean` (and its comments)
+ * landed after SubmitCotsRequest's closing `};`, which breaks API image eslint
+ * with `Parsing error: Expression expected` at that line. Always safe to run.
+ */
+function repairOrphanedHubReplay(ctRoot) {
+  const typeFile = path.join(ctRoot, "api/common/hub/index.ts");
+  if (!fs.existsSync(typeFile)) return [];
+  let text = fs.readFileSync(typeFile, "utf8");
   const notes = [];
+  let changed = false;
+
+  // Comments (optional) + indented replay field sitting between `};` and HubClient.
+  const orphanRe =
+    /(\n\};\r?\n)(?:\r?\n)?((?:[ \t]*\/\/[^\r\n]*\r?\n)*[ \t]*replay\?: boolean;\r?\n)(export interface HubClient\b)/;
+  if (orphanRe.test(text)) {
+    text = text.replace(orphanRe, "$1\n$3");
+    notes.push("api/common/hub/index.ts (removed orphaned replay field)");
+    changed = true;
+  }
+
+  const match = text.match(/export type SubmitCotsRequest = \{[\s\S]*?\n\};/);
+  // Also treat leftover cots.ts usage as wantsReplay — otherwise TS2353:
+  // 'replay' does not exist in type 'SubmitCotsRequest' (seen when Replay
+  // patches half-applied and the plugin was later removed/unaligned).
+  const cotsFile = path.join(ctRoot, "api/stateful/routes/cots.ts");
+  let cotsUsesReplay = false;
+  try {
+    if (fs.existsSync(cotsFile)) {
+      const cotsText = fs.readFileSync(cotsFile, "utf8");
+      cotsUsesReplay =
+        /replay:\s*req\.body\.replay/.test(cotsText) ||
+        /replay:\s*Type\.Optional\(Type\.Boolean\(\)\)/.test(cotsText);
+    }
+  } catch (_) {}
+  const wantsReplay =
+    fs.existsSync(path.join(ctRoot, "api/stateful/lib/replay-recorder.ts")) ||
+    fs.existsSync(path.join(ctRoot, "app/plugins/replay")) ||
+    fs.existsSync(path.join(ctRoot, "api/web/plugins/replay")) ||
+    notes.some((n) => /orphaned/.test(n)) ||
+    cotsUsesReplay;
+  if (match && wantsReplay && !/replay\?: boolean/.test(match[0])) {
+    const block = match[0].replace(/\n\};$/, "\n    replay?: boolean;\n};");
+    text = text.replace(match[0], block);
+    notes.push("api/common/hub/index.ts (replay field inside SubmitCotsRequest)");
+    changed = true;
+  }
+
+  if (changed) fs.writeFileSync(typeFile, text);
+  return notes;
+}
+
+/**
+ * Same drifted-apply bug as hub: `replay: Type.Optional(...)` landed AFTER the
+ * body Type.Object's `}),`, so eslint sees 12-space indent at the wrong nesting
+ * (`Expected indentation of 8 spaces but found 12` on cots.ts).
+ */
+function repairOrphanedCotsReplay(ctRoot) {
+  const file = path.join(ctRoot, "api/stateful/routes/cots.ts");
+  if (!fs.existsSync(file)) return [];
+  let text = fs.readFileSync(file, "utf8");
+  const notes = [];
+  let changed = false;
+
+  const orphanOpt =
+    /(ifPooled: Type\.Optional\(Type\.Boolean\(\)\),\r?\n)([ \t]*\}\),\r?\n)([ \t]*replay: Type\.Optional\(Type\.Boolean\(\)\),\r?\n)/;
+  if (orphanOpt.test(text)) {
+    text = text.replace(orphanOpt, "$1$3$2");
+    notes.push("api/stateful/routes/cots.ts (moved replay body field before closing })");
+    changed = true;
+  }
+
+  const wantsReplay =
+    fs.existsSync(path.join(ctRoot, "api/stateful/lib/replay-recorder.ts")) ||
+    fs.existsSync(path.join(ctRoot, "app/plugins/replay")) ||
+    fs.existsSync(path.join(ctRoot, "api/web/plugins/replay")) ||
+    notes.length > 0;
+
+  if (
+    wantsReplay &&
+    /ifPooled: Type\.Optional\(Type\.Boolean\(\)\)/.test(text) &&
+    !/replay: Type\.Optional\(Type\.Boolean\(\)\)/.test(text)
+  ) {
+    text = text.replace(
+      /^([ \t]*)ifPooled: Type\.Optional\(Type\.Boolean\(\)\),\r?\n([ \t]*\}\),)/m,
+      "$1ifPooled: Type.Optional(Type.Boolean()),\n$1replay: Type.Optional(Type.Boolean()),\n$2"
+    );
+    notes.push("api/stateful/routes/cots.ts (added replay body field)");
+    changed = true;
+  }
+
+  if (
+    wantsReplay &&
+    /ifPooled: req\.body\.ifPooled/.test(text) &&
+    !/replay: req\.body\.replay/.test(text)
+  ) {
+    text = text.replace(
+      /^([ \t]*)ifPooled: req\.body\.ifPooled,\r?\n/m,
+      "$1ifPooled: req.body.ifPooled,\n$1replay: req.body.replay,\n"
+    );
+    notes.push("api/stateful/routes/cots.ts (added replay submitCots field)");
+    changed = true;
+  }
+
+  if (changed) fs.writeFileSync(file, text);
+  return notes;
+}
+
+function repairReplayDriftArtifacts(ctRoot) {
+  return repairOrphanedHubReplay(ctRoot).concat(repairOrphanedCotsReplay(ctRoot));
+}
+
+function wireCotsReplayFlag(ctRoot) {
+  // Always attempt orphan heal first — do not gate on connection-pool (a half-failed
+  // install can leave hub broken while pool was reverted or is unreadable).
+  const notes = repairReplayDriftArtifacts(ctRoot);
+  const pool = path.join(ctRoot, "api/stateful/lib/connection-pool.ts");
+  if (!fs.existsSync(pool)) return notes;
+  const poolText = fs.readFileSync(pool, "utf8");
+  if (!/opts\s*:\s*\{\s*replay\?: boolean\s*\}/.test(poolText) && !/opts\.replay/.test(poolText)) {
+    return notes;
+  }
   const typeFile = path.join(ctRoot, "api/common/hub/index.ts");
   if (fs.existsSync(typeFile)) {
-    const text = fs.readFileSync(typeFile, "utf8");
+    let text = fs.readFileSync(typeFile, "utf8");
     const match = text.match(/export type SubmitCotsRequest = \{[\s\S]*?\n\};/);
     if (match && !/replay\?: boolean/.test(match[0])) {
       const block = match[0].replace(/\n\};$/, "\n    replay?: boolean;\n};");
-      fs.writeFileSync(typeFile, text.replace(match[0], block));
+      text = text.replace(match[0], block);
+      fs.writeFileSync(typeFile, text);
       notes.push("api/common/hub/index.ts");
     }
   }
@@ -242,35 +440,89 @@ function wireCotsReplayFlag(ctRoot) {
 }
 
 function applyRepoPatches(repoDir, ctRoot) {
-  const patches = listPatches(repoDir);
+  const families = groupPatchFamilies(listPatches(repoDir));
   const skipped = [];
+  const optionalSkipped = [];
   let applied = 0;
-  for (const patchPath of patches) {
-    const parsed = parsePatch(fs.readFileSync(patchPath, "utf8"));
-    for (const file of parsed) {
-      if (!file.target) continue;
-      const target = path.join(ctRoot, file.target);
-      if (!fs.existsSync(target)) {
-        skipped.push(`${file.target}: target file is missing`);
+  for (const candidates of families.values()) {
+    let targetRel = "";
+    let optional = false;
+    for (const patchPath of candidates) {
+      const parsed = parsePatch(fs.readFileSync(patchPath, "utf8"));
+      const file = parsed.find((f) => f && f.target);
+      if (file && file.target) {
+        targetRel = file.target;
+        optional = isOptionalPatchTarget(file.target);
+        break;
+      }
+    }
+    if (!targetRel) {
+      skipped.push(`${path.basename(candidates[0] || "patch")}: no hunks`);
+      continue;
+    }
+    const target = path.join(ctRoot, targetRel);
+    if (!fs.existsSync(target)) {
+      const msg = `${targetRel}: target file is missing`;
+      if (optional) optionalSkipped.push(msg);
+      else skipped.push(msg);
+      continue;
+    }
+    const source = fs.readFileSync(target, "utf8");
+    let chosenPath = "";
+    let chosen = null;
+    const attemptSkipped = [];
+    const requireMinus = candidates.length > 1;
+    for (const patchPath of candidates) {
+      const patchText = fs.readFileSync(patchPath, "utf8");
+      if (requireMinus && !patchMinusLinesPresent(source, patchText)) {
+        attemptSkipped.push(
+          `${targetRel} variant ${path.basename(patchPath)}: checkout is missing lines this patch removes`
+        );
         continue;
       }
-      const source = fs.readFileSync(target, "utf8");
-      const result = applyPatchToText(source, fs.readFileSync(patchPath, "utf8"));
-      if (result.applied) {
-        fs.writeFileSync(target, result.text);
-        applied += result.applied;
-        console.log(`Applied ${result.applied} drifted hunk(s) in ${file.target}`);
+      const result = applyPatchToText(source, patchText);
+      // All-or-nothing per file. A later hunk can fail because upstream changed
+      // behavior (Replay atlas-database.ts vs FeatureOutbox). Writing the hunks
+      // that still matched would edit core delete/archive code the plugin refused.
+      if (!result.ok) {
+        if (result.applied && !optional) {
+          console.error(`ERROR: left ${targetRel} unchanged; a required hunk did not apply`);
+        }
+        for (const reason of result.skipped) {
+          attemptSkipped.push(`${targetRel} ${reason}`);
+        }
+        continue;
       }
-      for (const reason of result.skipped) skipped.push(`${file.target} ${reason}`);
+      chosenPath = patchPath;
+      chosen = result;
+      break;
+    }
+    if (!chosen) {
+      for (const msg of attemptSkipped) {
+        if (optional) optionalSkipped.push(msg);
+        else skipped.push(msg);
+      }
+      continue;
+    }
+    if (chosen.applied) {
+      fs.writeFileSync(target, chosen.text);
+      applied += chosen.applied;
+      const variantNote = isVersionedPatchVariant(chosenPath)
+        ? ` (variant ${path.basename(chosenPath)})`
+        : "";
+      console.log(`Applied ${chosen.applied} drifted hunk(s) in ${targetRel}${variantNote}`);
     }
   }
   const wired = wireCotsReplayFlag(ctRoot);
   for (const note of wired) console.log(`Forwarded replay flag through ${note}`);
+  for (const reason of optionalSkipped) {
+    console.warn(`WARNING: optional test/fixture patch skipped: ${reason}`);
+  }
   if (skipped.length) {
     for (const reason of skipped) console.error(`ERROR: patch did not apply cleanly: ${reason}`);
-    return { ok: false, applied, skipped, wired };
+    return { ok: false, applied, skipped, optionalSkipped, wired };
   }
-  return { ok: true, applied, skipped, wired };
+  return { ok: true, applied, skipped, optionalSkipped, wired };
 }
 
 if (require.main === module) {
@@ -289,4 +541,12 @@ module.exports = {
   applyPatchToText,
   applyRepoPatches,
   wireCotsReplayFlag,
+  repairOrphanedHubReplay,
+  repairOrphanedCotsReplay,
+  repairReplayDriftArtifacts,
+  isOptionalPatchTarget,
+  isVersionedPatchVariant,
+  patchFamilyKey,
+  groupPatchFamilies,
+  patchMinusLinesPresent,
 };

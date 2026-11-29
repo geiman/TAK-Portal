@@ -6,7 +6,7 @@ const auditSvc = require("../services/auditLog.service");
 const takSshSvc = require("../services/takSsh.service");
 const takSvc = require("../services/tak.service");
 const { toSafeApiError } = require("../services/apiErrorPayload.service");
-const archiver = require("archiver");
+const { createZipArchive } = require("../services/zipArchive");
 
 function toErrorPayload(err) {
   return toSafeApiError(err);
@@ -239,7 +239,8 @@ async function findConflictingDataFeedName(dataFeedName) {
     return feed?.name ? String(feed.name) : null;
   } catch (probeErr) {
     console.warn(
-      `[integrations] Data feed name probe failed for "${dataFeedName}" (list also failed); continuing without conflict confirmation:`,
+      "[integrations] Data feed name probe failed for \"%s\" (list also failed); continuing without conflict confirmation:",
+      String(dataFeedName),
       probeErr?.response?.status || probeErr?.message || probeErr
     );
     return null;
@@ -310,13 +311,15 @@ async function rollbackIntegrationCreation({ userId, username, dataFeedName }) {
       await deleteDataFeedIfPresent(dataFeedName);
     } catch (err) {
       console.warn(
-        `[integrations] Rollback: could not delete data feed "${dataFeedName}" for "${un}":`,
+        "[integrations] Rollback: could not delete data feed \"%s\" for \"%s\":",
+        String(dataFeedName),
+        String(un),
         err?.message || err
       );
     }
   }
 
-  if (un.startsWith("nodered-")) {
+  if (un) {
     try {
       await takSshSvc.revokeIntegrationCertViaSshScript(un);
     } catch (err) {
@@ -339,7 +342,7 @@ async function rollbackIntegrationCreation({ userId, username, dataFeedName }) {
 
 /**
  * GET /api/integrations
- * List all users whose username starts with "nodered-".
+ * List portal integration users (integration_type attribute, plus legacy nodered- usernames).
  * Mounted with requirePermission("page.integrations") in server.js.
  */
 router.get("/", async (req, res) => {
@@ -424,7 +427,7 @@ router.get("/", async (req, res) => {
 
 /**
  * POST /api/integrations
- * Create a new integration user: username "nodered-{slug from title}", one or more groups.
+ * Create a new integration user: scoped slug username (no nodered- prefix), one or more groups.
  * Mounted with requirePermission("page.integrations") in server.js.
  */
 router.post("/", async (req, res) => {
@@ -474,7 +477,9 @@ router.post("/", async (req, res) => {
     createdUserId = result?.user?.pk;
     createdUsername = result?.user?.username || "";
 
-    await takSshSvc.provisionIntegrationCertFiles(createdUsername);
+    await takSshSvc.provisionIntegrationCertFiles(createdUsername, {
+      password: result?.initialPassword,
+    });
 
     const finalDataFeedName =
       !isSkipDataFeed && takSvc.isTakConfigured() ? streamingDataFeedName : null;
@@ -595,7 +600,7 @@ router.get("/:userId/certs/download", async (req, res) => {
     const userId = req.params.userId;
     const user = await users.getUserById(userId);
     const username = String(user?.username || "").toLowerCase();
-    if (!username.startsWith("nodered-")) {
+    if (!users.isIntegrationUser(user)) {
       return res.status(403).json({ error: "Not an integration user." });
     }
 
@@ -614,7 +619,7 @@ router.get("/:userId/certs/download", async (req, res) => {
     let intermediateTrust = null;
     let intermediateError = "";
     try {
-      intermediateTrust = await takSshSvc.fetchTakIntermediateTruststoreP12FromRemote();
+      intermediateTrust = await takSshSvc.fetchTakIntermediateTruststoreP12();
     } catch (err) {
       intermediateError = String(err?.message || err || "Intermediate truststore unavailable");
       console.warn(
@@ -662,7 +667,7 @@ router.get("/:userId/certs/download", async (req, res) => {
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", `attachment; filename="${safeName}-certs.zip"`);
 
-    const archive = archiver("zip", { zlib: { level: 9 } });
+    const archive = createZipArchive({ zlib: { level: 9 } });
     archive.on("error", (err) => {
       try {
         if (!res.headersSent) {
@@ -689,7 +694,7 @@ router.get("/:userId/certs/download", async (req, res) => {
 
 /**
  * PUT /api/integrations/:userId/group
- * Set the integration user's groups (replaces current). Only for nodered- users; bypasses action lock.
+ * Set the integration user's groups (replaces current). Integration users only; bypasses action lock.
  * If the integration has a TAK data feed, its filter groups are updated first so a TAK failure
  * leaves Authentik membership unchanged.
  */
@@ -697,8 +702,7 @@ router.put("/:userId/group", async (req, res) => {
   try {
     const userId = req.params.userId;
     const user = await users.getUserById(userId);
-    const username = String(user?.username || "").toLowerCase();
-    if (!username.startsWith("nodered-")) {
+    if (!users.isIntegrationUser(user)) {
       return res.status(403).json({ error: "Not an integration user." });
     }
     const requestedIds = uniqueRequestedGroupIds(req.body || {});
@@ -787,14 +791,13 @@ router.put("/:userId/group", async (req, res) => {
 
 /**
  * DELETE /api/integrations/:userId
- * Delete the integration user. Only for nodered- users; bypasses action lock.
+ * Delete the integration user. Integration users only; bypasses action lock.
  */
 router.delete("/:userId", async (req, res) => {
   try {
     const userId = req.params.userId;
     const user = await users.getUserById(userId);
-    const username = String(user?.username || "").toLowerCase();
-    if (!username.startsWith("nodered-")) {
+    if (!users.isIntegrationUser(user)) {
       return res.status(403).json({ error: "Not an integration user." });
     }
 

@@ -43,21 +43,23 @@ const users = [
   u("o", { isSuperuser: true }),
   u("p", { type: "service_account" }),
   u("q", { type: "internal_service_account" }),
+  u("r", { attributes: { tak_portal_hidden: "true" } }),
 ];
 const r = resolveEligibleBulkUsers(users, {
   authUser,
   agencies: AGENCIES,
   targetId: "g-target",
-  isHidden: usersSvc.usernameMatchesHiddenPrefix,
+  isHidden: require("../services/portalHidden.util").isUserHidden,
   isLocked: usersSvc.isUserActionLocked,
 });
 assert.deepStrictEqual(r.eligible, ["a", "m"]);
 assert.deepStrictEqual(
   Object.fromEntries(Object.entries(r.skipped).map(([k, v]) => [k, v.count])),
-  { inactive: 2, not_synced: 1, admin_or_service_account: 3, hidden: 1, locked: 1, mutual_aid: 1, integration: 2, protected_member: 1, already_member: 1 }
+  { inactive: 2, not_synced: 1, admin_or_service_account: 3, locked: 1, mutual_aid: 1, integration: 2, protected_member: 1, already_member: 1 }
 );
-// Out of scope and no agency are dropped without a count or a name.
+// Out of scope, no agency and hidden users are dropped without a count or a name.
 assert.ok(!JSON.stringify(r.skipped).includes("secret.oth"));
+assert.ok(!/svc-bot|rrcso/.test(JSON.stringify(r)), "hidden users leave no trace");
 assert.ok(!("out_of_scope" in r.skipped) && !("no_agency" in r.skipped));
 assert.deepStrictEqual(r.skipped.protected_member.examples, ["krcso"]);
 // fromAgencies keeps only the chosen agencies, even when the token covers more.

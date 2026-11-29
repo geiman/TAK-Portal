@@ -81,10 +81,11 @@ Oh My Pi talking to a model served by oMLX.
 
 ## 1. Deploy
 
-Update the portal as usual. Migrations `011_api_tokens.sql` to
-`014_api_token_permissions.sql` run automatically at startup. They create the
-`api_tokens` and `api_requests` tables, two indexes on `users`, and the token
-permission columns (all off for existing tokens). You don't need any new settings or
+Update the portal as usual. Migrations `013_api_tokens.sql` to
+`017_api_request_error_detail.sql` run automatically at startup. They create the
+`api_tokens` and `api_requests` tables, two indexes on `users`, the token
+permission columns (all off for existing tokens) and the admin-only error detail
+column. You don't need any new settings or
 `.env` values.
 
 ## 2. Route `/api/v1` around Authentik in Caddy

@@ -98,6 +98,8 @@ function classifyProtectedGroup(group, { agencies = agenciesStore.load() } = {})
   // Members of an Authentik superuser group are Authentik admins.
   if (group?.is_superuser === true) reasons.push("superuser");
   if (accessSvc.isGroupMarkedPrivate(group)) reasons.push("private");
+  // Portal-hidden groups (tak_portal_hidden, or a hidden prefix) are not for tokens.
+  if (require("./portalHidden.util").isGroupHidden(group)) reasons.push("hidden");
   if (!reasons.includes("mutual_aid") && isMutualAidLinkedGroup(group)) reasons.push("mutual_aid");
   return { protected: reasons.length > 0, reasons };
 }

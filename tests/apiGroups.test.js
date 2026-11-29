@@ -88,7 +88,8 @@ const { validate, execute } = ACTIONS.create_group;
   };
   outbox.enqueue = async () => "ob1";
   outbox.waitForOutbox = async () => {};
-  directoryRepo.getGroupById = async () => ({ pk: "local-1", name: "tak_RCSO Night Patrol" });
+  // Not there before the insert (createGroup's precheck), there after it.
+  directoryRepo.getGroupById = async () => (inserted ? { pk: "local-1", name: "tak_RCSO Night Patrol" } : null);
   auditSvc.logEventDurable = async (ev, c) => {
     audited = { ev, inTx: !!c };
   };

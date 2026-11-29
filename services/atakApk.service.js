@@ -5,11 +5,19 @@
 
 const fs = require("fs");
 const path = require("path");
+const { resolveInside } = require("./safePath");
 const settingsSvc = require("./settings.service");
 
 const ATAK_DIR = path.join(__dirname, "..", "data", "atak");
+const UPLOADS_DIR = path.join(__dirname, "..", "data", "uploads");
 const STORED_FILENAME = "atak-client.apk";
+/** Authenticated Setup My Device download. */
 const DOWNLOAD_PATH = "/api/atak/download";
+/**
+ * Anonymous download under Caddy @public `/public/*` (mutual aid packet QR, etc.).
+ * Must stay under an existing public reverse-proxy bypass path.
+ */
+const PUBLIC_DOWNLOAD_PATH = "/public/atak.apk";
 
 function ensureAtakDir() {
   if (!fs.existsSync(ATAK_DIR)) {
@@ -37,7 +45,13 @@ function getOriginalName() {
 }
 
 /**
- * @returns {{ uploaded: boolean, originalName: string|null, size: number|null, downloadUrl: string|null }}
+ * @returns {{
+ *   uploaded: boolean,
+ *   originalName: string|null,
+ *   size: number|null,
+ *   downloadUrl: string|null,
+ *   publicDownloadUrl: string|null
+ * }}
  */
 function getApkInfo() {
   if (!hasApk()) {
@@ -46,6 +60,7 @@ function getApkInfo() {
       originalName: null,
       size: null,
       downloadUrl: null,
+      publicDownloadUrl: null,
     };
   }
   let size = null;
@@ -59,6 +74,7 @@ function getApkInfo() {
     originalName: getOriginalName(),
     size,
     downloadUrl: DOWNLOAD_PATH,
+    publicDownloadUrl: PUBLIC_DOWNLOAD_PATH,
   };
 }
 
@@ -73,7 +89,11 @@ function getApkFilePath() {
  * @param {string} originalName
  */
 function saveUploadedApk(tempPath, originalName) {
-  if (!tempPath || !fs.existsSync(tempPath)) {
+  if (!tempPath) {
+    throw new Error("Uploaded file not found.");
+  }
+  tempPath = resolveInside(UPLOADS_DIR, tempPath);
+  if (!fs.existsSync(tempPath)) {
     throw new Error("Uploaded file not found.");
   }
   const safeName = String(originalName || STORED_FILENAME)
@@ -126,6 +146,7 @@ function removeApk() {
 
 module.exports = {
   DOWNLOAD_PATH,
+  PUBLIC_DOWNLOAD_PATH,
   hasApk,
   getApkInfo,
   getApkFilePath,

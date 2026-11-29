@@ -6,6 +6,8 @@ const agenciesStore = require("./agencies.service");
 const directoryRepo = require("./directoryRepo.service");
 const authentikOutbox = require("./authentikOutbox.service");
 const db = require("./db");
+const { isUserHidden, isGroupHidden } = require("./portalHidden.util");
+const { applyGroupEditAttributes } = require("./groupTypeEdit.util");
 
 // ---------------- Action-lock helpers ----------------
 // If a group name starts with any prefix in GROUPS_ACTIONS_HIDDEN_PREFIXES,
@@ -23,13 +25,6 @@ function isGroupActionLocked(groupName) {
   const prefixes = getGroupActionLockPrefixes();
   if (!prefixes.length) return false;
   return prefixes.some(p => n.startsWith(p));
-}
-
-function getHiddenUserPrefixes() {
-  return String(getString("USERS_HIDDEN_PREFIXES", ""))
-    .split(",")
-    .map(p => String(p || "").trim().toLowerCase())
-    .filter(Boolean);
 }
 
 async function assertGroupNotActionLocked(groupId, { ignoreLocks } = {}) {
@@ -105,6 +100,17 @@ function stripTakPrefix(name) {
   return n.toLowerCase().startsWith("tak_") ? n.slice(4) : n;
 }
 
+// Portal auth reads the X-Authentik-Groups header by splitting it on these characters
+// (Authentik joins group names with "|"). A group name containing one would be read as
+// several groups, so "tak_x|<admin group>" would grant admin. Refuse them in new names.
+const GROUP_NAME_SEPARATORS_RE = /[;|,]/;
+
+function assertGroupNameHasNoSeparator(name) {
+  if (GROUP_NAME_SEPARATORS_RE.test(String(name || ""))) {
+    throw new Error('Group names cannot contain ";", "|" or ",".');
+  }
+}
+
 function isAgencyAdminGroupName(name) {
   return /-AgencyAdmin$/i.test(String(name || "").trim());
 }
@@ -142,8 +148,8 @@ function normalizeCNValue(rawValue, nameWithoutTak) {
     v = v.trim();
 
     // Strip leading CN:
-    const m = v.match(/^cn\s*:\s*(.*)$/i);
-    if (m) v = String(m[1] || "").trim();
+    const m = v.match(/^cn\s*:/i);
+    if (m) v = v.slice(m[0].length).trim();
 
     // Strip one layer of surrounding quotes
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
@@ -163,14 +169,8 @@ function normalizeCNValue(rawValue, nameWithoutTak) {
 function applyUserVisibilityFilters(users) {
   let out = Array.isArray(users) ? users : [];
 
-  // Hide users by username prefix for group-related views (USERS_HIDDEN_PREFIXES)
-  const hiddenPrefixes = getHiddenUserPrefixes();
-  if (hiddenPrefixes.length) {
-    out = out.filter(u => {
-      const username = String(u?.username || "").trim().toLowerCase();
-      return !hiddenPrefixes.some(p => username.startsWith(p));
-    });
-  }
+  // Hide portal-hidden users for group-related views
+  out = out.filter((u) => !isUserHidden(u));
 
   // Respect AUTHENTIK_USER_PATH if set
   const folderRaw = String(getString("AUTHENTIK_USER_PATH", "")).trim();
@@ -207,18 +207,7 @@ async function getAllGroupsRaw(options = {}) {
 function applyGroupsHiddenPrefixFilter(groups, { includeHidden = false } = {}) {
   const list = Array.isArray(groups) ? groups : [];
   if (includeHidden) return list;
-
-  const prefixes = String(getString("GROUPS_HIDDEN_PREFIXES", ""))
-    .split(",")
-    .map((p) => String(p || "").trim().toLowerCase())
-    .filter(Boolean);
-  if (!prefixes.length) return list;
-
-  return list.filter((g) => {
-    const raw = String(g?.name || "").trim().toLowerCase();
-    const withoutTak = raw.startsWith("tak_") ? raw.slice(4) : raw;
-    return !prefixes.some((p) => raw.startsWith(p) || withoutTak.startsWith(p));
-  });
+  return list.filter((g) => !isGroupHidden(g));
 }
 
 async function searchGroupsRaw(searchTerm, { includeHidden = false } = {}) {
@@ -326,6 +315,7 @@ async function getGroupsForAuthUser(
     );
     for (const g of extras) {
       if (!g || accessSvc.isGroupMarkedPrivate(g)) continue;
+      if (isGroupHidden(g)) continue;
       const pk = String(g?.pk ?? g?.id ?? "").trim();
       if (!pk || havePks.has(pk)) continue;
       havePks.add(pk);
@@ -333,7 +323,10 @@ async function getGroupsForAuthUser(
     }
   }
 
-  return accessSvc.filterGroupsForUser(authUser, merged);
+  return applyGroupsHiddenPrefixFilter(
+    accessSvc.filterGroupsForUser(authUser, merged),
+    { includeHidden: false }
+  );
 }
 
 function normalizeAgencyAbbreviations(agencyAbbreviations, agencyAbbreviation) {
@@ -699,6 +692,7 @@ async function createGroup(name, opts = {}) {
 
   const n = resolveAuthentikGroupName(raw);
   if (!n) throw new Error("Group name is required");
+  assertGroupNameHasNoSeparator(n);
 
   const payload = { name: n };
 
@@ -720,6 +714,13 @@ async function createGroup(name, opts = {}) {
 
   if (Object.keys(attributes).length > 0) {
     payload.attributes = attributes;
+  }
+
+  // groups.name has no unique index; refuse before insertLocalGroup so callers
+  // that relied on Authentik "already exists" do not leave orphan pending rows (#141).
+  const existing = await directoryRepo.getGroupById(n);
+  if (existing && !existing.pending_delete) {
+    throw new Error(`Group "${n}" already exists`);
   }
 
   const outboxId = await db.withTransaction(async (c) => {
@@ -794,12 +795,13 @@ async function renameGroup(groupId, newName, opts = {}) {
   // Need old name so we can update templates that reference it
   const oldName = String(current?.name || "").trim();
   if (!oldName) throw new Error("Could not determine existing group name");
+  // Only a real name change is checked, so editing the description/type of an existing
+  // group that already has one of these characters keeps working.
+  if (n !== oldName) assertGroupNameHasNoSeparator(n);
 
   // Rename (and update attributes) in Authentik
   const payload = { name: n };
 
-  const wantsDescription = Object.prototype.hasOwnProperty.call(opts, "description");
-  const wantsPrivate = Object.prototype.hasOwnProperty.call(opts, "private");
   const wantsCN = Object.prototype.hasOwnProperty.call(opts, "CN") ||
                   Object.prototype.hasOwnProperty.call(opts, "cn");
 
@@ -808,21 +810,10 @@ async function renameGroup(groupId, newName, opts = {}) {
       ? current.attributes
       : {};
 
-  const nextAttrs = { ...existingAttrs };
-
-  if (wantsDescription) {
-    const desc = String(opts.description || "").trim();
-    nextAttrs.description = desc;
-  }
-
-  if (wantsPrivate) {
-    const priv = String(opts.private || "").trim().toLowerCase();
-    // Normalize to "yes"/"no"; treat anything other than "yes" as "no"
-    nextAttrs.private = priv === "yes" ? "yes" : "no";
-  }
+  // Type / detail / private / description — shared helper covers all conversion combos.
+  const nextAttrs = applyGroupEditAttributes(existingAttrs, opts);
 
   // Always maintain the Authentik CN attribute (uppercase key).
-  // Value should be exactly "CN: <group name without tak_>".
   // Remove any legacy lowercase "cn" attribute to avoid duplicates.
   delete nextAttrs.cn;
   const provided = wantsCN
@@ -870,6 +861,34 @@ async function renameGroup(groupId, newName, opts = {}) {
     templatesStore.save(updatedTemplates);
   }
 
+  let takRefs = null;
+  try {
+    const groupRenamePropagate = require("./groupRenamePropagate.service");
+    // Missions / packages store TAK CNs (no tak_). Include both Authentik name
+    // and the prior CN attribute so either shape still matches. Audit/alias
+    // expand also picks up older names left behind by earlier failed propagates.
+    const oldCnAttr = stripTakPrefix(
+      normalizeCNValue(
+        Object.prototype.hasOwnProperty.call(existingAttrs, "CN")
+          ? existingAttrs.CN
+          : "",
+        stripTakPrefix(oldName)
+      )
+    );
+    const renamePairs = new Map([[oldName, n]]);
+    if (oldCnAttr) renamePairs.set(oldCnAttr, stripTakPrefix(n));
+    renamePairs.set(stripTakPrefix(oldName), stripTakPrefix(n));
+    takRefs = await groupRenamePropagate.propagateGroupRename(renamePairs, {
+      groupId: id,
+      targetName: n,
+    });
+  } catch (err) {
+    console.warn(
+      "[groups.renameGroup] Failed to propagate rename to Data Sync / packages:",
+      err?.message || err
+    );
+  }
+
   invalidateGroupsCache();
 
   return {
@@ -877,7 +896,8 @@ async function renameGroup(groupId, newName, opts = {}) {
     _meta: {
       oldName,
       newName: n,
-      templatesUpdated
+      templatesUpdated,
+      takRefs,
     }
   };
 }
@@ -1725,6 +1745,7 @@ async function collectGroupsExportRows(groups, { authUser, agencyAbbreviation, a
 module.exports = {
   groupNameKey,
   applyGroupsHiddenPrefixFilter,
+  assertGroupNameHasNoSeparator,
   getAllGroups,
   getGroupsForAuthUser,
   searchGroupsForAuthUser,

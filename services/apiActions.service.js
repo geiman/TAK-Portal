@@ -181,7 +181,10 @@ async function redactEmailConflict(err, authUser) {
   let visible = false;
   try {
     const existing = err.existingUsername ? await directoryRepo.getUserByUsername(err.existingUsername) : null;
-    visible = !!existing?.agency && accessSvc.isSuffixAllowed(authUser, existing.agency);
+    visible =
+      !!existing?.agency &&
+      accessSvc.isSuffixAllowed(authUser, existing.agency) &&
+      !require("./portalHidden.util").isUserHidden(existing);
   } catch (_) {
     visible = false;
   }

@@ -104,10 +104,11 @@ function resolveEligibleBulkUsers(users, { authUser, agencies, targetId, isHidde
     if (!sfx || !accessSvc.isSuffixAllowed(authUser, sfx)) continue;
     // fromAgencies: only users of the chosen agencies, not every agency in scope.
     if (only && !only.has(sfx)) continue;
+    // Hidden users are dropped like out-of-scope ones: no count, no name.
+    if (isHidden(u)) continue;
     if (!u.isActive || u.pendingDelete) skip("inactive", u);
     else if (!u.synced) skip("not_synced", u);
     else if (u.isSuperuser || SERVICE_ACCOUNT_TYPES.has(norm(u.type))) skip("admin_or_service_account", u);
-    else if (isHidden(u.username)) skip("hidden", u);
     else if (isLocked(u.username)) skip("locked", u);
     else if (usersSvc.isMutualAidUser(u)) skip("mutual_aid", u);
     else if (norm(u.username).startsWith(INTEGRATION_PREFIX) || u.attributes?.integration_type) skip("integration", u);
@@ -153,7 +154,8 @@ async function loadUsers(ids, q) {
 }
 
 const checkers = () => ({
-  isHidden: (u) => usersSvc.usernameMatchesHiddenPrefix(u),
+  // Attribute-hidden users (tak_portal_hidden) and legacy hidden prefixes.
+  isHidden: (u) => require("./portalHidden.util").isUserHidden(u),
   isLocked: (u) => usersSvc.isUserActionLocked(u),
 });
 
@@ -166,8 +168,8 @@ async function candidateIds(input, authUser, agencies) {
     for (const ref of input.fromGroups) {
       const g = await resolveGroup(ref);
       const reasons = groupPolicy.classifyProtectedGroup(g, { agencies }).reasons;
-      // Private and mutual aid groups aren't readable through the API.
-      if (reasons.includes("private") || reasons.includes("mutual_aid")) throw fail(`Group "${ref}" was not found.`);
+      // Private, hidden and mutual aid groups aren't readable through the API.
+      if (["private", "hidden", "mutual_aid"].some((r) => reasons.includes(r))) throw fail(`Group "${ref}" was not found.`);
       const owners = groupPolicy.groupOwners(g, agencies);
       if (owners.some((a) => !accessSvc.isSuffixAllowed(authUser, a.suffix))) throw fail(`Group "${ref}" was not found.`);
       groups.push(g);

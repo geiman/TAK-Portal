@@ -51,14 +51,19 @@ function isAgencyActive(agency) {
   return agency?.isActive !== false;
 }
 
-/** Agencies shown on public forms and eligible for lookup / request access. */
+/** Agencies eligible for Account Lookup and other public enrollment checks (active only). */
 function isAgencyPublicEnrollmentEligible(agency) {
   return isAgencyActive(agency);
 }
 
+/** Agencies shown in the Request Access dropdown (active and not hidden). */
+function isAgencyRequestAccessEligible(agency) {
+  return isAgencyActive(agency) && agency?.hideFromRequestAccess !== true;
+}
+
 function filterPublicEnrollmentAgencies(agencies) {
   return (Array.isArray(agencies) ? agencies : load()).filter(
-    isAgencyPublicEnrollmentEligible
+    isAgencyRequestAccessEligible
   );
 }
 
@@ -223,7 +228,16 @@ function agencyHasDefaultTemplate(agencySuffix) {
   return !!templatesStore.getDefaultTemplateForAgency(agencySuffix);
 }
 
+function agencyHasLookupDomain(agency) {
+  return domainsListFromStored(agency?.lookupDomain).length > 0;
+}
+
 function assertAgencyCanEnableAutoApprove(agency) {
+  if (!agencyHasLookupDomain(agency)) {
+    throw new Error(
+      "Enter at least one email domain before enabling auto-approve."
+    );
+  }
   if (!agencyHasDefaultTemplate(agency?.suffix)) {
     throw new Error(
       "Set a default template for this agency on the Templates page before enabling auto-approve."
@@ -248,6 +262,14 @@ function syncAutoApproveForAgencySuffix(suffix) {
   return changed;
 }
 
+/** Turn off auto-approve when domains are cleared (same safety as losing a default template). */
+function syncAutoApproveForMissingDomains(agency) {
+  if (!agency || agency.autoApproveRequests !== true) return false;
+  if (agencyHasLookupDomain(agency)) return false;
+  agency.autoApproveRequests = false;
+  return true;
+}
+
 function save(data) {
   pgCache.replaceAgencies(Array.isArray(data) ? data : []);
   try {
@@ -270,6 +292,7 @@ module.exports = {
   emailDomainInAgencyList,
   isAgencyActive,
   isAgencyPublicEnrollmentEligible,
+  isAgencyRequestAccessEligible,
   filterPublicEnrollmentAgencies,
   findAgencyBySuffix,
   assertAgencyActiveBySuffix,
@@ -283,6 +306,8 @@ module.exports = {
   findAgencyForGroup,
   findAgencyForGroupName,
   agencyHasDefaultTemplate,
+  agencyHasLookupDomain,
   assertAgencyCanEnableAutoApprove,
   syncAutoApproveForAgencySuffix,
+  syncAutoApproveForMissingDomains,
 };

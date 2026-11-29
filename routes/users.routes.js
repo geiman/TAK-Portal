@@ -1,3 +1,4 @@
+const randomIdSvc = require("../services/randomId");
 const express = require("express");
 const crypto = require("crypto");
 const router = express.Router();
@@ -139,7 +140,7 @@ const importJobs = new Map();
 
 function newJobId() {
   // Simple unique ID: time + random
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return randomIdSvc.timeId();
 }
 
 // Small helper to keep error responses consistent and safe (no raw HTML from Authentik)
@@ -245,7 +246,8 @@ router.get("/groups", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
     const all = await groupsSvc.getGroupsForAuthUser(authUser);
-    const filtered = accessSvc.filterGroupsForUser(authUser, all);
+    const groupsRoutes = require("./groups.routes");
+    const filtered = await groupsRoutes.filterGroupsVisibleToUser(authUser, all);
     res.json(filtered);
   } catch (err) {
     res.status(500).json({ error: toErrorPayload(err) });
@@ -461,6 +463,10 @@ router.post("/", async (req, res) => {
           displayName: authUser.displayName || authUser.username,
         }
       : null;
+
+    if (!users.isUserPhoneNumberFieldEnabled()) {
+      delete payload.phone;
+    }
 
     const result = await users.createUser(payload, {
       createdBy,
@@ -916,7 +922,7 @@ router.get("/export-csv", async (req, res) => {
       const groupNameByPk = new Map(
         (Array.isArray(namedGroups) ? namedGroups : []).map((g) => [
           String(g.pk),
-          String(g.name || "").trim(),
+          g,
         ])
       );
       const annotated = userLoginStatus.annotateUsersLoginStatus(batch);
@@ -1310,6 +1316,36 @@ router.put("/:userId/radio-callsign", async (req, res) => {
   }
 });
 
+router.put("/:userId/phone", async (req, res) => {
+  try {
+    if (!users.isUserPhoneNumberFieldEnabled()) {
+      return res.status(403).json({ error: "User phone number field is disabled." });
+    }
+    const authUser = req.authentikUser || null;
+    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforePhone =
+      beforeUser?.attributes?.phone != null ? String(beforeUser.attributes.phone) : null;
+    const phone = String(req.body?.phone ?? "").trim();
+    await users.updatePhone(req.params.userId, phone);
+    const user = await users.getUserById(req.params.userId).catch(() => null);
+    auditSvc.logEvent({
+      actor: authUser,
+      request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
+      action: "UPDATE_USER_PHONE",
+      targetType: "user",
+      targetId: String(req.params.userId),
+      details: {
+        username: user?.username ?? beforeUser?.username ?? null,
+        beforePhone,
+        afterPhone: phone || null,
+      },
+    });
+    res.json({ success: true, phone: phone || null });
+  } catch (err) {
+    res.status(400).json({ error: toErrorPayload(err) });
+  }
+});
+
 router.post("/roles/backfill", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
@@ -1634,11 +1670,23 @@ router.post("/:userId/groups/remove", async (req, res) => {
   }
 });
 
+function isNonGlobalAgencyAdmin(actor) {
+  return !!(actor && actor.isAgencyAdmin && !actor.isGlobalAdmin);
+}
+
 router.put("/:userId/active", async (req, res) => {
   try {
     const isActive = !!req.body?.is_active;
     const authUser = req.authentikUser || null;
     const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    if (
+      !isActive &&
+      beforeUser &&
+      isNonGlobalAgencyAdmin(authUser) &&
+      accessSvc.isSamePortalUser(authUser, beforeUser)
+    ) {
+      return res.status(403).json({ error: "You cannot disable your own account." });
+    }
     await users.toggleUserActive(req.params.userId, isActive);
     const user = await users.getUserById(req.params.userId).catch(() => null);
 
@@ -1664,6 +1712,13 @@ router.delete("/:userId", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
     const before = await users.getUserById(req.params.userId).catch(() => null);
+    if (
+      before &&
+      isNonGlobalAgencyAdmin(authUser) &&
+      accessSvc.isSamePortalUser(authUser, before)
+    ) {
+      return res.status(403).json({ error: "You cannot delete your own account." });
+    }
     await users.deleteUser(req.params.userId);
 
     auditSvc.logEvent({

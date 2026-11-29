@@ -1,47 +1,41 @@
 /**
  * Agency-scoped access for channel patches.
  *
- * Agency admins may create/edit patches using the same groups they can manage
- * on the Groups page (agency-owned + allowedAdminGroupIds). A patch is visible
- * only when every channel in it is in that allowlist; mixed/out-of-scope
- * patches are hidden entirely.
+ * Channel picker lists follow the same Authentik source-of-truth logic as
+ * Data Sync (services/dataSyncAccess.service.js → resolveGroupsForUser).
+ * Optional live-map catalog data may enrich counts only — never spelling.
+ *
+ * Agency admins may create/edit patches using groups in that allowlist.
+ * A patch is visible only when every channel in it is in that allowlist;
+ * mixed/out-of-scope patches are hidden entirely.
  */
 
 const accessSvc = require("./access.service");
 const groupsSvc = require("./groups.service");
 const mapMeta = require("./mapMeta.service");
 const mutualAidStore = require("./mutualAid.store");
-const { getString } = require("./env");
-
-const MUTUAL_AID_GROUP_PREFIX = "ma -";
+const dataSyncAccess = require("./dataSyncAccess.service");
+const { isGroupHidden } = require("./portalHidden.util");
 
 function isAuthentikAgencyAdminGroupName(name) {
   return /-AgencyAdmin$/i.test(String(name || "").trim());
 }
 
-function getHiddenGroupPrefixes({ includeMutualAid = false } = {}) {
-  const prefixes = String(getString("GROUPS_HIDDEN_PREFIXES", "") || "")
-    .split(",")
-    .map((p) => String(p || "").trim().toLowerCase())
-    .filter(Boolean);
-  if (!includeMutualAid) return prefixes;
-  return prefixes.filter((p) => p !== MUTUAL_AID_GROUP_PREFIX);
-}
-
-function isHiddenGroupName(name, { includeMutualAid = false } = {}) {
+function isHiddenGroupName(groupOrName, { includeMutualAid = false } = {}) {
+  const name =
+    groupOrName && typeof groupOrName === "object"
+      ? groupOrName.name
+      : groupOrName;
   const raw = String(name || "").trim().toLowerCase();
   if (!raw) return true;
   const withoutTak = raw.startsWith("tak_") ? raw.slice(4) : raw;
   if (withoutTak.startsWith("_")) return true;
-  const hiddenPrefixes = getHiddenGroupPrefixes({ includeMutualAid });
-  return hiddenPrefixes.some(
-    (prefix) => raw.startsWith(prefix) || withoutTak.startsWith(prefix)
-  );
+  return isGroupHidden(groupOrName, { includeMutualAid });
 }
 
 /**
  * Add MA-workflow-created channels to a picker list (global admins only).
- * Existing/reused MA groups are already visible as normal channels.
+ * Kept for callers/tests; the Channel Patch picker now merges MA via Data Sync.
  * @param {Array<{ name: string, displayName: string, baseKey: string, count?: number }>} channels
  * @param {string[]|null} [groupNames] - defaults to created groups from the MA store
  */
@@ -75,7 +69,12 @@ function mergeCreatedMutualAidPickerChannels(channels, groupNames) {
 
 function patchGroupKeys(patch) {
   const keys = new Set();
-  for (const name of patch?.groups || []) {
+  const names = [
+    ...(Array.isArray(patch?.groups) ? patch.groups : []),
+    ...(Array.isArray(patch?.leftGroups) ? patch.leftGroups : []),
+    ...(Array.isArray(patch?.rightGroups) ? patch.rightGroups : []),
+  ];
+  for (const name of names) {
     const k = mapMeta.channelBaseKey(name);
     if (k && k !== mapMeta.UNASSIGNED_CHANNEL_KEY) keys.add(k);
   }
@@ -131,44 +130,61 @@ function toPickerChannel(entry) {
   };
 }
 
+function catalogCountByKey(catalogGroups) {
+  const catalogByKey = new Map();
+  for (const g of Array.isArray(catalogGroups) ? catalogGroups : []) {
+    if (!g?.baseKey || g.baseKey === mapMeta.UNASSIGNED_CHANNEL_KEY) continue;
+    catalogByKey.set(g.baseKey, g);
+  }
+  return catalogByKey;
+}
+
 /**
- * Authentik groups this user may patch (Groups-page access).
+ * Build picker rows from Data Sync's Authentik-backed group list.
+ * Catalog may supply live counts only. Dedupe on full display name so
+ * behavior-suffixed variants stay separate picker rows.
+ */
+function channelsFromAuthentikNames(displayNames, catalogByKey) {
+  const channels = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(displayNames) ? displayNames : []) {
+    const displayName = String(raw || "").trim();
+    if (!displayName || isAuthentikAgencyAdminGroupName(displayName)) continue;
+    const name = groupsSvc.ensureTakPrefix(displayName);
+    const baseKey = mapMeta.channelBaseKey(name);
+    if (!baseKey || baseKey === mapMeta.UNASSIGNED_CHANNEL_KEY) continue;
+    const dedupeKey = displayName.toLowerCase().replace(/\s+/g, " ").trim();
+    if (!dedupeKey || seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const cat = catalogByKey.get(baseKey);
+    channels.push(
+      toPickerChannel({
+        name,
+        displayName,
+        baseKey,
+        count: cat?.count || 0,
+      })
+    );
+  }
+  channels.sort((a, b) =>
+    String(a.displayName || "").localeCompare(String(b.displayName || ""))
+  );
+  return channels;
+}
+
+/**
+ * Authentik groups this user may patch (same allowlist as Data Sync).
  * @returns {Array<{ name: string, displayName: string, baseKey: string }>}
  */
 async function listAgencyScopedGroups(authUser) {
   const access = accessSvc.getAgencyAccess(authUser);
   if (access.isGlobalAdmin) return [];
-
-  let authentikGroups = [];
-  try {
-    authentikGroups = await groupsSvc.getGroupsForAuthUser(authUser);
-  } catch (_) {
-    return [];
-  }
-
-  const visible = accessSvc.filterGroupsForUser(authUser, authentikGroups);
-  const out = [];
-  const seen = new Set();
-
-  for (const g of visible) {
-    const name = String(g?.name || "").trim();
-    if (!name || isAuthentikAgencyAdminGroupName(name) || isHiddenGroupName(name)) {
-      continue;
-    }
-    const baseKey = mapMeta.channelBaseKey(name);
-    if (!baseKey || baseKey === mapMeta.UNASSIGNED_CHANNEL_KEY || seen.has(baseKey)) {
-      continue;
-    }
-    seen.add(baseKey);
-    const displayName = groupsSvc.stripTakPrefix(name);
-    out.push({
-      name: groupsSvc.ensureTakPrefix(displayName || name),
-      displayName: displayName || name,
-      baseKey,
-    });
-  }
-
-  return out;
+  const scoped = await buildScopedChannelPicker(authUser, []);
+  return scoped.channels.map((c) => ({
+    name: c.name,
+    displayName: c.displayName,
+    baseKey: c.baseKey,
+  }));
 }
 
 /**
@@ -183,39 +199,23 @@ async function resolveAllowedChannelKeySet(authUser) {
 
 /**
  * Channel picker + allowlist for the Channel Patch page/API.
- * Global admins: live map catalog plus mutual-aid-created groups.
- * Agency admins: Groups-page access, enriched with catalog display names /
- * live counts when present (MA-created groups stay hidden).
+ * Same Authentik source of truth as Data Sync group pickers.
+ * Optional catalogGroups enrich live counts only (never spelling).
  */
 async function buildScopedChannelPicker(authUser, catalogGroups) {
   const access = accessSvc.getAgencyAccess(authUser);
-  const catalogByKey = new Map();
-  for (const g of Array.isArray(catalogGroups) ? catalogGroups : []) {
-    if (!g?.baseKey || g.baseKey === mapMeta.UNASSIGNED_CHANNEL_KEY) continue;
-    catalogByKey.set(g.baseKey, g);
-  }
+  const catalogByKey = catalogCountByKey(catalogGroups);
+  const resolved = await dataSyncAccess.resolveGroupsForUser(authUser, []);
+  const channels = channelsFromAuthentikNames(resolved.groups, catalogByKey);
 
   if (access.isGlobalAdmin) {
     return {
       access,
-      channels: mergeCreatedMutualAidPickerChannels(
-        [...catalogByKey.values()].map(toPickerChannel)
-      ),
+      channels,
       channelScope: "all",
       allowedChannelKeys: null,
     };
   }
-
-  const scoped = await listAgencyScopedGroups(authUser);
-  const channels = scoped.map((g) => {
-    const cat = catalogByKey.get(g.baseKey);
-    return toPickerChannel({
-      name: cat?.name || g.name,
-      displayName: cat?.displayName || g.displayName,
-      baseKey: g.baseKey,
-      count: cat?.count || 0,
-    });
-  });
 
   return {
     access,

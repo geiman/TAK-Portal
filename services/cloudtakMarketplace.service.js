@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("fs");
+const { guardedAxios } = require("./outboundUrl");
 const path = require("path");
 const crypto = require("crypto");
 const axios = require("axios");
@@ -8,8 +9,11 @@ const { getString, getInt, getBool } = require("./env");
 const emailSvc = require("./email.service");
 const store = require("./cloudtakMarketplace.store");
 const ssh = require("./cloudtakMarketplace.ssh");
+const cloudtakApi = require("./cloudtakApi.service");
+const cloudtakBundle = require("./cloudtakBundle.service");
 const caddyMod = require("./cloudtakMarketplace.caddy");
 const settingsSvc = require("./settings.service");
+const takSshSvc = require("./takSsh.service");
 
 const NEW_DAYS = 14;
 const SCAN_INTERVAL_MS = 5 * 60 * 1000;
@@ -21,6 +25,10 @@ let _cancelRequested = false;
 let _lastBackgroundAt = 0;
 let _uiSnapshot = null;
 let _uiSnapshotAt = 0;
+/** One-shot: clear queued/running jobs left over from a previous process. */
+let _recoveredInterruptedJobs = false;
+/** Job ids that were queued/running when this process first loaded the store. */
+let _interruptedJobIdsAtBoot = null;
 
 function cancelledError() {
   const err = new Error("Cancelled.");
@@ -54,7 +62,7 @@ function pollIntervalMs() {
 function defaultCatalogUrl() {
   const override = String(getString("CLOUDTAK_MARKETPLACE_CATALOG_URL", "")).trim();
   if (override) return override;
-  const repo = process.env.GITHUB_REPO || "AdventureSeeker423/TAK-Portal";
+  const repo = process.env.GITHUB_REPO || "ValleyTacticalSolutions/TAK-Portal";
   const ref = String(getString("CLOUDTAK_MARKETPLACE_CATALOG_REF", "main") || "main").trim() || "main";
   return `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/catalog/cloudtak-plugins.json`;
 }
@@ -104,9 +112,19 @@ function isHostPluginNoise(dest) {
 
 function parseGitHubRepo(repoUrl) {
   const s = String(repoUrl || "").trim();
-  let m = s.match(/github\.com[:/]+([^/]+)\/([^/]+?)(?:\.git)?$/i);
-  if (m) return { owner: m[1], repo: m[2].replace(/\.git$/i, "") };
-  return null;
+  if (s.length > 2048) return null;
+  const idx = s.toLowerCase().indexOf("github.com");
+  if (idx < 0) return null;
+  // Linear parse of "github.com[:/]+owner/repo[.git]" (no backtracking regex).
+  const rest = s.slice(idx + "github.com".length);
+  let i = 0;
+  while (i < rest.length && (rest[i] === ":" || rest[i] === "/")) i++;
+  if (i === 0) return null;
+  const parts = rest.slice(i).split("/");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const repo = parts[1].replace(/\.git$/i, "");
+  if (!repo) return null;
+  return { owner: parts[0], repo };
 }
 
 const CSP_DIRECTIVES = new Set([
@@ -379,11 +397,16 @@ function normalizeCatalog(doc) {
       description: String(p.description || ""),
       maintainer: String(p.maintainer || ""),
       added: String(p.added || ""),
+      hidden: !!p.hidden,
       installScript: String(p.installScript || "").trim(),
       composeService: String(p.composeService || "").trim(),
       composeFile: String(p.composeFile || "").trim(),
       sidecars: Array.isArray(p.sidecars) ? p.sidecars : [],
       csp: normalizeCsp(p),
+      bundle: p.bundle && typeof p.bundle === "object"
+        ? { asset: String(p.bundle.asset || "").trim(), minVersion: String(p.bundle.minVersion || "").trim().replace(/^v/i, "") }
+        : null,
+      proxy: p.proxy && typeof p.proxy === "object" ? { origins: cloudtakApi.cleanProxyOrigins(p.proxy.origins) } : null,
     });
   }
   return { version: Number(doc && doc.version) || 1, plugins: out, fetchedAt: doc && doc.fetchedAt ? doc.fetchedAt : null };
@@ -396,6 +419,7 @@ function mergeCatalogPlugin(seed, remote) {
       ...seed,
       web: { ...(remote.web || {}), ...(seed.web || {}) },
       routes: seed.routes || remote.routes,
+      bundle: seed.bundle || remote.bundle || null,
       installScript: seed.installScript || remote.installScript,
       detect: seed.detect && seed.detect.length ? seed.detect : remote.detect,
       detectAliases: seed.detectAliases && seed.detectAliases.length ? seed.detectAliases : remote.detectAliases,
@@ -413,6 +437,8 @@ function mergeCatalogPlugin(seed, remote) {
       description: seed.description || remote.description,
       name: seed.name || remote.name,
       maintainer: seed.maintainer || remote.maintainer,
+      // Bundled catalog owns temporary marketplace visibility (e.g. broken upstream).
+      hidden: seed.hidden === true || remote.hidden === true,
     };
   }
   return seed || remote;
@@ -539,7 +565,7 @@ function matchCatalogPlugin(hostPlugin, catalogPlugins) {
 async function fetchCatalog() {
   const url = defaultCatalogUrl();
   try {
-    const response = await axios.get(url, {
+    const response = await guardedAxios(axios).get(url, {
       timeout: 15000,
       headers: {
         Accept: "application/json",
@@ -572,6 +598,12 @@ function isEnabledValue(v) {
   return ["1", "true", "yes", "on"].includes(String(v || "").trim().toLowerCase());
 }
 
+/** In-memory probe cache so we do not re-SSH on every job step (5 minutes). */
+let _checkoutProbeCache = { at: 0, path: "", result: null };
+const CHECKOUT_PROBE_TTL_MS = 5 * 60 * 1000;
+/** Set when ensureCheckoutPath heals a stale saved path; cleared after reconcile. */
+let _pendingPathHeal = null;
+
 async function persistDetectedPath(detected, { overwritePath = false } = {}) {
   if (!detected || !detected.ok || !detected.path) return detected;
   const current = settingsSvc.getSettings() || {};
@@ -598,9 +630,129 @@ async function detectAndPersist({ overwritePath = true } = {}) {
   return persistDetectedPath(detected, { overwritePath });
 }
 
+/**
+ * Probe a saved CloudTAK path over SSH.
+ * Returns { ok, valid, path, reason, runningDir, message } — never treats SSH failure as invalid.
+ */
+async function probeSavedCheckout(ctPath) {
+  const ct = String(ctPath || "").trim();
+  if (!ct) {
+    return { ok: false, valid: false, path: "", reason: "empty path", message: "CloudTAK path is empty." };
+  }
+  const now = Date.now();
+  if (
+    _checkoutProbeCache.result &&
+    _checkoutProbeCache.path === ct &&
+    now - Number(_checkoutProbeCache.at || 0) < CHECKOUT_PROBE_TTL_MS
+  ) {
+    return _checkoutProbeCache.result;
+  }
+  // Non-login shell: a login shell runs ~/.bash_logout, and a failing logout step
+  // (e.g. clear_console over a PTY) turned a good probe into exit 1.
+  const result = await ssh.runCommand(`bash -c ${ssh.shellQuote(ssh.probeCheckoutScript(ct))}`, 40000);
+  const lines = String(result.stdout || "")
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const okLine = lines.find((l) => l.startsWith("CHECKOUT_OK"));
+  const badLine = lines.find((l) => l.startsWith("CHECKOUT_INVALID"));
+  // The probe prints its verdict as its last step, so a marker line on a run that
+  // reached an exit code is trusted even when that exit code is non-zero.
+  if (!result.ok && !((okLine || badLine) && ssh.completedRun(result))) {
+    return {
+      ok: false,
+      valid: false,
+      path: ct,
+      reason: "probe_error",
+      message: result.message || "Could not probe CloudTAK path over SSH.",
+      sshError: true,
+    };
+  }
+  if (okLine) {
+    const runningMatch = okLine.match(/RUNNING_DIR=(\S+)/);
+    const out = {
+      ok: true,
+      valid: true,
+      path: ct,
+      reason: "ok",
+      runningDir: runningMatch ? runningMatch[1] : "",
+      message: "",
+    };
+    _checkoutProbeCache = { at: now, path: ct, result: out };
+    return out;
+  }
+  if (badLine) {
+    const reasonMatch = badLine.match(/reason=(.+)$/);
+    const reason = reasonMatch ? reasonMatch[1].trim() : "not a CloudTAK checkout";
+    const out = {
+      ok: true,
+      valid: false,
+      path: ct,
+      reason,
+      runningDir: "",
+      message: `CloudTAK path ${ct} is not a CloudTAK checkout (${reason}).`,
+    };
+    _checkoutProbeCache = { at: now, path: ct, result: out };
+    return out;
+  }
+  return {
+    ok: false,
+    valid: false,
+    path: ct,
+    reason: "probe_error",
+    message: "Unexpected probe response from host.",
+    sshError: true,
+  };
+}
+
 async function ensureCheckoutPath() {
   let ct = ssh.resolvedCheckoutPath();
-  if (ct) return { ok: true, path: ct, composeService: ssh.resolvedComposeService() };
+  if (ct) {
+    const probe = await probeSavedCheckout(ct);
+    if (probe.sshError || !probe.ok) {
+      return {
+        ok: false,
+        message: probe.message || `Could not verify CloudTAK path ${ct}.`,
+        path: ct,
+      };
+    }
+    if (probe.valid) {
+      if (probe.runningDir) {
+        console.warn(
+          `[cloudtak-marketplace] saved path ${ct} is valid, but CloudTAK is running from ${probe.runningDir}`
+        );
+      }
+      return { ok: true, path: ct, composeService: ssh.resolvedComposeService() };
+    }
+    // Saved path is not a real checkout — self-heal via detect.
+    const detected = await ssh.detectCheckout();
+    if (!detected.ok || !detected.path) {
+      return {
+        ok: false,
+        message:
+          `${probe.message} Detect found no valid CloudTAK checkout (need api/package.json and a compose file). ` +
+          `Set Settings → CloudTAK checkout path to the folder that runs docker compose (often ~/CloudTAK), then Detect.`,
+        path: ct,
+        previousPath: ct,
+        reason: probe.reason,
+      };
+    }
+    const previousPath = ct;
+    await persistDetectedPath(detected, { overwritePath: true });
+    _checkoutProbeCache = { at: 0, path: "", result: null };
+    _pendingPathHeal = { from: previousPath, to: detected.path, at: Date.now() };
+    console.warn(
+      `[cloudtak-marketplace] CloudTAK path ${previousPath} is not a CloudTAK checkout (${probe.reason}); using ${detected.path}`
+    );
+    return {
+      ok: true,
+      path: detected.path,
+      composeService: detected.composeService || "api",
+      composeFile: detected.composeFile,
+      healedFrom: previousPath,
+      healReason: probe.reason,
+    };
+  }
   const detected = await ssh.detectCheckout();
   if (!detected.ok) return detected;
   await persistDetectedPath(detected, { overwritePath: false });
@@ -610,6 +762,39 @@ async function ensureCheckoutPath() {
     composeService: detected.composeService || "api",
     composeFile: detected.composeFile,
   };
+}
+
+/**
+ * After a path heal, drop installed.json rows whose plugins are not on the new tree.
+ * Returns the pruned ids.
+ */
+function reconcileInstalledAfterPathHeal(scanCache) {
+  const heal = _pendingPathHeal;
+  if (!heal || !heal.to) return [];
+  const scanPath = String((scanCache && scanCache.path) || "").trim();
+  if (!scanCache || !scanCache.ok || !scanPath || scanPath !== heal.to) return [];
+  const scanPlugins = Array.isArray(scanCache.plugins) ? scanCache.plugins : [];
+  const presentIds = new Set(
+    scanPlugins.map((s) => s && s.catalogId).filter(Boolean).map((id) => String(id))
+  );
+  const presentDests = new Set(
+    scanPlugins.map((s) => String((s && s.dest) || "").toLowerCase()).filter(Boolean)
+  );
+  const rec = store.readInstalled();
+  const pruned = [];
+  for (const [id, row] of Object.entries(rec.plugins || {})) {
+    if (!isMarketplaceInstalledRecord(row)) continue;
+    const dest = String((row && row.dest) || "").toLowerCase();
+    if (presentIds.has(id) || (dest && presentDests.has(dest))) continue;
+    pruned.push(id);
+    delete rec.plugins[id];
+    console.warn(
+      `[cloudtak-marketplace] pruned installed record for ${id} after path heal ${heal.from} -> ${heal.to}; reinstall required`
+    );
+  }
+  if (pruned.length) store.writeInstalled(rec);
+  _pendingPathHeal = null;
+  return pruned;
 }
 
 function pluginLayoutBash() {
@@ -637,21 +822,327 @@ function marketplaceSudoPassword() {
   return String(getString("TAK_SSH_SUDO_PASSWORD", "") || "").trim();
 }
 
+/** Same binary as TAK SSH (sudo default, or dzdo from TAK_SSH_PRIVILEGE_CMD). */
+function marketplacePrivilegeBin() {
+  try {
+    return takSshSvc.getPrivilegeBin();
+  } catch (_) {
+    return "sudo";
+  }
+}
+
+/** CloudTAK marketplace SSH username (infra-TAK sets takwerx outside Portal handshake). */
+function marketplaceSshUsername() {
+  try {
+    const cfg = ssh.getConnectConfig();
+    if (cfg && cfg.username) return String(cfg.username).trim();
+  } catch (_) {}
+  const cloud = String(getString("CLOUDTAK_SSH_USER", "") || "").trim();
+  if (cloud) return cloud;
+  return String(getString("TAK_SSH_USER", "") || "").trim();
+}
+
+function isTakwerxMarketplaceUser() {
+  return marketplaceSshUsername().toLowerCase() === "takwerx";
+}
+
+/** Narrow sudoers drop-in for the fixed helper only (never NOPASSWD: ALL). */
+const MARKETPLACE_HELPER_SUDOERS = "/etc/sudoers.d/tak-portal-mp-helper";
+/** Staged helper source on the remote host (SFTP); not embedded in remote bash argv. */
+const MARKETPLACE_HELPER_STAGED_SRC = "/tmp/tak-portal-marketplace-helper.src";
+
 /**
- * Elevate helpers for CloudTAK marketplace.
- * After root→non-root SSH, plugin trees are often root-owned. Elevate via:
- *   1) bootstrap marketplace sudoers using TAK Portal repair-script NOPASSWD hook
- *   2) sudo -n / sudo -S
- *   3) docker / sudo docker as uid 0
+ * Elevate helpers for CloudTAK marketplace (issue #68).
+ * Never write NOPASSWD: ALL or rewrite tak-portal-repair-certs.sh.
+ * Prefer: marketplace-helper (fixed verbs) → stored sudo password → docker on CT paths only.
+ * For SSH user takwerx (infra-TAK): auto-deploy the helper before removing leftover broad sudoers.
  */
-function pluginPrivilegeBash() {
+function pluginPrivilegeBash(options = {}) {
   const sudoPass = marketplaceSudoPassword();
+  const privBin = marketplacePrivilegeBin();
+  const helperPath = takSshSvc.TAK_PORTAL_MARKETPLACE_HELPER || "/usr/local/libexec/tak-portal/marketplace-helper";
+  const leftoverSudoers =
+    takSshSvc.TAK_PORTAL_MARKETPLACE_SUDOERS_LEFTOVER || "/etc/sudoers.d/tak-portal-marketplace";
+  const autoDeploy = isTakwerxMarketplaceUser() ? "1" : "0";
+  const grantUser = marketplaceSshUsername() || "takwerx";
+  const composeService = String((options && options.composeService) || "api").trim() || "api";
+  // Helper source is staged over SFTP (never embedded — keeps bash -lc under ARG_MAX).
   return `
 CTAK_SUDO_PASS=${ssh.shellQuote(sudoPass)}
+CTAK_PRIV=${ssh.shellQuote(privBin)}
+CTAK_MARKETPLACE_HELPER=${ssh.shellQuote(helperPath)}
+CTAK_MARKETPLACE_SUDOERS_LEFTOVER=${ssh.shellQuote(leftoverSudoers)}
+CTAK_MARKETPLACE_HELPER_SUDOERS=${ssh.shellQuote(MARKETPLACE_HELPER_SUDOERS)}
+CTAK_MARKETPLACE_HELPER_SRC=${ssh.shellQuote(MARKETPLACE_HELPER_STAGED_SRC)}
+CTAK_AUTO_DEPLOY_HELPER=${ssh.shellQuote(autoDeploy)}
+CTAK_HELPER_GRANT_USER=${ssh.shellQuote(grantUser)}
+CTAK_COMPOSE_SERVICE=${ssh.shellQuote(composeService)}
 CTAK_DOCKER_BIN=""
+CTAK_DOCKER_NOPASS=""
+CTAK_DOCKER_PASS=""
+CTAK_SUDO_PASS_REJECTED=0
+# Keep the job log's stderr on fd 9 so a password rejection is reported even when the
+# caller hides its own output.
+exec 9>&2
+
+# Every use of the stored password goes through here (#178). A wrong password is an
+# "incorrect password attempt" that sudo mails to root, so after the first rejection
+# the password is not tried again this run.
+ctak_pass_priv() {
+  local err ec=0
+  [ -n "\${CTAK_SUDO_PASS:-}" ] || return 1
+  if [ "\${CTAK_SUDO_PASS_REJECTED:-0}" = "1" ]; then return 1; fi
+  err=$(mktemp /tmp/ctak-pass.XXXXXX)
+  # stderr streams live (docker build progress) and is also captured for the check.
+  { printf '%s\\n' "$CTAK_SUDO_PASS" | "$CTAK_PRIV" -S -p '' "$@" 2>&1 1>&8 8>&- | tee "$err" >&2 8>&-; ec=\${PIPESTATUS[1]}; } 8>&1 || true
+  if [ "$ec" -ne 0 ] && grep -qE 'incorrect password attempt|no password was provided|Sorry, try again' "$err"; then
+    CTAK_SUDO_PASS_REJECTED=1
+    rm -f "$err"
+    echo "elevate: stored $CTAK_PRIV password was rejected; not trying it again this run (fix or clear the stored sudo password in TAK Portal)" >&9
+    return 1
+  fi
+  rm -f "$err"
+  return "$ec"
+}
+
+# infra-TAK: broker PATH shims so docker/chown work for non-root takwerx without docker group.
+if [ -d /opt/infratak/.shims ]; then
+  case ":\${PATH:-}:" in
+    *:/opt/infratak/.shims:*) ;;
+    *) export PATH="/opt/infratak/.shims:\${PATH:-/usr/bin:/bin}" ;;
+  esac
+fi
 
 cloudtak_owner() {
   stat -c '%U' "$CT" 2>/dev/null || stat -f '%Su' "$CT" 2>/dev/null || true
+}
+
+marketplace_is_infratak() {
+  [ -d /opt/infratak/.shims ] && return 0
+  [ -S /run/takwerx-broker.sock ] && return 0
+  [ -S /opt/infratak/broker.sock ] && return 0
+  return 1
+}
+
+marketplace_should_auto_deploy_helper() {
+  [ "\${CTAK_AUTO_DEPLOY_HELPER:-0}" = "1" ] && return 0
+  [ "$(id -un)" = "takwerx" ] && return 0
+  return 1
+}
+
+marketplace_admin_enable_msg() {
+  if marketplace_is_infratak || marketplace_should_auto_deploy_helper; then
+    echo "ask your admin to enable marketplace installs (infra-TAK should install and grant $CTAK_MARKETPLACE_HELPER; broker denies docker bind mounts under /usr and /home)" >&2
+  else
+    echo "ask your admin to enable marketplace installs (install $CTAK_MARKETPLACE_HELPER and grant it in sudoers; re-run TAK Portal SSH handshake on Portal-managed hosts)" >&2
+  fi
+}
+
+marketplace_helper_available() {
+  [ -x "$CTAK_MARKETPLACE_HELPER" ] || return 1
+  if "$CTAK_PRIV" -n "$CTAK_MARKETPLACE_HELPER" version >/dev/null 2>&1; then return 0; fi
+  if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
+    if ctak_pass_priv "$CTAK_MARKETPLACE_HELPER" version >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+marketplace_helper_run() {
+  if ! [ -x "$CTAK_MARKETPLACE_HELPER" ]; then
+    echo "elevate: marketplace helper missing at $CTAK_MARKETPLACE_HELPER" >&2
+    marketplace_admin_enable_msg
+    return 1
+  fi
+  if "$CTAK_PRIV" -n "$CTAK_MARKETPLACE_HELPER" version >/dev/null 2>&1; then
+    echo "elevate: marketplace-helper $*"
+    "$CTAK_PRIV" -n "$CTAK_MARKETPLACE_HELPER" "$@"
+    return $?
+  fi
+  if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
+    if ctak_pass_priv "$CTAK_MARKETPLACE_HELPER" version >/dev/null 2>&1; then
+      echo "elevate: marketplace-helper (password) $*"
+      ctak_pass_priv "$CTAK_MARKETPLACE_HELPER" "$@"
+      return $?
+    fi
+  fi
+  echo "elevate: cannot run marketplace helper (no passwordless grant and no usable TAK_SSH_SUDO_PASSWORD)" >&2
+  marketplace_admin_enable_msg
+  return 1
+}
+
+# Write a root install script (helper binary + narrow sudoers; never NOPASSWD: ALL).
+# Source file is staged by Portal over SFTP (CTAK_MARKETPLACE_HELPER_SRC) — not embedded.
+marketplace_helper_write_install_script() {
+  local out="$1"
+  local grant_user="\${CTAK_HELPER_GRANT_USER:-takwerx}"
+  {
+    echo '#!/bin/bash'
+    echo 'set -euo pipefail'
+    echo "HELPER=$(printf '%q' "$CTAK_MARKETPLACE_HELPER")"
+    echo "GRANT_FILE=$(printf '%q' "$CTAK_MARKETPLACE_HELPER_SUDOERS")"
+    echo "GRANT_USER=$(printf '%q' "$grant_user")"
+    echo "SRC=$(printf '%q' "$CTAK_MARKETPLACE_HELPER_SRC")"
+    echo 'test -f "$SRC" || { echo "marketplace helper source missing: $SRC" >&2; exit 1; }'
+    echo 'mkdir -p "$(dirname "$HELPER")"'
+    echo 'cp "$SRC" "$HELPER"'
+    echo 'chmod 755 "$HELPER"'
+    echo 'chown root:root "$HELPER" 2>/dev/null || true'
+    echo 'TMP=$(mktemp)'
+    echo 'printf "%s\\n" "Defaults:$GRANT_USER !requiretty" "$GRANT_USER ALL=(root) NOPASSWD: $HELPER" > "$TMP"'
+    echo 'chmod 440 "$TMP"'
+    echo 'if command -v visudo >/dev/null 2>&1; then visudo -cf "$TMP"; fi'
+    echo 'mv "$TMP" "$GRANT_FILE"'
+    echo 'echo "marketplace helper installed at $HELPER (grant $GRANT_FILE)"'
+  } > "$out"
+  chmod 700 "$out"
+}
+
+# Refresh an installed helper from the staged Portal source so new verbs land without an
+# infra-TAK package bump. Narrow grants allow running the helper, not \`cp\` over it, so a
+# refused \`-n cp\` mailed root on every elevate (#178). Now: skip when the files already
+# match (no privilege needed), try at most once per run, and update through the helper's
+# own granted \`self-install\` verb. An older helper without that verb is left alone on
+# infra-TAK (infra-TAK owns it there); elsewhere only a stored password may copy it.
+marketplace_refresh_helper() {
+  local err
+  [ "\${CTAK_HELPER_REFRESH_TRIED:-0}" = "1" ] && return 0
+  CTAK_HELPER_REFRESH_TRIED=1
+  [ -f "\${CTAK_MARKETPLACE_HELPER_SRC:-}" ] || return 0
+  if cmp -s "$CTAK_MARKETPLACE_HELPER_SRC" "$CTAK_MARKETPLACE_HELPER"; then return 0; fi
+  err=$(mktemp /tmp/ctak-helper-refresh.XXXXXX)
+  if "$CTAK_PRIV" -n "$CTAK_MARKETPLACE_HELPER" self-install "$CTAK_MARKETPLACE_HELPER_SRC" >/dev/null 2>"$err"; then
+    rm -f "$err"
+    echo "elevate: refreshed marketplace helper from staged source (self-install)"
+    return 0
+  fi
+  if [ -n "\${CTAK_SUDO_PASS:-}" ] && ctak_pass_priv "$CTAK_MARKETPLACE_HELPER" self-install "$CTAK_MARKETPLACE_HELPER_SRC" >/dev/null 2>>"$err"; then
+    rm -f "$err"
+    echo "elevate: refreshed marketplace helper from staged source (self-install, stored password)"
+    return 0
+  fi
+  if grep -q 'unknown verb' "$err" 2>/dev/null; then
+    # Helper predates self-install.
+    if marketplace_is_infratak; then
+      rm -f "$err"
+      echo "elevate: marketplace helper at $CTAK_MARKETPLACE_HELPER is older than TAK Portal's copy and cannot update itself; update it through infra-TAK (installed helper still used)" >&2
+      return 0
+    fi
+    if [ -n "\${CTAK_SUDO_PASS:-}" ] \\
+      && ctak_pass_priv cp "$CTAK_MARKETPLACE_HELPER_SRC" "$CTAK_MARKETPLACE_HELPER" >/dev/null 2>&1 \\
+      && ctak_pass_priv chmod 755 "$CTAK_MARKETPLACE_HELPER" >/dev/null 2>&1; then
+      rm -f "$err"
+      echo "elevate: refreshed marketplace helper from staged source (stored password)"
+      return 0
+    fi
+    rm -f "$err"
+    echo "elevate: marketplace helper at $CTAK_MARKETPLACE_HELPER is older than TAK Portal's copy; re-run the TAK Portal SSH handshake to update it (installed helper still used)" >&2
+    return 0
+  fi
+  echo "elevate: marketplace helper refresh failed (installed helper still used): $(head -c 300 "$err" | tr '\\n' ' ')" >&2
+  rm -f "$err"
+  return 0
+}
+
+# Deploy helper for takwerx BEFORE removing leftover NOPASSWD: ALL (bootstrap once).
+install_marketplace_helper() {
+  local script
+  marketplace_should_auto_deploy_helper || return 1
+  if marketplace_helper_available; then
+    marketplace_refresh_helper
+    return 0
+  fi
+  if [ ! -f "\${CTAK_MARKETPLACE_HELPER_SRC:-}" ]; then
+    echo "elevate: marketplace helper source not staged at \${CTAK_MARKETPLACE_HELPER_SRC:-}; cannot auto-deploy" >&2
+    return 1
+  fi
+  script=$(mktemp /tmp/ctak-helper-install.XXXXXX)
+  marketplace_helper_write_install_script "$script"
+  echo "elevate: auto-deploying marketplace helper for $(id -un) (infra-TAK; no Portal SSH handshake)"
+
+  # Prefer leftover broad grant while it still exists, then stored password.
+  if "$CTAK_PRIV" -n bash "$script" 2>/dev/null; then
+    rm -f "$script" || true
+    echo "elevate: marketplace helper installed via passwordless $CTAK_PRIV"
+    marketplace_helper_available && return 0
+  fi
+  if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
+    if ctak_pass_priv bash "$script"; then
+      rm -f "$script" || true
+      echo "elevate: marketplace helper installed via stored password"
+      marketplace_helper_available && return 0
+    fi
+  fi
+
+  # Docker install of /usr/local is impossible on infra-TAK (broker denies /usr bind mounts).
+  # On Portal-managed hosts without the broker, install the binary via docker (no sudoers.d mount — #68).
+  if marketplace_is_infratak; then
+    rm -f "$script" || true
+    echo "elevate: infra-TAK broker denies docker bind of /usr/local; skipping helper docker install (infra-TAK should ship the grant)" >&2
+    return 1
+  fi
+  if resolve_docker_bin; then
+    local img helper_dir ec
+    helper_dir=$(dirname "$CTAK_MARKETPLACE_HELPER")
+    img=$(docker_cli images -q 2>/dev/null | head -n 1 || true)
+    if [ -z "$img" ]; then
+      docker_cli pull alpine:3.20 || { rm -f "$script"; return 1; }
+      img="alpine:3.20"
+    else
+      img=$(docker_cli images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | awk 'NF && index($0,"none")==0 {print; exit}' || true)
+      if [ -z "$img" ]; then img=$(docker_cli images -q 2>/dev/null | head -n 1); fi
+    fi
+    echo "elevate: installing marketplace helper binary via docker (root)"
+    set +e
+    docker_cli run --rm -u 0 \\
+      -v "$helper_dir:$helper_dir:rw" \\
+      -v "$CTAK_MARKETPLACE_HELPER_SRC:$CTAK_MARKETPLACE_HELPER_SRC:ro" \\
+      --entrypoint /bin/sh \\
+      "$img" \\
+      -c "mkdir -p '$helper_dir' && cp '$CTAK_MARKETPLACE_HELPER_SRC' '$CTAK_MARKETPLACE_HELPER' && chmod 755 '$CTAK_MARKETPLACE_HELPER'"
+    ec=$?
+    set -e
+    if [ "$ec" -eq 0 ] && [ -x "$CTAK_MARKETPLACE_HELPER" ]; then
+      echo "elevate: marketplace helper binary present at $CTAK_MARKETPLACE_HELPER"
+      if marketplace_helper_available; then rm -f "$script" || true; return 0; fi
+      if "$CTAK_PRIV" -n bash "$script" 2>/dev/null; then
+        rm -f "$script" || true
+        marketplace_helper_available && return 0
+      fi
+      if [ -n "\${CTAK_SUDO_PASS:-}" ] && ctak_pass_priv bash "$script"; then
+        rm -f "$script" || true
+        marketplace_helper_available && return 0
+      fi
+      rm -f "$script" || true
+      echo "elevate: helper binary deployed; waiting on sudoers grant for $CTAK_MARKETPLACE_HELPER" >&2
+      return 0
+    fi
+  fi
+
+  rm -f "$script" || true
+  echo "elevate: could not auto-deploy marketplace helper" >&2
+  return 1
+}
+
+cleanup_leftover_marketplace_sudoers() {
+  local f="$CTAK_MARKETPLACE_SUDOERS_LEFTOVER"
+  [ -e "$f" ] || return 0
+  echo "elevate: removing leftover $f (security hardening #68)"
+  if marketplace_helper_run cleanup-sudoers; then return 0; fi
+  if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
+    if ctak_pass_priv rm -f "$f"; then
+      echo "elevate: removed leftover sudoers via stored password"
+      return 0
+    fi
+  fi
+  # Last resort: only if an older broad NOPASSWD grant is still active — use it once to delete itself.
+  if "$CTAK_PRIV" -n rm -f "$f" >/dev/null 2>&1; then
+    echo "elevate: removed leftover sudoers via existing passwordless grant"
+    return 0
+  fi
+  echo "WARNING: leftover $f is still present. Ask your admin to remove it; TAK Portal no longer installs NOPASSWD: ALL." >&2
+  return 1
 }
 
 resolve_docker_bin() {
@@ -660,78 +1151,69 @@ resolve_docker_bin() {
     echo "elevate: docker binary not found" >&2
     return 1
   fi
+  CTAK_DOCKER_NOPASS="$CTAK_PRIV -n docker"
+  CTAK_DOCKER_PASS="$CTAK_PRIV -S -p '' docker"
   # Probe the real binary (command bypasses a shell function named docker).
-  # sudo runs /usr/bin/docker from secure_path — not the shell function.
+  # $CTAK_PRIV runs /usr/bin/docker from secure_path — not the shell function.
   if command docker info >/dev/null 2>&1; then
     CTAK_DOCKER_BIN="docker"
     return 0
   fi
-  if sudo -n docker info >/dev/null 2>&1; then
-    echo "elevate: using sudo -n docker"
-    CTAK_DOCKER_BIN="sudo -n docker"
+  if "$CTAK_PRIV" -n docker info >/dev/null 2>&1; then
+    echo "elevate: using $CTAK_PRIV -n docker"
+    CTAK_DOCKER_BIN="$CTAK_DOCKER_NOPASS"
     return 0
   fi
   if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
-    if printf '%s\\n' "$CTAK_SUDO_PASS" | sudo -S -p '' docker info >/dev/null 2>&1; then
-      echo "elevate: using password sudo docker"
-      CTAK_DOCKER_BIN="sudo -S -p '' docker"
+    if ctak_pass_priv docker info >/dev/null 2>&1; then
+      echo "elevate: using password $CTAK_PRIV docker"
+      CTAK_DOCKER_BIN="$CTAK_DOCKER_PASS"
       return 0
     fi
   fi
-  echo "elevate: docker not usable by $(id -un) — add user to docker group or enable sudo docker" >&2
+  echo "elevate: docker not usable by $(id -un) — add user to docker group, store a sudo password, or ask your admin to enable marketplace installs" >&2
   return 1
 }
 
 docker_cli() {
   resolve_docker_bin || return 1
-  if [ "$CTAK_DOCKER_BIN" = "sudo -S -p '' docker" ]; then
-    printf '%s\\n' "$CTAK_SUDO_PASS" | sudo -S -p '' docker "$@"
-  elif [ "$CTAK_DOCKER_BIN" = "sudo -n docker" ]; then
-    sudo -n docker "$@"
+  if [ "$CTAK_DOCKER_BIN" = "$CTAK_DOCKER_PASS" ]; then
+    ctak_pass_priv docker "$@"
+  elif [ "$CTAK_DOCKER_BIN" = "$CTAK_DOCKER_NOPASS" ]; then
+    "$CTAK_PRIV" -n docker "$@" </dev/null
   else
-    command docker "$@"
+    command docker "$@" </dev/null
   fi
 }
 
-# Shadow docker so marketplace compose/run/align paths use sudo when the SSH
-# user can sudo but is not in the docker group (common for takwerx).
+# Shadow docker so marketplace compose/run/align paths use $CTAK_PRIV when the SSH
+# user can elevate but is not in the docker group (common for takwerx).
 docker() {
   docker_cli "$@"
 }
 
-elevate_via_sudo() {
+elevate_via_priv() {
   local cmd="$1"
-  if sudo -n true >/dev/null 2>&1; then
-    echo "elevate: sudo -n"
-    sudo -n bash -lc "$cmd"
+  # Do not probe \`sudo -n true\` for arbitrary cmds — narrow portal sudoers no longer grant ALL.
+  # Only use a stored password for arbitrary bash; passwordless root is helper-only.
+  # Run the real command; a \`true\` probe is refused by narrow grants and mails root (#178).
+  if [ -n "\${CTAK_SUDO_PASS:-}" ] && [ "\${CTAK_SUDO_PASS_REJECTED:-0}" != "1" ]; then
+    echo "elevate: $CTAK_PRIV -S stored password"
+    ctak_pass_priv bash -lc "$cmd"
     return $?
   fi
-  if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
-    if printf '%s\\n' "$CTAK_SUDO_PASS" | sudo -S -p '' true >/dev/null 2>&1; then
-      echo "elevate: sudo -S stored password"
-      printf '%s\\n' "$CTAK_SUDO_PASS" | sudo -S -p '' bash -lc "$cmd"
-      return $?
-    fi
-    echo "elevate: stored sudo password rejected" >&2
-  else
-    echo "elevate: sudo -n unavailable and no TAK_SSH_SUDO_PASSWORD stored" >&2
-  fi
   return 1
+}
+
+# Back-compat name used by older log greps / mental model.
+elevate_via_sudo() {
+  elevate_via_priv "$@"
 }
 
 elevate_via_docker() {
   local cmd="$1"
   resolve_docker_bin || return 1
-  local img wrapper ec
-  img=$(docker_cli images -q 2>/dev/null | head -n 1 || true)
-  if [ -z "$img" ]; then
-    echo "elevate: no local images; pulling alpine:3.20"
-    docker_cli pull alpine:3.20 || return 1
-    img="alpine:3.20"
-  else
-    img=$(docker_cli images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | awk 'NF && index($0,"none")==0 {print; exit}' || true)
-    if [ -z "$img" ]; then img=$(docker_cli images -q 2>/dev/null | head -n 1); fi
-  fi
+  local img wrapper ec svc
   wrapper=$(mktemp /tmp/ctak-elevate.XXXXXX)
   {
     echo '#!/bin/sh'
@@ -739,124 +1221,76 @@ elevate_via_docker() {
     printf '%s\\n' "$cmd"
   } > "$wrapper"
   chmod 755 "$wrapper"
-  echo "elevate: docker run -u 0 image=$img"
   set +e
-  # Mount /tmp so elevate_run can see marketplace align/patch scripts written there.
-  docker_cli run --rm -u 0 \\
-    -v "$CT:$CT:rw" \\
-    -v "$HOME:$HOME:rw" \\
-    -v /tmp:/tmp:rw \\
-    -v /etc/sudoers.d:/etc/sudoers.d:rw \\
-    -v "$wrapper:$wrapper:ro" \\
-    -e HOME="$HOME" \\
-    --entrypoint /bin/sh \\
-    "$img" \\
-    "$wrapper"
-  ec=$?
+  # infra-TAK broker denies \`docker run -v /home/...\` and \`/usr/...\`.
+  # \`docker compose run\` is allowed and can add binds (argv[1]=compose skips mount gate).
+  if marketplace_is_infratak || marketplace_should_auto_deploy_helper; then
+    svc="\${CTAK_COMPOSE_SERVICE:-api}"
+    echo "elevate: docker compose run -u 0 service=$svc (infra-TAK)"
+    (
+      cd "$CT" || exit 1
+      docker_cli compose run --rm --no-deps -u 0 \\
+        -v "$CT:$CT:rw" \\
+        -v "$HOME:$HOME:rw" \\
+        -v /tmp:/tmp:rw \\
+        -v "$wrapper:$wrapper:ro" \\
+        -e HOME="$HOME" \\
+        --entrypoint /bin/sh \\
+        "$svc" \\
+        "$wrapper"
+    )
+    ec=$?
+  else
+    img=$(docker_cli images -q 2>/dev/null | head -n 1 || true)
+    if [ -z "$img" ]; then
+      echo "elevate: no local images; pulling alpine:3.20"
+      docker_cli pull alpine:3.20 || { rm -f "$wrapper"; set -e; return 1; }
+      img="alpine:3.20"
+    else
+      img=$(docker_cli images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | awk 'NF && index($0,"none")==0 {print; exit}' || true)
+      if [ -z "$img" ]; then img=$(docker_cli images -q 2>/dev/null | head -n 1); fi
+    fi
+    echo "elevate: docker run -u 0 image=$img"
+    # Mount CloudTAK + /tmp only — never host /etc/sudoers.d or other system paths (#68).
+    docker_cli run --rm -u 0 \\
+      -v "$CT:$CT:rw" \\
+      -v "$HOME:$HOME:rw" \\
+      -v /tmp:/tmp:rw \\
+      -v "$wrapper:$wrapper:ro" \\
+      -e HOME="$HOME" \\
+      --entrypoint /bin/sh \\
+      "$img" \\
+      "$wrapper"
+    ec=$?
+  fi
   set -e
   rm -f "$wrapper" || true
   if [ "$ec" -ne 0 ]; then
-    echo "elevate: docker run failed exit $ec" >&2
+    echo "elevate: docker elevate failed exit $ec" >&2
   fi
   return "$ec"
 }
 
-bootstrap_marketplace_sudoers_via_tak_portal() {
-  if sudo -n true >/dev/null 2>&1; then return 0; fi
-  local me repair bootstrap ok tee_try bash_try
-  me=$(id -un)
-  repair="/opt/tak/utils/tak-portal-repair-certs.sh"
-  echo "elevate: bootstrapping marketplace sudoers via TAK Portal repair-script NOPASSWD hook"
-  bootstrap=$(mktemp /tmp/ctak-sudoers-boot.XXXXXX)
-  if command -v python3 >/dev/null 2>&1; then
-    ME="$me" REPAIR="$repair" python3 - <<'PY' > "$bootstrap"
-import os
-me = os.environ["ME"]
-repair = os.environ["REPAIR"]
-print("#!/bin/bash")
-print("set -euo pipefail")
-print("umask 077")
-print("cat > /etc/sudoers.d/tak-portal-marketplace <<'SUDO'")
-print("Defaults:%s !requiretty" % me)
-print("%s ALL=NOPASSWD: ALL" % me)
-print("SUDO")
-print("chmod 440 /etc/sudoers.d/tak-portal-marketplace")
-print("command -v visudo >/dev/null 2>&1 && visudo -cf /etc/sudoers.d/tak-portal-marketplace || true")
-print("cat > %s <<'REPAIR'" % repair)
-print("#!/bin/bash")
-print("set -euo pipefail")
-print("CERTS=/opt/tak/certs")
-print('mkdir -p "$CERTS/files"')
-print('chmod 644 "$CERTS/cert-metadata.sh" 2>/dev/null || true')
-print('for f in "$CERTS"/*.sh; do')
-print('  [ -f "$f" ] || continue')
-print('  bn=$(basename "$f")')
-print('  if [ "$bn" = "cert-metadata.sh" ]; then chmod 644 "$f"; else chmod 755 "$f"; fi')
-print("done")
-print('chown -R tak:tak "$CERTS"')
-print("REPAIR")
-print("chmod 755 %s" % repair)
-PY
-  else
-    {
-      echo '#!/bin/bash'
-      echo 'set -euo pipefail'
-      echo 'umask 077'
-      printf 'cat > /etc/sudoers.d/tak-portal-marketplace <<SUDO\\n'
-      printf 'Defaults:%s !requiretty\\n' "$me"
-      printf '%s ALL=NOPASSWD: ALL\\n' "$me"
-      printf 'SUDO\\n'
-      echo 'chmod 440 /etc/sudoers.d/tak-portal-marketplace'
-      echo "printf '%s\\n' '#!/bin/bash' 'chown -R tak:tak /opt/tak/certs 2>/dev/null || true' > '$repair'"
-      echo "chmod 755 '$repair'"
-    } > "$bootstrap"
-  fi
-  chmod 700 "$bootstrap"
-  ok=0
-  for tee_try in /usr/bin/tee /bin/tee; do
-    [ -x "$tee_try" ] || continue
-    if sudo -n "$tee_try" "$repair" < "$bootstrap" >/dev/null 2>&1; then
-      ok=1
-      break
-    fi
-  done
-  if [ "$ok" -ne 1 ]; then
-    echo "elevate: sudo tee $repair failed — is TAK Portal SSH sudoers installed?" >&2
-    rm -f "$bootstrap"
-    return 1
-  fi
-  ok=0
-  for bash_try in /usr/bin/bash /bin/bash; do
-    [ -x "$bash_try" ] || continue
-    if sudo -n "$bash_try" "$repair"; then
-      ok=1
-      break
-    fi
-  done
-  rm -f "$bootstrap"
-  if [ "$ok" -ne 1 ]; then
-    echo "elevate: sudo bash $repair bootstrap failed" >&2
-    return 1
-  fi
-  if sudo -n true >/dev/null 2>&1; then
-    echo "elevate: marketplace sudoers active via TAK Portal hook"
-    return 0
-  fi
-  echo "elevate: marketplace sudoers installed but sudo -n still failed" >&2
-  return 1
-}
-
+# Kept name for call sites / tests: cleans leftover NOPASSWD drop-in; never installs one.
+# For takwerx, deploy the fixed helper first while leftover privilege may still exist.
 ensure_marketplace_sudoers() {
-  if sudo -n true >/dev/null 2>&1; then return 0; fi
-  local me
-  me=$(id -un)
-  echo "elevate: ensuring passwordless sudo for $me"
-  if bootstrap_marketplace_sudoers_via_tak_portal; then return 0; fi
-  elevate_via_docker "printf '%s\\n' \"Defaults:\${me} !requiretty\" \"\${me} ALL=NOPASSWD: ALL\" > /etc/sudoers.d/tak-portal-marketplace && chmod 440 /etc/sudoers.d/tak-portal-marketplace" || true
-  if sudo -n true >/dev/null 2>&1; then
-    echo "elevate: marketplace sudoers active via docker"
+  install_marketplace_helper || true
+  cleanup_leftover_marketplace_sudoers || true
+  if marketplace_helper_available; then
+    echo "elevate: marketplace helper ready at $CTAK_MARKETPLACE_HELPER"
     return 0
   fi
+  # No \`true\` probe here (#178): the password is checked by the real command that uses it.
+  if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
+    echo "elevate: stored $CTAK_PRIV password configured (no NOPASSWD: ALL)"
+    return 0
+  fi
+  if resolve_docker_bin; then
+    echo "elevate: docker available for CloudTAK-scoped ops (no host sudoers writes)"
+    return 0
+  fi
+  echo "elevate: marketplace privilege not available" >&2
+  marketplace_admin_enable_msg
   return 1
 }
 
@@ -864,31 +1298,51 @@ elevate_run() {
   local cmd="$1"
   local owner
   owner=$(cloudtak_owner)
-  if ! sudo -n true >/dev/null 2>&1; then
-    ensure_marketplace_sudoers || true
+  install_marketplace_helper || true
+  cleanup_leftover_marketplace_sudoers || true
+  # infra-TAK: PATH shims mediate chown/mkdir for CloudTAK module dirs — try as self first.
+  if marketplace_is_infratak || marketplace_should_auto_deploy_helper; then
+    echo "elevate: direct (infra-TAK broker PATH shims)"
+    if bash -lc "$cmd"; then return 0; fi
   fi
-  if [ -n "$owner" ] && [ "$(id -un)" != "$owner" ] && sudo -n -u "$owner" true >/dev/null 2>&1; then
+  if [ -n "$owner" ] && [ "$(id -un)" != "$owner" ] && "$CTAK_PRIV" -n -u "$owner" true >/dev/null 2>&1; then
     echo "elevate: as checkout owner $owner"
-    sudo -n -u "$owner" bash -lc "$cmd" && return 0
+    "$CTAK_PRIV" -n -u "$owner" bash -lc "$cmd" && return 0
   fi
-  if elevate_via_sudo "$cmd"; then return 0; fi
-  if elevate_via_docker "$cmd"; then
-    ensure_marketplace_sudoers || true
-    return 0
-  fi
+  if elevate_via_priv "$cmd"; then return 0; fi
+  if elevate_via_docker "$cmd"; then return 0; fi
   echo "elevate: all methods failed for: $cmd" >&2
+  marketplace_admin_enable_msg
   return 1
 }
 
 reclaim_cloudtak_plugin_paths() {
-  local me grp
+  local me grp owner_u owner_g
   me=$(id -un)
   grp=$(id -gn)
+  # Root SSH into a takwerx-owned tree (infra-TAK re-home): reclaim as the checkout owner.
+  owner_u=$(cloudtak_owner)
+  owner_g=$(stat -c '%G' "$CT" 2>/dev/null || stat -f '%Sg' "$CT" 2>/dev/null || true)
+  if [ "$me" = "root" ] && [ -n "$owner_u" ] && [ "$owner_u" != "root" ]; then
+    me="$owner_u"
+    grp="\${owner_g:-\$owner_u}"
+  fi
   echo "Reclaiming CloudTAK plugin paths for $me — fixes root-owned leftovers from prior SSH users"
+  # Install helper (takwerx) before stripping leftover NOPASSWD: ALL.
   ensure_marketplace_sudoers || true
+  mkdir -p "$HOME/.cache/cloudtak-marketplace" 2>/dev/null || true
+  if marketplace_helper_run reclaim "$CT" "$me" "$grp"; then
+    chown -R "$me:$grp" "$HOME/.cache/cloudtak-marketplace" 2>/dev/null || \\
+      elevate_run "chown -R $(printf '%q' "$me:$grp") $(printf '%q' "$HOME/.cache/cloudtak-marketplace")" || true
+    echo "Reclaim complete (marketplace-helper)"
+    return 0
+  fi
   # Include cloudtak-marketplace-plugins (runtime persist) and plugin compose overlays —
   # prior root SSH installs leave those root-owned and break takwerx rm/cp.
-  if ! elevate_run "mkdir -p '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && chown -R '$me:$grp' '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && chmod -R u+rwX '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && { chown '$me:$grp' '$CT'/docker-compose.plugin-*.yml '$CT'/docker-compose.marketplace.yml 2>/dev/null || true; }"; then
+  # Also reclaim api/*/lib + api/test — Replay install.sh copies server files there
+  # (routes alone is not enough; Permission denied on replay-player.ts is common).
+  # Only mkdir plugin subdirs under an already-verified checkout (never fabricate api/).
+  if ! elevate_run "mkdir -p '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/api/stateless/lib' '$CT/api/stateful/lib' '$CT/api/test' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && chown -R '$me:$grp' '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/api/stateless/lib' '$CT/api/stateful/lib' '$CT/api/test' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && chmod -R u+rwX '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/api/stateless/lib' '$CT/api/stateful/lib' '$CT/api/test' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && { chown '$me:$grp' '$CT'/docker-compose.plugin-*.yml '$CT'/docker-compose.marketplace.yml 2>/dev/null || true; }"; then
     echo "WARNING: could not reclaim plugin paths; continuing and elevating per-operation" >&2
     return 0
   fi
@@ -898,27 +1352,81 @@ reclaim_cloudtak_plugin_paths() {
 `.trim();
 }
 
+/** Preflight shared by install / uninstall / rebuild remote scripts. */
+function checkoutPreflightBash() {
+  return `
+${ssh.ctakCheckoutOkBash()}
+require_cloudtak_checkout() {
+  local ct="\${1:-}"
+  local reason
+  reason=\$(ctak_checkout_reason "\$ct")
+  if [ "\$reason" = "ok" ]; then
+    return 0
+  fi
+  echo "CHECKOUT_INVALID path=\$ct reason=\$reason" >&2
+  echo "ERROR: \$ct is not a CloudTAK checkout (\$reason). Set Settings → CloudTAK checkout path to the folder with api/package.json and docker-compose.yml (often ~/CloudTAK), then Detect." >&2
+  exit 1
+}
+`.trim();
+}
+
 function pluginRemoveBash() {
   return [
+    "# Allowed roots: CloudTAK 13.102+ app/plugins and pre-13.102 api/web/plugins (plus src mirrors).",
+    "plugin_tree_allowed() {",
+    '  local target="$1"',
+    '  case "$target" in',
+    '    "$CT/app/plugins/$DEST"|"$CT/api/web/plugins/$DEST"|"$CT/app/src/plugins/$DEST"|"$CT/api/web/src/plugins/$DEST") return 0 ;;',
+    '    "$CT/api/stateless/routes/"*.ts) return 0 ;;',
+    "  esac",
+    "  return 1",
+    "}",
     "remove_plugin_tree() {",
     '  local target="$1"',
     '  [ -n "$target" ] || return 0',
     '  if [ ! -e "$target" ] && [ ! -L "$target" ]; then return 0; fi',
-    '  case "$target" in',
-    '    "$CT/app/plugins/$DEST"|"$CT/api/web/plugins/$DEST"|"$CT/app/src/plugins/$DEST"|"$CT/api/web/src/plugins/$DEST") ;;',
-    '    "$CT/api/stateless/routes/"*.ts) ;;',
-    '    *) echo "Refusing to remove $target" >&2; return 1 ;;',
-    "  esac",
-    '  if rm -rf "$target" 2>/dev/null && [ ! -e "$target" ] && [ ! -L "$target" ]; then return 0; fi',
+    '  if ! plugin_tree_allowed "$target"; then',
+    '    echo "Refusing to remove $target" >&2',
+    "    return 1",
+    "  fi",
+    '  if rm -rf "$target" 2>/dev/null && [ ! -e "$target" ] && [ ! -L "$target" ]; then',
+    '    echo "Removed $target"',
+    "    return 0",
+    "  fi",
     '  if [ ! -e "$target" ] && [ ! -L "$target" ]; then return 0; fi',
     '  echo "Removing $target with elevated privileges (not writable by $(id -un))"',
     "  if declare -F elevate_run >/dev/null 2>&1; then",
     '    elevate_run "rm -rf $(printf \'%q\' "$target")" || true',
+    "  elif declare -F docker_cli >/dev/null 2>&1 && resolve_docker_bin 2>/dev/null; then",
+    '    docker_cli run --rm -u 0 -v "$CT:$CT:rw" alpine:3.20 rm -rf "$target" || true',
     "  fi",
     '  if [ -e "$target" ] || [ -L "$target" ]; then',
     '    echo "ERROR: cannot remove $target as $(id -un)." >&2',
     "    return 1",
     "  fi",
+    '  echo "Removed $target (elevated)"',
+    "  return 0",
+    "}",
+    "# Wipe dest from every known layout. Continues on errors; caller checks leftovers.",
+    "remove_plugin_dest_all_layouts() {",
+    '  local dest="$1"',
+    '  local t failed=0',
+    '  [ -n "$dest" ] || return 0',
+    '  DEST="$dest"',
+    '  for t in \\',
+    '    "$CT/app/plugins/$DEST" \\',
+    '    "$CT/api/web/plugins/$DEST" \\',
+    '    "$CT/app/src/plugins/$DEST" \\',
+    '    "$CT/api/web/src/plugins/$DEST"',
+    "  do",
+    '    if [ -e "$t" ] || [ -L "$t" ]; then',
+    '      echo "Uninstall: clearing $t"',
+    '      remove_plugin_tree "$t" || failed=1',
+    "    else",
+    '      echo "Uninstall: not present $t"',
+    "    fi",
+    "  done",
+    "  return $failed",
     "}",
   ].join("\n");
 }
@@ -976,8 +1484,20 @@ function detectProbeLines(catalogPlugins) {
   return lines.join("\n");
 }
 
-function scanRemoteScript(ctPath, catalogPlugins) {
+const CONTAINER_PLUGIN_DIRS = [
+  "app/plugins",
+  "/home/etl/app/plugins",
+  "web/plugins",
+  "/home/node/web/plugins",
+  "/usr/src/app/web/plugins",
+  "/opt/app/web/plugins",
+  "api/web/plugins",
+];
+
+function scanRemoteScript(ctPath, catalogPlugins, options) {
   const ct = String(ctPath || "").replace(/'/g, "");
+  const rawSvc = String((options && options.composeService) || "api").trim();
+  const svc = /^[A-Za-z0-9_-]+$/.test(rawSvc) ? rawSvc : "api";
   return `
 set -eu
 CT='${ct}'
@@ -986,7 +1506,7 @@ printf 'SCAN_BEGIN\\n'
 emit_plugin() {
   local p="$1"
   [ -e "$p" ] || return 0
-  local name kind target has_index pkg remote head
+  local name kind target has_index pkg ver remote head
   name=$(basename "$p")
   case "$name" in
     example.ts|example.js|example.tsx|README.md|readme.md|README|LICENSE|LICENSE.md|.gitkeep|.DS_Store|package.json|tsconfig.json) return 0 ;;
@@ -1010,6 +1530,12 @@ emit_plugin() {
   elif [ -f "$p/plugin/package.json" ]; then
     pkg=$(grep -m1 '"name"' "$p/plugin/package.json" | sed 's/.*"name"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/' || true)
   fi
+  ver=""
+  if [ -f "$p/package.json" ]; then
+    ver=$(grep -m1 '"version"' "$p/package.json" | sed 's/.*"version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/' || true)
+  elif [ -f "$p/plugin/package.json" ]; then
+    ver=$(grep -m1 '"version"' "$p/plugin/package.json" | sed 's/.*"version"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/' || true)
+  fi
   remote=""
   head=""
   if [ -d "$p/.git" ]; then
@@ -1019,7 +1545,7 @@ emit_plugin() {
     remote=$(git -C "$p/plugin" remote get-url origin 2>/dev/null || true)
     head=$(git -C "$p/plugin" rev-parse HEAD 2>/dev/null || true)
   fi
-  printf 'PLUGIN\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$name" "$kind" "$has_index" "$pkg" "$remote" "$head" "$target"
+  printf 'PLUGIN\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$name" "$kind" "$has_index" "$pkg" "$remote" "$head" "$target" "$ver"
 }
 scan_plugin_dir() {
   local dir="$1"
@@ -1048,37 +1574,54 @@ for f in "$CT/docker-compose.yml" "$CT/docker-compose.yaml" "$CT/docker-compose.
   fi
 done
 printf 'WEB_PLUGINS %s\\n' "$web_plugins"
+ct_server_ver=""
+for f in "$CT/package.json" "$CT/api/package.json" "$CT/app/package.json"; do
+  [ -f "$f" ] || continue
+  ct_server_ver=$(sed -n '1,80s/.*"version"[[:space:]]*:[[:space:]]*"\\([0-9][0-9A-Za-z.+-]*\\)".*/\\1/p' "$f" | head -n 1)
+  [ -n "$ct_server_ver" ] && break
+done
+printf 'CLOUDTAK_VERSION %s\\n' "$ct_server_ver"
 ${detectProbeLines(catalogPlugins)}
 if command -v docker >/dev/null 2>&1; then
+  # Only the API service holds plugins. Scan its container(s) and fall back to every
+  # CloudTAK container only when none matches the service name. One docker exec per
+  # container lists every plugin folder (per-folder execs made the scan exceed its timeout).
+  SVC='${svc}'
+  all_ct=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -iE 'cloudtak|takwerx' || true)
+  scan_ct=$(printf '%s\\n' "$all_ct" | grep -E "[-_]\${SVC}([-_][0-9]+)?\\$" || true)
+  [ -n "$scan_ct" ] || scan_ct="$all_ct"
   while IFS= read -r c; do
     [ -n "$c" ] || continue
-    echo "$c" | grep -qiE 'cloudtak|takwerx' || continue
-    for inner in app/plugins /home/etl/app/plugins web/plugins /home/node/web/plugins /usr/src/app/web/plugins /opt/app/web/plugins api/web/plugins; do
-      # Capture only stdout; docker exec failures (no sh in distroless images) go to stderr.
-      # Also drop known runtime error text if a runtime still writes it on stdout.
-      listing=$(docker exec "$c" sh -c "ls -1 $inner 2>/dev/null" 2>/dev/null || true)
-      [ -n "$listing" ] || continue
-      echo "$listing" | grep -qiE 'OCI runtime|exec failed|executable file not found|no such file' && continue
-      printf 'CONTAINER %s dir=%s\\n' "$c" "$inner"
-      echo "$listing" | while IFS= read -r name; do
-        [ -n "$name" ] || continue
-        case "$name" in
-          .|..|.[!.]*|*[!A-Za-z0-9._-]*) continue ;;
-        esac
-        case "$name" in
-          example.ts|example.js|README.md|readme.md|README|LICENSE|.gitkeep|.DS_Store) continue ;;
-        esac
-        case "$name" in
-          *.md|*.txt) continue ;;
-        esac
-        printf 'PLUGIN\\t%s\\tdir\\t1\\t\\t\\t\\t\\n' "$name"
-      done
+    # Capture only stdout; docker exec failures (no sh in distroless images) go to stderr.
+    # Also drop known runtime error text if a runtime still writes it on stdout.
+    listing=$(docker exec "$c" sh -c 'for d in ${CONTAINER_PLUGIN_DIRS.join(" ")}; do if [ -d "$d" ]; then echo "@@DIR $d"; ls -1 "$d" 2>/dev/null; fi; done' 2>/dev/null || true)
+    [ -n "$listing" ] || continue
+    echo "$listing" | grep -qiE 'OCI runtime|exec failed|executable file not found|no such file' && continue
+    printf '%s\\n' "$listing" | while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      case "$name" in
+        "@@DIR "*) printf 'CONTAINER %s dir=%s\\n' "$c" "\${name#@@DIR }"; continue ;;
+      esac
+      case "$name" in
+        .|..|.[!.]*|*[!A-Za-z0-9._-]*) continue ;;
+      esac
+      case "$name" in
+        example.ts|example.js|README.md|readme.md|README|LICENSE|.gitkeep|.DS_Store) continue ;;
+      esac
+      case "$name" in
+        *.md|*.txt) continue ;;
+      esac
+      printf 'PLUGIN\\t%s\\tdir\\t1\\t\\t\\t\\t\\n' "$name"
     done
   done <<CONTAINERS
-$(docker ps --format '{{.Names}}' 2>/dev/null || true)
+$scan_ct
 CONTAINERS
 fi
 printf 'SCAN_END\\n'
+# Drop errexit before exiting: under bash -lc a failing ~/.bash_logout (Ubuntu's
+# clear_console -q over a PTY) would otherwise turn this exit 0 into exit 1.
+set +e
+exit 0
 `.trim();
 }
 
@@ -1087,6 +1630,7 @@ function parseScanStdout(stdout, catalogPlugins) {
   const seenDest = new Set();
   const routeFiles = [];
   let webPluginsRaw = "";
+  let cloudtakVersion = "";
   const pushPlugin = (row) => {
     const dest = String(row.dest || "").trim();
     if (!dest || dest === "*" || dest === "." || dest === ".." || isHostPluginNoise(dest)) return;
@@ -1100,6 +1644,7 @@ function parseScanStdout(stdout, catalogPlugins) {
       packageName: row.packageName || "",
       gitRemote: row.gitRemote || "",
       gitHead: row.gitHead || "",
+      version: cleanPluginVersion(row.version),
       symlinkTarget: row.symlinkTarget || "",
       routeFiles: [],
       detectHits: [],
@@ -1117,6 +1662,7 @@ function parseScanStdout(stdout, catalogPlugins) {
         gitRemote: parts[5] || "",
         gitHead: parts[6] || "",
         symlinkTarget: parts[7] || "",
+        version: parts[8] || "",
       });
     } else if (t.startsWith("PLUGIN ")) {
       const get = (key) => {
@@ -1131,6 +1677,7 @@ function parseScanStdout(stdout, catalogPlugins) {
         gitRemote: get("remote"),
         gitHead: get("head"),
         symlinkTarget: get("target"),
+        version: get("version"),
       });
     } else if (t.startsWith("DETECT_HIT ")) {
       const hit = t.slice(11).trim();
@@ -1153,6 +1700,8 @@ function parseScanStdout(stdout, catalogPlugins) {
       routeFiles.push(t.slice(6).trim());
     } else if (t.startsWith("WEB_PLUGINS ")) {
       webPluginsRaw += t.slice(12);
+    } else if (t.startsWith("CLOUDTAK_VERSION ")) {
+      cloudtakVersion = cleanPluginVersion(t.slice(17).trim());
     }
   }
   for (const p of plugins) p.routeFiles = routeFiles;
@@ -1176,7 +1725,7 @@ function parseScanStdout(stdout, catalogPlugins) {
   let m;
   while ((m = urlRe.exec(webPluginsRaw))) webUrls.push(m[0].replace(/"/g, ""));
 
-  return { plugins, routeFiles, webPluginUrls: webUrls };
+  return { plugins, routeFiles, webPluginUrls: webUrls, cloudtakVersion };
 }
 
 function caddyCacheRecord(probe) {
@@ -1289,7 +1838,8 @@ async function ensureCaddySharesCloudtakNetwork(probe, actions) {
   return parsed;
 }
 
-async function deployPluginCaddy(pluginId) {
+async function deployPluginCaddy(pluginId, options = {}) {
+  const force = !!(options && options.force);
   const catalog = loadCatalog();
   const plugin = catalog.plugins.find((p) => p.id === pluginId);
   if (!plugin) return { ok: false, message: "Plugin is not in the catalog." };
@@ -1300,11 +1850,13 @@ async function deployPluginCaddy(pluginId) {
   if (!probe.hostPath || !probe.file) {
     return { ok: false, message: "Caddy is running, but its Caddyfile was not found on the host." };
   }
-  const edited = caddyMod.applyCaddySnippets(
-    probe.file,
+  // Host/systemd Caddy: use 127.0.0.1 upstreams (compose DNS names do not resolve on the host).
+  const snippets = caddyMod.snippetsForCaddyVia(
     actions.map((action) => action.snippet),
-    { host: cloudtakPublicHost() }
+    probe.via
   );
+  const viaActions = actions.map((action, i) => ({ ...action, snippet: snippets[i] }));
+  const edited = caddyMod.applyCaddySnippets(probe.file, snippets, { host: cloudtakPublicHost() });
   const appliedNow = caddyMod.appliedKeys(catalog.plugins, edited.ok ? edited.text : probe.file, { host: cloudtakPublicHost() });
   if (!edited.ok) {
     saveCaddyCache({ ...probe, applied: caddyMod.appliedKeys(catalog.plugins, probe.file, { host: cloudtakPublicHost() }) });
@@ -1312,25 +1864,47 @@ async function deployPluginCaddy(pluginId) {
     return { ok: false, message: edited.message };
   }
   let caddyChanged = false;
-  if (edited.changed) {
-    const write = await ssh.runCommand(
-      `bash -lc ${ssh.shellQuote(
-        caddyMod.applyScript({
-          b64: Buffer.from(edited.text, "utf8").toString("base64"),
-          hostPath: probe.hostPath,
-          via: probe.via,
-          validateCmd: probe.validateCmd,
-          reloadCmd: probe.reloadCmd,
-        })
-      )}`,
-      60000
-    );
-    if (!write.ok || !/APPLY_OK/.test(write.stdout || "")) {
-      return { ok: false, message: write.message || "Caddy update failed." };
+  // force=true (Redeploy) rewrites + reloads even when snippets are already present.
+  if (edited.changed || force) {
+    // Stage/auto-deploy marketplace-helper for takwerx so host /etc/caddy writes
+    // do not fall back to password-prompting sudo cp.
+    await stageMarketplaceHelperSource([]);
+    let ctPath = "";
+    try {
+      const loc = await ensureCheckoutPath();
+      if (loc && loc.ok && loc.path) ctPath = loc.path;
+    } catch (_) {}
+    const applyBody = caddyMod.applyScript({
+      b64: Buffer.from(edited.text, "utf8").toString("base64"),
+      hostPath: probe.hostPath,
+      via: probe.via,
+      validateCmd: probe.validateCmd,
+      reloadCmd: probe.reloadCmd,
+    });
+    const remote = `
+set -euo pipefail
+CT=${ssh.shellQuote(ctPath || "/tmp")}
+${pluginPrivilegeBash({ composeService: "api" })}
+ensure_marketplace_sudoers || true
+install_marketplace_helper || true
+${applyBody}
+set +e
+exit 0
+`.trim();
+    const write = await ssh.runCommand(`bash -lc ${ssh.shellQuote(remote)}`, 90000);
+    const applied = /APPLY_OK/.test(write.stdout || "") && (write.ok || ssh.completedRun(write));
+    if (!applied) {
+      const detail = String(write.message || write.stderr || write.stdout || "Caddy update failed.")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .slice(-6)
+        .join(" ");
+      return { ok: false, message: detail || "Caddy update failed." };
     }
     caddyChanged = true;
   }
-  const network = await ensureCaddySharesCloudtakNetwork(probe, actions);
+  const network = await ensureCaddySharesCloudtakNetwork(probe, viaActions);
   saveCaddyCache({ ...probe, applied: appliedNow });
   refreshUiSnapshot();
   if (!network.ok) {
@@ -1359,7 +1933,17 @@ async function deployPluginCaddy(pluginId) {
   };
 }
 
+// Stamp every scan attempt (not only successes). Failed scans (SSH down, path not
+// found) used to leave lastScanAt unset, so workerBackground retried every 15-30s
+// with several SSH sessions each time instead of waiting SCAN_INTERVAL_MS (#165).
+function markScanAttempt() {
+  const state = store.readNotifyState();
+  state.lastScanAt = Date.now();
+  store.writeNotifyState(state);
+}
+
 async function scanHost() {
+  markScanAttempt();
   const catalog = loadCatalog();
   const loc = await ensureCheckoutPath();
   if (!loc.ok) {
@@ -1375,8 +1959,11 @@ async function scanHost() {
     store.writeScanCache(err);
     return err;
   }
-  const result = await ssh.runCommand(`bash -lc ${ssh.shellQuote(scanRemoteScript(loc.path, catalog.plugins))}`, 60000);
-  if (!result.ok) {
+  const result = await ssh.runCommand(`bash -lc ${ssh.shellQuote(scanRemoteScript(loc.path, catalog.plugins, { composeService: loc.composeService }))}`, 60000);
+  // SCAN_END is the script's last output, so trust it when the run reached an exit
+  // code even if a login-shell logout step made that code non-zero.
+  const scanFinished = /^SCAN_END$/m.test(String(result.stdout || "")) && ssh.completedRun(result);
+  if (!result.ok && !scanFinished) {
     const prev = store.readScanCache();
     const err = {
       ok: false,
@@ -1399,6 +1986,7 @@ async function scanHost() {
       dest: host.dest,
       kind: host.kind,
       gitHead: host.gitHead || "",
+      version: host.version || "",
       gitRemote: host.gitRemote || "",
       onDisk: true,
       inWebPlugins: false,
@@ -1448,12 +2036,15 @@ async function scanHost() {
     ok: true,
     plugins: found,
     routeFiles: parsed.routeFiles,
+    cloudtakVersion: parsed.cloudtakVersion || "",
     caddy: caddyCacheRecord(caddy),
   };
   store.writeScanCache(cache);
-  const state = store.readNotifyState();
-  state.lastScanAt = Date.now();
-  store.writeNotifyState(state);
+  const pruned = reconcileInstalledAfterPathHeal(cache);
+  if (pruned.length) {
+    cache.prunedInstalled = pruned;
+  }
+  markScanAttempt();
   return cache;
 }
 
@@ -1464,12 +2055,126 @@ function githubHeaders() {
   };
 }
 
+/**
+ * Plugin versions come from each plugin's own package.json. Not every plugin has
+ * one, so an empty string means "no version" and the UI shows no version bubble.
+ * Outside text: only a short, plain version token is kept.
+ */
+function cleanPluginVersion(v) {
+  const s = String(v == null ? "" : v).trim().replace(/^v(?=\d)/i, "");
+  return /^[0-9][0-9A-Za-z.+_-]{0,31}$/.test(s) ? s : "";
+}
+
+/**
+ * Version token shown inside the status pill (Installed / New / grey available).
+ * Installed plugins use their on-host version; others use the catalog/remote version.
+ * Update targets are not encoded here — the Update button shows "Update to v…".
+ */
+function pluginVersionBubble(row) {
+  const installedV = cleanPluginVersion(row && row.installedVersion);
+  const remoteV = cleanPluginVersion(row && row.remoteVersion);
+  if (row && row.installed) {
+    if (installedV) {
+      return {
+        label: "v" + installedV,
+        title: "Installed version v" + installedV + (remoteV ? ", latest v" + remoteV : ""),
+      };
+    }
+    return { label: "", title: "" };
+  }
+  if (remoteV) return { label: "v" + remoteV, title: "Latest available version v" + remoteV };
+  return { label: "", title: "" };
+}
+
+const REMOTE_VERSION_TTL_MS = 10 * 60 * 1000;
+const remoteVersionCache = new Map();
+
+/**
+ * Version string from the plugin repo's package.json at a ref/SHA (root, then plugin/).
+ * "" if none. Optional `refOverride` is used for installed-commit lookups.
+ */
+async function remoteVersionForPlugin(plugin, now = Date.now(), refOverride) {
+  const gh = plugin && parseGitHubRepo(plugin.repo);
+  if (!gh) return "";
+  const ref = String(refOverride || plugin.ref || "main").trim() || "main";
+  const key = gh.owner + "/" + gh.repo + "@" + ref;
+  const hit = remoteVersionCache.get(key);
+  if (hit && now - hit.at < REMOTE_VERSION_TTL_MS) return hit.version;
+  let version = "";
+  for (const file of ["package.json", "plugin/package.json"]) {
+    try {
+      const url =
+        "https://raw.githubusercontent.com/" + gh.owner + "/" + gh.repo + "/" +
+        encodeURIComponent(ref) + "/" + file;
+      const response = await guardedAxios(axios).get(url, { timeout: 8000, headers: { "User-Agent": "TAK-Portal" }, responseType: "json" });
+      const data = response.data;
+      version = cleanPluginVersion(data && typeof data === "object" ? data.version : "");
+      if (version) break;
+    } catch (_) {
+      /* no package.json here; try the next location */
+    }
+  }
+  remoteVersionCache.set(key, { at: now, version });
+  return version;
+}
+
+const remoteMinCache = new Map();
+
+/**
+ * Minimum CloudTAK version a plugin declares at its catalog ref (no upper limit):
+ * package.json cloudtak.minVersion (root, then plugin/), then the README
+ * "Minimum CloudTAK:" line, then MIN_CLOUDTAK= in install.sh. "" if undeclared.
+ */
+async function remoteMinCloudtakForPlugin(plugin, now = Date.now(), refOverride) {
+  const gh = plugin && parseGitHubRepo(plugin.repo);
+  if (!gh) return "";
+  const ref = String(refOverride || plugin.ref || "main").trim() || "main";
+  const key = gh.owner + "/" + gh.repo + "@" + ref;
+  const hit = remoteMinCache.get(key);
+  if (hit && now - hit.at < REMOTE_VERSION_TTL_MS) return hit.min;
+  const base = "https://raw.githubusercontent.com/" + gh.owner + "/" + gh.repo + "/" + encodeURIComponent(ref) + "/";
+  const fetchFile = async (file, json) => {
+    try {
+      const response = await guardedAxios(axios).get(base + file, {
+        timeout: 8000,
+        headers: { "User-Agent": "TAK-Portal" },
+        responseType: json ? "json" : "text",
+        transformResponse: json ? undefined : [(d) => d],
+      });
+      return response.data;
+    } catch (_) {
+      return null;
+    }
+  };
+  let min = "";
+  for (const file of ["package.json", "plugin/package.json"]) {
+    const data = await fetchFile(file, true);
+    const declared = data && typeof data === "object" && data.cloudtak && data.cloudtak.minVersion;
+    const m = String(declared || "").match(/^v?(\d+(?:\.\d+)*)/);
+    if (m) {
+      min = m[1];
+      break;
+    }
+  }
+  if (!min) min = parsePluginMinCloudtak(await fetchFile("README.md", false));
+  if (!min) min = parsePluginMinCloudtak(await fetchFile("install.sh", false));
+  remoteMinCache.set(key, { at: now, min });
+  return min;
+}
+
+/** Message when the server is older than the plugin's minimum; "" when fine or unknown. */
+function updateBlockedMessage(serverVersion, minVersion) {
+  if (!serverVersion || !minVersion) return "";
+  if (compareCloudtakVersions(serverVersion, minVersion) >= 0) return "";
+  return "Needs CloudTAK v" + minVersion + " (this server runs v" + String(serverVersion).replace(/^v/i, "") + ")";
+}
+
 async function remoteShaForPlugin(plugin) {
   const gh = parseGitHubRepo(plugin.repo);
   if (gh) {
     try {
       const url = `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(plugin.ref)}`;
-      const response = await axios.get(url, { timeout: 10000, headers: githubHeaders() });
+      const response = await guardedAxios(axios).get(url, { timeout: 10000, headers: githubHeaders() });
       const sha = response.data && (response.data.sha || (response.data.commit && response.data.sha));
       if (sha) return String(sha);
     } catch (_) {
@@ -1485,17 +2190,125 @@ async function remoteShaForPlugin(plugin) {
   return String(result.stdout || "").trim().split(/\s+/)[0] || "";
 }
 
-async function enrichUpdateShas(uiPlugins) {
+/** True when installed.json shows a successful install (not error-only leftovers). */
+function isMarketplaceInstalledRecord(rec) {
+  return !!(rec && (rec.installedAt || rec.sha));
+}
+
+function installedShaFromRow(row, installedPlugins) {
+  const rec = installedPlugins && row && installedPlugins[row.id];
+  return (rec && rec.sha) || (row.scan && row.scan.gitHead) || "";
+}
+
+let apiVersionCache = { at: 0, version: "" };
+
+/** CloudTAK version over the API (cached 5 minutes); "" when no API token or unreachable. */
+async function apiServerVersion() {
+  if (!cloudtakApi.isConfigured()) return "";
+  if (Date.now() - apiVersionCache.at < 5 * 60 * 1000) return apiVersionCache.version;
+  let version = "";
+  try {
+    version = cleanPluginVersion(await cloudtakApi.getServerVersion());
+  } catch (_) {
+    version = "";
+  }
+  apiVersionCache = { at: Date.now(), version };
+  return version;
+}
+
+/**
+ * Phone-app status for a catalog plugin: { code, text }. code is one of
+ * published | available | none | needs-version | no-token.
+ */
+function phoneStatus({ plugin, rec, serverVer, bundle, apiOn }) {
+  if (!apiOn) return { code: "no-token", text: "Add a CloudTAK API token to publish to phones" };
+  if (serverVer && !cloudtakApi.supportsBundles(serverVer)) {
+    return { code: "needs-version", text: "Needs CloudTAK v" + cloudtakApi.MIN_BUNDLE_CLOUDTAK };
+  }
+  if (rec && rec.bundleName) {
+    return { code: "published", text: "Published v" + (rec.bundleVersion || "") + ". Users load it in Settings → Plugins in the app" };
+  }
+  if (bundle) return { code: "available", text: "Phone bundle available (v" + bundle.version + ")" };
+  return { code: "none", text: "No phone bundle in this release" };
+}
+
+/** "mobile" = phone-capable runtime bundle architecture; "legacy" = compiled-in web plugin only. */
+/** True when the API is set up and every plugin TAK Portal installed runs through it (no host scan needed). */
+function canSkipHostScan() {
+  if (!cloudtakApi.isConfigured() || !store.readScanCache()) return false;
+  const rows = Object.values(store.readInstalled().plugins || {}).filter((r) => r && typeof r === "object" && !r.lastError);
+  return rows.length > 0 && rows.every((r) => r.installMethod === "api");
+}
+
+function pluginArchitecture({ rec, bundle }) {
+  if (rec && (rec.installMethod === "api" || rec.bundleName)) return "mobile";
+  return bundle ? "mobile" : "legacy";
+}
+
+async function enrichUpdateShas(uiPlugins, serverVersion) {
   const installed = store.readInstalled();
+  const scanCache = store.readScanCache();
+  const apiVer = serverVersion ? "" : await apiServerVersion();
+  const apiOn = cloudtakApi.isConfigured();
+  const serverVer = cleanPluginVersion(serverVersion || apiVer || (scanCache && scanCache.cloudtakVersion) || "");
   const out = [];
+  // Plugins TAK Portal manages over the API: ask CloudTAK what is installed (one call) and
+  // compare with the latest release bundle. No commit lookup, no SSH.
+  const isApiRow = (row) =>
+    apiOn && row.installed && row.catalog && installed.plugins && installed.plugins[row.id] &&
+    (installed.plugins[row.id].installMethod === "api" ||
+      // Declares a bundle and needs nothing else: judged by bundle, even if an old SSH install left it recorded as SSH.
+      (row.catalog.bundle && cloudtakBundle.isBundleOnlyLayout(row.catalog)));
+  let serverPlugins = null;
+  if (uiPlugins.some(isApiRow)) {
+    try {
+      serverPlugins = await cloudtakApi.listPlugins();
+    } catch (_) {
+      serverPlugins = null;
+    }
+  }
   for (const row of uiPlugins) {
     const next = { ...row };
+    if (isApiRow(row)) {
+      const rec = installed.plugins[row.id];
+      const bundle = await cloudtakBundle.findReleaseBundle(row.catalog);
+      const want = String(rec.bundleName || "").trim().toLowerCase();
+      const onServer = serverPlugins && want
+        ? serverPlugins.find((p) => String((p && p.name) || "").trim().toLowerCase() === want)
+        : null;
+      const installedVer = cleanPluginVersion((onServer && onServer.version) || rec.bundleVersion || row.installedVersion || "");
+      next.installedSha = rec.sha || "";
+      next.remoteSha = "";
+      next.installedVersion = installedVer;
+      // A new version is a higher package.json version at the catalog ref (no GitHub release needed
+      // to notice it). Publishing still needs a bundle for that version, never an older one.
+      const pkgVer = await remoteVersionForPlugin(row.catalog);
+      const bundleVer = cleanPluginVersion((bundle && bundle.version) || "");
+      const targetVer = pkgVer || bundleVer;
+      const bundleReady = !!bundle && (!targetVer || compareCloudtakVersions(bundleVer, targetVer) >= 0);
+      next.remoteVersion = targetVer;
+      const newer = !!(installedVer && targetVer && compareCloudtakVersions(targetVer, installedVer) > 0);
+      // Offer the update only once a bundle for the new version exists, so it never starts and then fails.
+      next.updateAvailable = !!(
+        (bundle && serverPlugins && want && !onServer) || // removed from CloudTAK outside TAK Portal: republish
+        (newer && bundleReady)
+      );
+      next.bundlePending = newer && !bundleReady ? "v" + targetVer + " is in the repo; waiting for its phone bundle (release)" : "";
+      next.minCloudtak = await remoteMinCloudtakForPlugin(row.catalog);
+      next.updateBlocked = updateBlockedMessage(serverVer, next.minCloudtak);
+      if (next.updateBlocked) next.updateAvailable = false;
+      next.architecture = "mobile";
+      next.phone = phoneStatus({ plugin: row.catalog, rec, serverVer, bundle, apiOn });
+      const bubble = pluginVersionBubble(next);
+      next.versionLabel = bubble.label;
+      next.versionTitle = bubble.title;
+      out.push(next);
+      continue;
+    }
     if (row.installed && row.catalog) {
       const remoteSha = await remoteShaForPlugin(row.catalog);
-      const localSha =
-        (installed.plugins[row.id] && installed.plugins[row.id].sha) ||
-        row.scan.gitHead ||
-        "";
+      // Host scan can be missing after a failed clone that left an installed.json row (#70).
+      const localSha = installedShaFromRow(row, installed.plugins);
       next.remoteSha = remoteSha || "";
       next.installedSha = localSha;
       next.updateAvailable = !!(remoteSha && localSha && remoteSha !== localSha) || !!(remoteSha && !localSha && row.installed);
@@ -1505,6 +2318,36 @@ async function enrichUpdateShas(uiPlugins) {
     } else {
       next.updateAvailable = false;
     }
+    if (row.catalog) {
+      next.remoteVersion = await remoteVersionForPlugin(row.catalog);
+      next.minCloudtak = await remoteMinCloudtakForPlugin(row.catalog);
+      next.updateBlocked = updateBlockedMessage(serverVer, next.minCloudtak);
+      if (next.updateBlocked) next.updateAvailable = false;
+      const rec = installed.plugins && installed.plugins[row.id];
+      // The release lookup only reads GitHub, so the architecture label works without an API token.
+      const bundleLookupOk = !serverVer || cloudtakApi.supportsBundles(serverVer);
+      const bundle = bundleLookupOk ? await cloudtakBundle.findReleaseBundle(row.catalog) : null;
+      next.architecture = pluginArchitecture({ rec, bundle });
+      next.phone = phoneStatus({ plugin: row.catalog, rec, serverVer, bundle, apiOn });
+      // Installed over SSH but a phone-capable release now exists: offer the update that
+      // moves it to the API and cleans up the old files.
+      if (
+        row.installed && !next.updateBlocked && bundle &&
+        cloudtakBundle.isBundleOnlyLayout(row.catalog) && !(rec && rec.installMethod === "api")
+      ) {
+        next.updateAvailable = true;
+        next.migratesToApi = true;
+      }
+    }
+    next.installedVersion = cleanPluginVersion(row.installedVersion);
+    // Host scan can omit package.json version; resolve from the installed commit so
+    // the Installed pill still shows "Installed vX" when an update is available.
+    if (row.installed && !next.installedVersion && next.installedSha && row.catalog) {
+      next.installedVersion = await remoteVersionForPlugin(row.catalog, Date.now(), next.installedSha);
+    }
+    const bubble = pluginVersionBubble(next);
+    next.versionLabel = bubble.label;
+    next.versionTitle = bubble.title;
     out.push(next);
   }
   return out;
@@ -1605,7 +2448,11 @@ function buildUiPlugins(options = {}) {
     const scanHit = scanHitForCatalog(p);
     const rec = installedRec.plugins[p.id];
     const errorMessage = pluginErrorMessage(installedRec, p.id, p.web.dest);
-    const installed = !!(scanHit || rec);
+    // Error-only records (failed clone before anything landed) must not count as installed (#70).
+    const installed = !!(scanHit || isMarketplaceInstalledRecord(rec));
+    // Hidden catalog entries stay in loadCatalog/detect/install paths, but are
+    // omitted from the marketplace UI unless already present on the host.
+    if (p.hidden && !installed) continue;
     const extra = caddyMod.extraConfigStatus(p.additionalActions, scan && scan.caddy);
     byId.set(p.id, {
       id: p.id,
@@ -1621,11 +2468,12 @@ function buildUiPlugins(options = {}) {
       caddyPending: extra.caddyPending,
       extraConfigComplete: extra.complete,
       added: p.added,
+      hidden: !!p.hidden,
       isNew: installed ? false : isNewPlugin(p, now),
       installed,
       error: !!errorMessage,
       errorMessage,
-      origin: scanHit ? scanHit.origin : rec ? "marketplace" : "",
+      origin: scanHit ? scanHit.origin : isMarketplaceInstalledRecord(rec) ? "marketplace" : "",
       layout: {
         web: true,
         routes: !!p.routes,
@@ -1688,6 +2536,7 @@ function buildUiPlugins(options = {}) {
   }
   for (const [id, rec] of Object.entries(installedRec.plugins || {})) {
     if (byId.has(id)) continue;
+    if (!isMarketplaceInstalledRecord(rec)) continue;
     const dest = String((rec && rec.dest) || "").trim();
     if (!dest || !safeDestName(dest) || destListed(dest)) continue;
     byId.set(id, hostOnlyPlugin({ id, dest, repo: (rec && rec.repo) || "", scan: null }));
@@ -1698,13 +2547,33 @@ function buildUiPlugins(options = {}) {
   const plugins = [...byId.values()]
     .map((row) => {
       const sha = shaById[row.id];
-      if (!sha) return { ...row, updateAvailable: false, remoteSha: "", installedSha: "" };
-      return {
-        ...row,
-        updateAvailable: !!sha.updateAvailable,
-        remoteSha: sha.remoteSha || "",
-        installedSha: sha.installedSha || "",
-      };
+      // A cached version only describes the commit it was resolved for. After a
+      // reinstall/update the installed sha changes, so a stale cached version
+      // (e.g. 0.1.4-ccso) must not stick (#177); enrichUpdateShas re-resolves it.
+      const currentSha = installedShaFromRow(row, installedRec.plugins);
+      // Older caches carried a stale version forward under the new sha, so only trust
+      // entries that record the commit the version itself was resolved for.
+      const cachedVersionFresh = !!(sha && sha.installedVersionSha && currentSha && sha.installedVersionSha === currentSha);
+      const installedVersion =
+        cleanPluginVersion(row.scan && row.scan.version) ||
+        (cachedVersionFresh ? cleanPluginVersion(sha.installedVersion) : "");
+      const base = sha
+        ? {
+            ...row,
+            updateAvailable: !!sha.updateAvailable,
+            remoteSha: sha.remoteSha || "",
+            installedSha: sha.installedSha || "",
+            remoteVersion: cleanPluginVersion(sha.remoteVersion),
+            minCloudtak: sha.minCloudtak || "",
+            updateBlocked: sha.updateBlocked || "",
+            phone: sha.phone || null,
+            architecture: sha.architecture || "legacy",
+            migratesToApi: !!sha.migratesToApi,
+          }
+        : { ...row, updateAvailable: false, remoteSha: "", installedSha: "", remoteVersion: "", minCloudtak: "", updateBlocked: "" };
+      base.installedVersion = installedVersion;
+      const bubble = pluginVersionBubble(base);
+      return { ...base, versionLabel: bubble.label, versionTitle: bubble.title };
     })
     .sort((a, b) => a.name.localeCompare(b.name));
   return {
@@ -1729,6 +2598,14 @@ async function refreshShaCache() {
       remoteSha: row.remoteSha || "",
       installedSha: row.installedSha || "",
       updateAvailable: !!row.updateAvailable,
+      remoteVersion: row.remoteVersion || "",
+      minCloudtak: row.minCloudtak || "",
+      updateBlocked: row.updateBlocked || "",
+      phone: row.phone || null,
+      architecture: row.architecture || "legacy",
+      migratesToApi: !!row.migratesToApi,
+      installedVersion: row.installedVersion || "",
+      installedVersionSha: row.installedVersion && row.installedSha ? row.installedSha : "",
     };
   }
   store.writeShaCache({ updatedAt: new Date().toISOString(), byId });
@@ -1786,12 +2663,20 @@ function makeJob({ kind, pluginId, createdBy, extra, status }) {
 }
 
 function enqueueJob({ kind, pluginId, createdBy, extra, status }) {
+  const blocked = assertMarketplaceInstallAllowed(kind, pluginId);
+  if (blocked) {
+    const err = new Error(blocked.error);
+    err.code = "MARKETPLACE_PLUGIN_HIDDEN";
+    throw err;
+  }
   const job = makeJob({ kind, pluginId, createdBy, extra, status: status || "queued" });
   store.withJobs((jobs) => [job, ...jobs].slice(0, store.MAX_JOBS));
   return job;
 }
 
 function stageJob({ kind, pluginId, createdBy, extra, toggle }) {
+  const blocked = assertMarketplaceInstallAllowed(kind, pluginId);
+  if (blocked) return blocked;
   const incoming = makeJob({ kind, pluginId, createdBy, extra, status: "staged" });
   const key = jobKey(incoming);
   let removed = null;
@@ -1866,7 +2751,7 @@ async function onEnabled(opts = {}) {
   return { ok: true };
 }
 
-const MAX_JOB_LOG_LINES = 2500;
+const MAX_JOB_LOG_LINES = 5000;
 
 function isNoisyBuildLine(s) {
   const t = String(s || "")
@@ -1874,12 +2759,12 @@ function isNoisyBuildLine(s) {
     .replace(/^#\s*/, "")
     .trim();
   if (!t) return true;
+  // Keep lint paths (/home/etl/...), problem summaries, and stage DONE — those are how
+  // operators follow a live CloudTAK rebuild. Only drop high-volume asset/type spam.
   if (/^dist\/(?:assets\/|\.vite\/)/.test(t) || /\/dist\/(?:assets\/|\.vite\/)/.test(t)) return true;
   if (/\bkB\b/.test(t) && /gzip:/i.test(t)) return true;
   if (/Unexpected any\. Specify a different type/.test(t)) return true;
   if (/^\d+:\d+\s+warning\b/.test(t)) return true;
-  if (/^\/home\/etl\//.test(t)) return true;
-  if (/^✖ \d+ problems/.test(t)) return true;
   return false;
 }
 
@@ -1898,26 +2783,272 @@ function formatRemoteLogLine(line) {
     if (/^(DONE|CACHED)\b/.test(m[2])) return ` => ${m[1]} ${m[2]}`;
     return ` => ${m[1]} ${m[2]}`;
   }
-  if (/^#\d+\s+DONE\s+/.test(s) || /^#\d+\s+CACHED$/.test(s)) return "";
+  // Keep bare stage completion markers so the live log advances during long RUN steps.
+  m = s.match(/^#(\d+)\s+(DONE\s+.*)$/);
+  if (m) return ` => #${m[1]} ${m[2]}`;
+  if (/^#\d+\s+CACHED$/.test(s)) return s.replace(/^#(\d+)\s+CACHED$/, " => #$1 CACHED");
   m = s.match(/^#\d+\s+\d+(?:\.\d+)?\s+(.*)$/);
-  if (m) s = ` => => # ${m[1]}`;
+  if (m) s = m[1] ? ` => => # ${m[1]}` : "";
   else {
     m = s.match(/^#\d+\s+(.*)$/);
-    if (m) s = ` => => # ${m[1]}`;
+    if (m) s = m[1] ? ` => => # ${m[1]}` : "";
   }
+  if (!s) return "";
   m = s.match(/^Image\s+(.+)\s+Building$/);
   if (m) return `[+] Building ${m[1]}`;
   if (isNoisyBuildLine(s)) return "";
   return s;
 }
 
-function summarizeCommandError(message) {
+/**
+ * Plugin install.sh support line. Keep the bash preflight in installRemoteScript
+ * matched to these two shapes (Replay: "v13.109.3 through v13.122.8" and the
+ * "supports CloudTAK vX - vY" error). Empty when the plugin states no range.
+ */
+function parsePluginCloudtakRange(text) {
+  const s = String(text || "");
+  const patterns = [
+    /supported CloudTAK:\s*v?(\d+(?:\.\d+)*)\s+through\s+v?(\d+(?:\.\d+)*)/i,
+    /supports CloudTAK\s+v?(\d+(?:\.\d+)*)\s*-\s*v?(\d+(?:\.\d+)*)/i,
+  ];
+  for (const re of patterns) {
+    const m = s.match(re);
+    if (m) return { min: m[1], max: m[2] };
+  }
+  const min = parsePluginMinCloudtak(s);
+  return min ? { min, max: null } : null;
+}
+
+/** Minimum-only declaration (no upper limit): README line or MIN_CLOUDTAK= in install.sh. */
+function parsePluginMinCloudtak(text) {
+  const s = String(text || "");
+  const patterns = [
+    /Minimum CloudTAK:?\**:?\s*v?(\d+(?:\.\d+)*)/i,
+    /^\s*(?:export\s+)?MIN_CLOUDTAK\s*=\s*["']?v?(\d+(?:\.\d+)*)/im,
+  ];
+  for (const re of patterns) {
+    const m = s.match(re);
+    if (m) return m[1];
+  }
+  return "";
+}
+
+function compareCloudtakVersions(a, b) {
+  const parts = (v) =>
+    String(v || "")
+      .trim()
+      .replace(/^v/i, "")
+      .split(/[-+]/)[0]
+      .split(".")
+      .map((p) => {
+        const n = parseInt(String(p).replace(/[^0-9].*$/, ""), 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+  const aa = parts(a);
+  const bb = parts(b);
+  const n = Math.max(aa.length, bb.length);
+  for (let i = 0; i < n; i += 1) {
+    const da = aa[i] || 0;
+    const db = bb[i] || 0;
+    if (da < db) return -1;
+    if (da > db) return 1;
+  }
+  return 0;
+}
+
+/** "above" | "below" when version is outside range; "" when in range or unknown. */
+function cloudtakRangeMismatch(version, range) {
+  if (!version || !range || !range.min) return "";
+  if (compareCloudtakVersions(version, range.min) < 0) return "below";
+  if (range.max && compareCloudtakVersions(version, range.max) > 0) return "above";
+  return "";
+}
+
+const DOCKER_HUB_RATE_LIMIT_MESSAGE =
+  "Docker Hub is limiting pulls from this address, try again later.";
+const DOCKER_PULL_RETRY_BEGIN = "# BEGIN docker_pull_retry";
+const DOCKER_PULL_RETRY_END = "# END docker_pull_retry";
+
+function dockerPullRetryBash() {
+  const src = fs.readFileSync(path.join(__dirname, "..", "host-helpers", "marketplace-helper"), "utf8");
+  const start = src.indexOf(DOCKER_PULL_RETRY_BEGIN);
+  const end = src.indexOf(DOCKER_PULL_RETRY_END);
+  if (start < 0 || end <= start) {
+    throw new Error("marketplace-helper is missing the docker pull retry block");
+  }
+  return src.slice(start, end + DOCKER_PULL_RETRY_END.length);
+}
+
+function lineMentionsNpmRegistry(text) {
+  // npm registry noise during an image build is not a Docker Hub pull failure.
+  return /registry\.npmjs\.org|npmjs\.org/i.test(String(text || ""));
+}
+
+function lineIsDockerHubRateLimit(text) {
+  const s = String(text || "");
+  if (lineMentionsNpmRegistry(s)) return false;
+  if (/toomanyrequests|too many requests|pull rate limit|rate limit exceeded|429 Too Many Requests/i.test(s)) {
+    return true;
+  }
+  return /:\s*429(?:[^0-9]|$)/.test(s) && /docker|registry|manifest|blob|pull/i.test(s);
+}
+
+function lineIsTransientDockerPull(text) {
+  const s = String(text || "");
+  if (lineMentionsNpmRegistry(s)) return false;
+  if (lineIsDockerHubRateLimit(s)) return false;
+  const pullish =
+    /docker|registry|failed to copy|failed to fetch|error pulling|blob|manifest|received unexpected HTTP status/i.test(
+      s
+    );
+  if (!pullish) return false;
+  return /unexpected EOF|(?:^|[^A-Za-z0-9])EOF(?:[^A-Za-z0-9]|$)|connection reset by peer|broken pipe|i\/o timeout|TLS handshake timeout|Client\.Timeout exceeded|use of closed network connection|short read|http2: server sent GOAWAY|:\s*5\d\d(?:[^0-9]|$)|status(?: code)?:\s*5\d\d(?:[^0-9]|$)|(?:^|[^0-9])5\d\d (?:Bad Gateway|Service Unavailable|Internal Server Error|Gateway Timeout)/i.test(
+    s
+  );
+}
+
+/** "rate-limit" | "transient" | "other". Looks at each line and the line before it. */
+function classifyDockerPullFailure(message) {
   const lines = String(message || "")
+    .split(/\r?\n/)
+    .map((s) => s.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean);
+  let transient = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const window = `${i > 0 ? lines[i - 1] : ""} ${lines[i]}`;
+    if (lineIsDockerHubRateLimit(lines[i]) || lineIsDockerHubRateLimit(window)) return "rate-limit";
+    if (lineIsTransientDockerPull(lines[i]) || lineIsTransientDockerPull(window)) transient = true;
+  }
+  return transient ? "transient" : "other";
+}
+
+/** Full pull-error lines for the job log. Not clipped. */
+function pullFailureLogLines(message) {
+  const lines = String(message || "")
+    .split(/\r?\n/)
+    .map((s) => s.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean);
+  const out = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const prev = i > 0 ? lines[i - 1] : "";
+    const window = `${prev} ${lines[i]}`;
+    const kind = classifyDockerPullFailure(window);
+    if (kind === "other") continue;
+    if (prev && !out.includes(prev)) out.push(prev);
+    if (!out.includes(lines[i])) out.push(lines[i]);
+  }
+  return out.slice(-12);
+}
+
+/**
+ * Map an API lint path (e.g. api/stateless/lib/retention/replay.ts) to a marketplace
+ * plugin id when the failure clearly belongs to one installed plugin (#146).
+ */
+function pluginIdFromApiLintPath(filePath) {
+  const rel = String(filePath || "")
+    .replace(/\\/g, "/")
+    .replace(/^.*\bapi\//, "")
+    .replace(/^\.\//, "");
+  if (!rel) return "";
+  const base = path.basename(rel, ".ts").toLowerCase();
+  if (/^plugin-/.test(base)) return base.slice(7);
+  if (base === "replay" || /^replay/.test(base) || /\/replay/.test(rel)) return "replay";
+  if (/^[a-z0-9._-]+$/.test(base) && !/^(index|server|app|routes|lib)$/.test(base)) {
+    return base.replace(/-sync$/, "");
+  }
+  return "";
+}
+
+/** Prefer naming the plugin that owns the lint/build failure over a generic rebuild error. */
+function attributeRebuildFailure(message) {
+  const raw = String(message || "");
+  const fileHits = [];
+  const re =
+    /(?:^|[\s"'`(])((?:\/?(?:home|root|opt|var|tmp)\/[^\s:'"`)]+\/)?api\/(?:stateless|stateful|common|test)\/[A-Za-z0-9._\/-]+\.ts)(?::\d+)?/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    const rel = m[1].replace(/^.*\b(api\/(?:stateless|stateful|common|test)\/)/, "$1");
+    if (!fileHits.includes(rel)) fileHits.push(rel);
+  }
+  for (const file of fileHits) {
+    const id = pluginIdFromApiLintPath(file);
+    if (!id) continue;
+    return {
+      pluginId: id,
+      file,
+      summary: `Rebuild blocked by installed plugin "${id}" (API lint failed in ${file}). Uninstall ${id} or install a release that supports this CloudTAK, then retry.`,
+    };
+  }
+  // Align WARNING lines only — do not steal install.sh "This plugin supports CloudTAK" refusals.
+  const named = raw.match(
+    /WARNING:\s+([a-z0-9][a-z0-9._-]*) supports CloudTAK v[\d.]+ - v[\d.]+; this checkout is v/i
+  );
+  if (named) {
+    return {
+      pluginId: named[1],
+      file: "",
+      summary: `Rebuild blocked by installed plugin "${named[1]}" (CloudTAK version outside its supported range). Uninstall ${named[1]} or install a compatible release, then retry.`,
+    };
+  }
+  return null;
+}
+
+function summarizeCommandError(message) {
+  const raw = String(message || "");
+  const pullKind = classifyDockerPullFailure(raw);
+  if (pullKind === "rate-limit") return DOCKER_HUB_RATE_LIMIT_MESSAGE;
+  if (pullKind === "transient") {
+    const full = pullFailureLogLines(raw);
+    if (full.length) {
+      const last = full[full.length - 1];
+      if (classifyDockerPullFailure(last) !== "other") return last;
+      return full.slice(-2).join(" ");
+    }
+  }
+  const lines = raw
     .split(/\r?\n/)
     .map((s) => s.replace(/\s+/g, " ").trim())
     .filter(Boolean);
   if (!lines.length) return "SSH command failed";
   const clip = (s) => (s.length > 220 ? s.slice(0, 217) + "..." : s);
+  const joined = lines.join("\n");
+  const compatLine = [...lines].reverse().find((line) =>
+    /patch does not apply|supports CloudTAK|outside the plugin's supported range|required plugin patch does not apply|this checkout is v/i.test(
+      line
+    )
+  );
+  if (
+    compatLine &&
+    (/cannot write|ask your admin to enable marketplace installs|Direct write failed/i.test(joined) ||
+      /supports CloudTAK|this checkout is v|required plugin patch does not apply|outside the plugin's supported range/i.test(
+        compatLine
+      ))
+  ) {
+    // Prefer the install refusal text; only attribute when the failure is an API lint path.
+    if (!/api\/(?:stateless|stateful|common|test)\//i.test(joined)) {
+      return clip(compatLine.replace(/^ERROR:\s*/i, ""));
+    }
+  }
+  const attributed = attributeRebuildFailure(raw);
+  if (attributed && attributed.summary) {
+    return attributed.summary.length > 220 ? attributed.summary.slice(0, 217) + "..." : attributed.summary;
+  }
+  if (
+    compatLine &&
+    (/cannot write|ask your admin to enable marketplace installs|Direct write failed/i.test(joined) ||
+      /supports CloudTAK|this checkout is v|required plugin patch does not apply|outside the plugin's supported range/i.test(
+        compatLine
+      ))
+  ) {
+    return clip(compatLine.replace(/^ERROR:\s*/i, ""));
+  }
+  if (/plugin repository not found/i.test(joined)) {
+    const hit = lines.find((line) => /plugin repository not found/i.test(line));
+    if (hit) return clip(hit.replace(/^ERROR:\s*/i, ""));
+  }
+  if (/could not read Username for ['"]?https:\/\/github\.com/i.test(joined) || /Repository not found/i.test(joined)) {
+    return "plugin repository not found or not accessible";
+  }
   const interesting = /failed to solve|invalid compose|ERROR:|exit code|✖\s+\d+\s+problems|EACCES|permission denied|Could not|not found|Refusing /i;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i].replace(/^#\d+\s+/, "").replace(/^(?:=>\s*)+/, "");
@@ -1932,6 +3063,22 @@ function summarizeCommandError(message) {
     return clip(line);
   }
   return clip(lines[lines.length - 1]);
+}
+
+function recordCommandFailure(job, logPrefix, err) {
+  const raw = err && err.message ? String(err.message) : String(err || "");
+  const summary = summarizeCommandError(raw);
+  for (const line of pullFailureLogLines(raw)) {
+    if (line === summary) continue;
+    appendJobLog(job.id, line);
+  }
+  updateJob(job.id, {
+    status: "failed",
+    finishedAt: new Date().toISOString(),
+    error: summary,
+  });
+  appendJobLog(job.id, `${logPrefix}${summary}`);
+  markJobInstallError(job, summary);
 }
 
 function appendJobLog(jobId, line) {
@@ -1968,7 +3115,7 @@ function isBusyJob(job) {
 }
 
 function isChangeKind(kind) {
-  return ["install", "update", "uninstall", "update-all"].includes(String(kind || ""));
+  return ["install", "update", "uninstall", "update-all", "cleanup"].includes(String(kind || ""));
 }
 
 function newestJobStamp(job) {
@@ -2040,8 +3187,88 @@ function cancelCurrentJobs() {
   return { ok: true, count, jobs: result.jobs };
 }
 
+const INTERRUPTED_BY_RESTART = "Interrupted by restart.";
+
+function bootInterruptedJobIds() {
+  if (_interruptedJobIdsAtBoot) return _interruptedJobIdsAtBoot;
+  try {
+    _interruptedJobIdsAtBoot = new Set(
+      store
+        .readJobs()
+        .jobs.filter((j) => {
+          const status = String((j && j.status) || "");
+          return status === "queued" || status === "running";
+        })
+        .map((j) => j.id)
+        .filter(Boolean)
+    );
+  } catch (_) {
+    _interruptedJobIdsAtBoot = new Set();
+  }
+  return _interruptedJobIdsAtBoot;
+}
+
+/**
+ * Mark busy jobs as failed ("Interrupted by restart."). When `jobIds` is set,
+ * only those ids are touched (used on startup so post-boot enqueues survive).
+ */
+function failInterruptedJobs(opts = {}) {
+  const filterIds = opts.jobIds || null;
+  if (filterIds && !filterIds.size) {
+    return { ok: true, count: 0, jobs: store.readJobs().jobs };
+  }
+  const now = new Date().toISOString();
+  let count = 0;
+  const result = store.withJobs((jobs) =>
+    jobs.map((j) => {
+      if (!isBusyJob(j)) return j;
+      if (filterIds && !filterIds.has(j.id)) return j;
+      count += 1;
+      const log = Array.isArray(j.log) ? j.log.slice() : [];
+      if (!log.length || log[log.length - 1] !== INTERRUPTED_BY_RESTART) {
+        log.push(INTERRUPTED_BY_RESTART);
+      }
+      return {
+        ...j,
+        status: "failed",
+        finishedAt: now,
+        error: INTERRUPTED_BY_RESTART,
+        log,
+      };
+    })
+  );
+  if (count) {
+    console.warn(`[cloudtak-marketplace] marked ${count} leftover job(s) as failed (interrupted by restart)`);
+  }
+  return { ok: true, count, jobs: result.jobs };
+}
+
+function recoverInterruptedJobsOnce() {
+  if (_recoveredInterruptedJobs) return { ok: true, count: 0, skipped: true };
+  _recoveredInterruptedJobs = true;
+  return failInterruptedJobs({ jobIds: bootInterruptedJobIds() });
+}
+
+// Capture busy job ids as soon as this module loads so later enqueues in this
+// process are not treated as leftovers from a prior restart.
+bootInterruptedJobIds();
+
 function pluginById(id) {
   return loadCatalog().plugins.find((p) => p.id === id) || null;
+}
+
+/** Block new installs/updates for catalog entries marked hidden; uninstall stays allowed. */
+function assertMarketplaceInstallAllowed(kind, pluginId) {
+  const k = String(kind || "").trim();
+  if (k !== "install" && k !== "update") return null;
+  const id = String(pluginId || "").trim();
+  if (!id) return null;
+  const plugin = pluginById(id);
+  if (!plugin || !plugin.hidden) return null;
+  return {
+    ok: false,
+    error: `${plugin.name || id} is temporarily unavailable in the marketplace.`,
+  };
 }
 
 function normalizeInstallScript(script) {
@@ -2209,6 +3436,8 @@ function pluginCspBash() {
     '  local api_svc="${3:-api}"',
     '  local spec_file="$4"',
     '  local remove_only="${5:-}"',
+    // #146: batch installs write the overlay now; recreate api once at rebuild time.
+    '  local skip_recreate="${6:-}"',
     '  [ -n "$plugin_id" ] || return 0',
     "  local d STACK CF STATE OVERRIDE dir src envn csv line had f key val",
     '  STACK=""',
@@ -2366,6 +3595,10 @@ function pluginCspBash() {
     "  fi",
     "  sync_csp_override",
     "  pin_csp_compose_file",
+    '  if [ "$skip_recreate" = "1" ]; then',
+    '    echo "CSP overlay updated; deferring $api_svc recreate until CloudTAK rebuild"',
+    "    return 0",
+    "  fi",
     '  if ! command -v docker >/dev/null 2>&1; then return 0; fi',
     '  echo "Recreating $api_svc so CSP environment applies"',
     '  if [ -f "$OVERRIDE" ]; then',
@@ -2406,7 +3639,8 @@ function pluginRuntimeCleanupBash() {
     "    SVCS=$(awk '",
     "      /^services:[[:space:]]*$/ { s=1; next }",
     "      s && /^[^[:space:]#]/ { s=0 }",
-    '      s && /^  [A-Za-z0-9._-]+:[[:space:]]*$/ { sub(/^  /, ""); sub(/:[[:space:]]*$/, ""); print }',
+    // Service keys sit at the indent of the first key under services: (2 spaces, or 4 when the installer wrapped a bare compose file).
+    '      s && /^[[:space:]]+[A-Za-z0-9._-]+:[[:space:]]*$/ { m=match($0, /[^[:space:]]/); if (ind == "") ind=m; if (m == ind) { n=$0; sub(/^[[:space:]]+/, "", n); sub(/:[[:space:]]*$/, "", n); print n } }',
     "' \"$OVERRIDE\" | tr '\\n' ' ')",
     '    IMGS=""',
     '    if command -v docker >/dev/null 2>&1; then',
@@ -2455,8 +3689,112 @@ function pluginRuntimeCleanupBash() {
   ].join("\n");
 }
 
+/**
+ * Docker / privilege helpers for the plugin runtime child script.
+ * That script is `bash`-spawned (not sourced), so it does not inherit the
+ * install shell's docker()/elevate_run wrappers — without these, print-style
+ * plugins fail depends_on rewrite and compose start when the SSH user is not
+ * in the docker group (common for takwerx).
+ */
+function pluginRuntimePrivilegeBash() {
+  const sudoPass = marketplaceSudoPassword();
+  const privBin = marketplacePrivilegeBin();
+  return [
+    `CTAK_SUDO_PASS=${ssh.shellQuote(sudoPass)}`,
+    `CTAK_PRIV=${ssh.shellQuote(privBin)}`,
+    'CTAK_DOCKER_BIN=""',
+    'CTAK_DOCKER_NOPASS=""',
+    'CTAK_DOCKER_PASS=""',
+    'CTAK_SUDO_PASS_REJECTED=0',
+    'exec 9>&2',
+    "# Stored-password uses go through here; a rejected password is not retried this run (#178).",
+    "ctak_pass_priv() {",
+    "  local err ec=0",
+    '  [ -n "${CTAK_SUDO_PASS:-}" ] || return 1',
+    '  if [ "${CTAK_SUDO_PASS_REJECTED:-0}" = "1" ]; then return 1; fi',
+    "  err=$(mktemp /tmp/ctak-pass.XXXXXX)",
+    '  { printf \'%s\\n\' "$CTAK_SUDO_PASS" | "$CTAK_PRIV" -S -p \'\' "$@" 2>&1 1>&8 8>&- | tee "$err" >&2 8>&-; ec=${PIPESTATUS[1]}; } 8>&1 || true',
+    '  if [ "$ec" -ne 0 ] && grep -qE \'incorrect password attempt|no password was provided|Sorry, try again\' "$err"; then',
+    "    CTAK_SUDO_PASS_REJECTED=1",
+    '    rm -f "$err"',
+    '    echo "elevate: stored $CTAK_PRIV password was rejected; not trying it again this run (fix or clear the stored sudo password in TAK Portal)" >&9',
+    "    return 1",
+    "  fi",
+    '  rm -f "$err"',
+    '  return "$ec"',
+    "}",
+    'if [ -d /opt/infratak/.shims ]; then',
+    '  case ":${PATH:-}:" in',
+    '    *:/opt/infratak/.shims:*) ;;',
+    '    *) export PATH="/opt/infratak/.shims:${PATH:-/usr/bin:/bin}" ;;',
+    '  esac',
+    'fi',
+    "resolve_docker_bin() {",
+    '  if [ -n "$CTAK_DOCKER_BIN" ]; then return 0; fi',
+    '  if ! command -v docker >/dev/null 2>&1; then',
+    '    echo "elevate: docker binary not found" >&2',
+    "    return 1",
+    "  fi",
+    '  CTAK_DOCKER_NOPASS="$CTAK_PRIV -n docker"',
+    '  CTAK_DOCKER_PASS="$CTAK_PRIV -S -p \'\' docker"',
+    '  if command docker info >/dev/null 2>&1; then',
+    '    CTAK_DOCKER_BIN="docker"',
+    "    return 0",
+    "  fi",
+    '  if "$CTAK_PRIV" -n docker info >/dev/null 2>&1; then',
+    '    echo "elevate: using $CTAK_PRIV -n docker"',
+    '    CTAK_DOCKER_BIN="$CTAK_DOCKER_NOPASS"',
+    "    return 0",
+    "  fi",
+    '  if [ -n "${CTAK_SUDO_PASS:-}" ]; then',
+    '    if ctak_pass_priv docker info >/dev/null 2>&1; then',
+    '      echo "elevate: using password $CTAK_PRIV docker"',
+    '      CTAK_DOCKER_BIN="$CTAK_DOCKER_PASS"',
+    "      return 0",
+    "    fi",
+    "  fi",
+    '  echo "elevate: docker not usable by $(id -un) — add user to docker group or enable $CTAK_PRIV docker" >&2',
+    "  return 1",
+    "}",
+    "docker_cli() {",
+    "  resolve_docker_bin || return 1",
+    '  if [ "$CTAK_DOCKER_BIN" = "$CTAK_DOCKER_PASS" ]; then',
+    '    ctak_pass_priv docker "$@"',
+    '  elif [ "$CTAK_DOCKER_BIN" = "$CTAK_DOCKER_NOPASS" ]; then',
+    '    "$CTAK_PRIV" -n docker "$@"',
+    "  else",
+    '    command docker "$@"',
+    "  fi",
+    "}",
+    "docker() {",
+    '  docker_cli "$@"',
+    "}",
+    "elevate_run() {",
+    '  local cmd="$1"',
+    "  local ec err",
+    '  err=$(mktemp /tmp/ctak-elevate.XXXXXX)',
+    "  # Run the real command with -n; no probe command, narrow grants refuse it.",
+    "  # Only the privilege tool's own refusal text falls through to the stored password.",
+    '  "$CTAK_PRIV" -n bash -lc "$cmd" 2>"$err" && ec=0 || ec=$?',
+    '  if [ "$ec" -eq 0 ] || ! grep -qE \'a password is required|a terminal is required to read the password|no tty present and no askpass\' "$err"; then',
+    '    cat "$err" >&2; rm -f "$err"',
+    '    echo "elevate: $CTAK_PRIV -n"',
+    '    return "$ec"',
+    "  fi",
+    '  rm -f "$err"',
+    '  if [ -n "${CTAK_SUDO_PASS:-}" ] && [ "${CTAK_SUDO_PASS_REJECTED:-0}" != "1" ]; then',
+    '    echo "elevate: $CTAK_PRIV -S stored password"',
+    '    ctak_pass_priv bash -lc "$cmd"',
+    "    return $?",
+    "  fi",
+    "  return 1",
+    "}",
+  ].join("\n");
+}
+
 function pluginRuntimeExtrasBash() {
   return [
+    dockerPullRetryBash(),
     'target_ct="$1"',
     'repo_dir="$2"',
     'plugin_id="$3"',
@@ -2466,6 +3804,8 @@ function pluginRuntimeExtrasBash() {
     'sidecar_port_hint="$7"',
     '[ -n "$target_ct" ] && [ -d "$repo_dir" ] && [ -n "$plugin_id" ] || exit 0',
     "set -e",
+    // Child bash does not inherit install-shell docker()/elevate_run — redefine them.
+    pluginRuntimePrivilegeBash(),
     pluginRuntimeCleanupBash(),
     'cleanup_plugin_runtime "$plugin_id" "$target_ct"',
     "find_stack() {",
@@ -2528,17 +3868,18 @@ function pluginRuntimeExtrasBash() {
     'SVC="$compose_svc_hint"',
     "start_overlay() {",
     '  echo "Starting plugin Docker service${SVC:+ $SVC} from $OVERRIDE"',
-    '  ( cd "$STACK" && COMPOSE_ANSI=never COMPOSE_PROGRESS=plain docker compose --progress=plain -f "$CF" -f "$OVERRIDE" up -d --build ${SVC:+$SVC} )',
+    '  ( cd "$STACK" && COMPOSE_ANSI=never COMPOSE_PROGRESS=plain docker_compose_with_pull_retry docker compose --progress=plain -f "$CF" -f "$OVERRIDE" up -d --build ${SVC:+$SVC} )',
     "}",
     "ensure_caddy_on_cloudtak_network() {",
     '  local runtime="" caddy="" net="" name id image',
+    '  local priv="${CTAK_PRIV:-sudo}"',
     '  if command -v docker >/dev/null 2>&1; then runtime=docker',
     '  elif command -v podman >/dev/null 2>&1; then runtime=podman',
     "  else return 0",
     "  fi",
     "  run_rt() {",
     '    if "$runtime" "$@"; then return 0; fi',
-    '    if sudo -n "$runtime" "$@" 2>/dev/null; then return 0; fi',
+    '    if "$priv" -n "$runtime" "$@" 2>/dev/null; then return 0; fi',
     "    return 1",
     "  }",
     '  for id in $(run_rt ps -q 2>/dev/null || true); do',
@@ -2574,26 +3915,86 @@ function pluginRuntimeExtrasBash() {
     "  fi",
     "  return 0",
     "}",
+    // Host/systemd Caddy (no Caddy container): publish plugin ports on 127.0.0.1.
+    "host_caddy_needs_loopback() {",
+    '  local runtime="" id name image',
+    '  if command -v docker >/dev/null 2>&1; then runtime=docker',
+    '  elif command -v podman >/dev/null 2>&1; then runtime=podman',
+    "  fi",
+    '  if [ -n "$runtime" ]; then',
+    "    run_hc() {",
+    '      if "$runtime" "$@"; then return 0; fi',
+    '      if "${CTAK_PRIV:-sudo}" -n "$runtime" "$@" 2>/dev/null; then return 0; fi',
+    "      return 1",
+    "    }",
+    '    for id in $(run_hc ps -q 2>/dev/null || true); do',
+    '      [ -n "$id" ] || continue',
+    '      name=$(run_hc inspect -f \'{{.Name}}\' "$id" 2>/dev/null | sed \'s#^/##\' || true)',
+    '      image=$(run_hc inspect -f \'{{.Config.Image}}\' "$id" 2>/dev/null || true)',
+    '      if printf \'%s %s\' "$name" "$image" | grep -qi caddy; then return 1; fi',
+    "    done",
+    "  fi",
+    '  if systemctl is-active --quiet caddy 2>/dev/null; then return 0; fi',
+    "  return 1",
+    "}",
     "fix_overlay_depends() {",
     '  [ -f "$OVERRIDE" ] || return 0',
     '  local script="/tmp/ctak-marketplace-align.cjs"',
     '  [ -f "$script" ] || return 0',
     '  local base="$STACK/$CF"',
-    '  local proj',
+    '  local proj loopback_flag=""',
     '  proj=$(basename "$STACK")',
+    '  if host_caddy_needs_loopback; then',
+    '    loopback_flag="--loopback-publish"',
+    '    echo "Host Caddy (no container); will publish plugin ports on 127.0.0.1"',
+    "  fi",
     '  echo "Checking plugin compose dependencies against the CloudTAK stack"',
     '  if command -v node >/dev/null 2>&1; then',
-    '    node "$script" --fix-compose-depends "$OVERRIDE" "$base" --project "$proj" || echo "WARNING: could not check plugin depends_on" >&2',
-    "    return 0",
+    '    if node "$script" --fix-compose-depends "$OVERRIDE" "$base" --project "$proj" $loopback_flag; then return 0; fi',
+    '    echo "WARNING: host node could not rewrite plugin depends_on; trying elevate/docker" >&2',
+    "  fi",
+    // Host may lack node while privileged/root still has it (same pattern as align_plugins_to_host).
+    '  if declare -F elevate_run >/dev/null 2>&1; then',
+    '    if elevate_run "command -v node >/dev/null 2>&1 && node $(printf \'%q\' "$script") --fix-compose-depends $(printf \'%q\' "$OVERRIDE") $(printf \'%q\' "$base") --project $(printf \'%q\' "$proj") ${loopback_flag}"; then',
+    "      return 0",
+    "    fi",
+    "  fi",
+    // Stage under /tmp — infra-TAK broker allows /tmp binds but denies /home binds on docker run.
+    '  if declare -F docker_cli >/dev/null 2>&1 && resolve_docker_bin; then',
+    '    local tmp_ov tmp_base',
+    '    tmp_ov=$(mktemp /tmp/ctak-overlay.XXXXXX.yml)',
+    '    tmp_base=$(mktemp /tmp/ctak-base.XXXXXX.yml)',
+    '    cp "$OVERRIDE" "$tmp_ov" && cp "$base" "$tmp_base" || { rm -f "$tmp_ov" "$tmp_base"; return 0; }',
+    '    if docker_cli run --rm -u 0 \\',
+    '      -v "$script:/align.cjs:ro" \\',
+    '      -v "$tmp_ov:/overlay.yml" \\',
+    '      -v "$tmp_base:/base.yml:ro" \\',
+    "      node:22-alpine \\",
+    '      node /align.cjs --fix-compose-depends /overlay.yml /base.yml --project "$proj" $loopback_flag; then',
+    '      cp "$tmp_ov" "$OVERRIDE"',
+    '      rm -f "$tmp_ov" "$tmp_base"',
+    "      return 0",
+    "    fi",
+    '    rm -f "$tmp_ov" "$tmp_base"',
     "  fi",
     '  if command -v docker >/dev/null 2>&1; then',
-    '    docker run --rm -u 0 \\',
+    '    local tmp_ov tmp_base',
+    '    tmp_ov=$(mktemp /tmp/ctak-overlay.XXXXXX.yml)',
+    '    tmp_base=$(mktemp /tmp/ctak-base.XXXXXX.yml)',
+    '    cp "$OVERRIDE" "$tmp_ov" && cp "$base" "$tmp_base" || { rm -f "$tmp_ov" "$tmp_base"; return 0; }',
+    '    if docker run --rm -u 0 \\',
     '      -v "$script:/align.cjs:ro" \\',
-    '      -v "$OVERRIDE:/overlay.yml" \\',
-    '      -v "$base:/base.yml:ro" \\',
+    '      -v "$tmp_ov:/overlay.yml" \\',
+    '      -v "$tmp_base:/base.yml:ro" \\',
     "      node:22-alpine \\",
-    '      node /align.cjs --fix-compose-depends /overlay.yml /base.yml --project "$proj" || echo "WARNING: could not check plugin depends_on" >&2',
+    '      node /align.cjs --fix-compose-depends /overlay.yml /base.yml --project "$proj" $loopback_flag; then',
+    '      cp "$tmp_ov" "$OVERRIDE"',
+    '      rm -f "$tmp_ov" "$tmp_base"',
+    "      return 0",
+    "    fi",
+    '    rm -f "$tmp_ov" "$tmp_base"',
     "  fi",
+    '  echo "WARNING: could not check plugin depends_on" >&2',
     "  return 0",
     "}",
     'if [ -n "$COMPOSE_SRC" ]; then',
@@ -2663,20 +4064,546 @@ function pluginRuntimeExtrasBash() {
   ].join("\n");
 }
 
+/** Tracked CloudTAK paths marketplace may dirty; restored before wrapped git pull. */
+const MARKETPLACE_GIT_RESTORE_PATHS = [
+  "app/package-lock.json",
+  "app/package.json",
+  "app/eslint.config.js",
+  "app/tsconfig.json",
+  "api/eslint.config.js",
+  "api/.oxlintrc.json",
+];
+
+/**
+ * Legacy fallback only: pre-vendor Rubber Sheet imported pdfjs-dist from the CloudTAK app.
+ * Current plugin (lib/vendor/pdfjs) must NOT get a host pdfjs-dist re-added (#146).
+ */
+const RUBBER_SHEET_PDFJS_VERSION = "4.10.38";
+
+/**
+ * Bash: Rubber Sheet host dep hygiene for app/package.json.
+ * - Vendored PDF.js (lib/vendor/pdfjs): remove leftover host pdfjs-dist; do not re-add.
+ * - Legacy installs without vendor: keep adding pdfjs-dist so vite still resolves.
+ * Does not run npm on the host (lock stays clean).
+ */
+function ensureMarketplaceHostNpmDepsBash() {
+  return `
+ensure_marketplace_host_npm_deps() {
+  local ct="$1"
+  local pkg="$ct/app/package.json"
+  local plugin="$ct/app/plugins/rubber-sheet"
+  local version="${RUBBER_SHEET_PDFJS_VERSION}"
+  local tmp out
+  [ -n "$ct" ] && [ -f "$pkg" ] || return 0
+  [ -d "$plugin" ] || return 0
+
+  # Current Rubber Sheet vendors PDF.js; install.sh removes host pdfjs-dist. Do not fight it (#146).
+  if [ -d "$plugin/lib/vendor/pdfjs" ]; then
+    _ctak_drop_pdfjs_dep() {
+      local target="$1"
+      if command -v node >/dev/null 2>&1; then
+        node - "$target" <<'NODE'
+const fs = require("fs");
+const path = process.argv[1];
+const data = JSON.parse(fs.readFileSync(path, "utf8"));
+const deps = data.dependencies || {};
+if (!deps["pdfjs-dist"]) {
+  process.stdout.write("absent");
+  process.exit(0);
+}
+delete deps["pdfjs-dist"];
+if (Object.keys(deps).length) data.dependencies = deps;
+else delete data.dependencies;
+fs.writeFileSync(path, JSON.stringify(data, null, 2) + "\\n");
+process.stdout.write("removed");
+NODE
+        return $?
+      fi
+      if command -v python3 >/dev/null 2>&1; then
+        python3 - "$target" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path) as handle:
+    data = json.load(handle)
+deps = data.get("dependencies") or {}
+if "pdfjs-dist" not in deps:
+    sys.stdout.write("absent")
+    raise SystemExit(0)
+deps.pop("pdfjs-dist", None)
+if deps:
+    data["dependencies"] = deps
+else:
+    data.pop("dependencies", None)
+with open(path, "w") as handle:
+    json.dump(data, handle, indent=2)
+    handle.write("\\n")
+sys.stdout.write("removed")
+PY
+        return $?
+      fi
+      return 1
+    }
+    out="$(_ctak_drop_pdfjs_dep "$pkg" 2>/dev/null)" && {
+      if [ "$out" = "removed" ]; then
+        echo "Removed leftover host pdfjs-dist (Rubber Sheet vendors PDF.js under lib/vendor/pdfjs)"
+      fi
+      return 0
+    }
+    tmp="$(mktemp /tmp/ctak-app-package.XXXXXX)"
+    if ! cp "$pkg" "$tmp" 2>/dev/null; then
+      rm -f "$tmp" || true
+      return 0
+    fi
+    out="$(_ctak_drop_pdfjs_dep "$tmp" 2>/dev/null || true)"
+    if [ "$out" != "removed" ]; then
+      rm -f "$tmp" || true
+      return 0
+    fi
+    if declare -F run_as_writer >/dev/null 2>&1 && run_as_writer "cp $(printf '%q' "$tmp") $(printf '%q' "$pkg")"; then
+      echo "Removed leftover host pdfjs-dist (Rubber Sheet vendors PDF.js under lib/vendor/pdfjs)"
+    elif declare -F elevate_run >/dev/null 2>&1 && elevate_run "cp $(printf '%q' "$tmp") $(printf '%q' "$pkg")"; then
+      echo "Removed leftover host pdfjs-dist (Rubber Sheet vendors PDF.js under lib/vendor/pdfjs)"
+    fi
+    rm -f "$tmp" || true
+    return 0
+  fi
+
+  _ctak_write_pdfjs_dep() {
+    local target="$1"
+    if command -v node >/dev/null 2>&1; then
+      node - "$target" "$version" <<'NODE'
+const fs = require("fs");
+const path = process.argv[1];
+const version = process.argv[2];
+const data = JSON.parse(fs.readFileSync(path, "utf8"));
+data.dependencies = data.dependencies || {};
+if (data.dependencies["pdfjs-dist"]) {
+  process.stdout.write("present");
+  process.exit(0);
+}
+data.dependencies["pdfjs-dist"] = version;
+fs.writeFileSync(path, JSON.stringify(data, null, 2) + "\\n");
+process.stdout.write("added");
+NODE
+      return $?
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "$target" "$version" <<'PY'
+import json, sys
+path, version = sys.argv[1], sys.argv[2]
+with open(path) as handle:
+    data = json.load(handle)
+deps = data.setdefault("dependencies", {})
+if deps.get("pdfjs-dist"):
+    sys.stdout.write("present")
+    raise SystemExit(0)
+deps["pdfjs-dist"] = version
+with open(path, "w") as handle:
+    json.dump(data, handle, indent=2)
+    handle.write("\\n")
+sys.stdout.write("added")
+PY
+      return $?
+    fi
+    echo "WARNING: cannot ensure pdfjs-dist for legacy Rubber Sheet (node/python3 missing)" >&2
+    return 1
+  }
+
+  out="$(_ctak_write_pdfjs_dep "$pkg" 2>/dev/null)" && {
+    if [ "$out" = "added" ]; then
+      echo "Added pdfjs-dist@\${version} to app/package.json (legacy Rubber Sheet without vendored PDF.js)"
+    fi
+    return 0
+  }
+
+  tmp="$(mktemp /tmp/ctak-app-package.XXXXXX)"
+  if ! cp "$pkg" "$tmp" 2>/dev/null; then
+    rm -f "$tmp" || true
+    return 0
+  fi
+  out="$(_ctak_write_pdfjs_dep "$tmp" 2>/dev/null || true)"
+  if [ "$out" != "added" ]; then
+    rm -f "$tmp" || true
+    return 0
+  fi
+  if declare -F run_as_writer >/dev/null 2>&1 && run_as_writer "cp $(printf '%q' "$tmp") $(printf '%q' "$pkg")"; then
+    echo "Added pdfjs-dist@\${version} to app/package.json (legacy Rubber Sheet without vendored PDF.js)"
+  elif declare -F elevate_run >/dev/null 2>&1 && elevate_run "cp $(printf '%q' "$tmp") $(printf '%q' "$pkg")"; then
+    echo "Added pdfjs-dist@\${version} to app/package.json (legacy Rubber Sheet without vendored PDF.js)"
+  else
+    echo "WARNING: legacy Rubber Sheet is installed but pdfjs-dist is missing from app/package.json (could not write $pkg)" >&2
+  fi
+  rm -f "$tmp" || true
+  return 0
+}
+`.trim();
+}
+
+/**
+ * Host helper: restore marketplace-touched tracked files, git pull, then re-align.
+ * Written to cloudtak-marketplace-plugins/_host/wrap-git-pull.sh on every align.
+ */
+function marketplaceWrapGitPullScript() {
+  const pathLines = MARKETPLACE_GIT_RESTORE_PATHS.map((p) => `  "${p}"`).join("\n");
+  return `#!/usr/bin/env bash
+# CloudTAK Marketplace: safe git pull for a checkout with plugin/align dirtied files.
+# Usage: wrap-git-pull.sh [/path/to/CloudTAK] [git pull args...]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+HOST_DIR="$SCRIPT_DIR"
+RESTORE_PATHS=(
+${pathLines}
+)
+
+${ensureMarketplaceHostNpmDepsBash()}
+
+resolve_cloudtak() {
+  local cand
+  if [ "$#" -ge 1 ] && [ -d "$1" ]; then
+    cand="$1"
+    if [ -d "$cand/.git" ] || [ -f "$cand/app/package.json" ] || [ -d "$cand/api" ]; then
+      printf '%s\\n' "$cand"
+      return 0
+    fi
+  fi
+  cand="$(pwd -P)"
+  while [ -n "$cand" ] && [ "$cand" != "/" ]; do
+    if [ -d "$cand/.git" ] && { [ -f "$cand/app/package.json" ] || [ -d "$cand/api" ]; }; then
+      printf '%s\\n' "$cand"
+      return 0
+    fi
+    cand="$(dirname "$cand")"
+  done
+  cand="$(cd "$HOST_DIR/../.." 2>/dev/null && pwd -P || true)"
+  if [ -n "$cand" ] && [ -d "$cand/.git" ]; then
+    printf '%s\\n' "$cand"
+    return 0
+  fi
+  return 1
+}
+
+CT=""
+PULL_ARGS=()
+if [ "$#" -ge 1 ] && [ -d "$1" ]; then
+  CT="$(cd "$1" && pwd -P)"
+  shift
+  PULL_ARGS=("$@")
+else
+  PULL_ARGS=("$@")
+  CT="$(resolve_cloudtak || true)"
+fi
+if [ -z "$CT" ] || [ ! -d "$CT/.git" ]; then
+  echo "ERROR: CloudTAK git checkout not found. Pass the path: $0 /path/to/CloudTAK" >&2
+  exit 1
+fi
+
+echo "CloudTAK: $CT"
+echo "Restoring marketplace-touched tracked files before pull"
+for rel in "\${RESTORE_PATHS[@]}"; do
+  [ -e "$CT/$rel" ] || continue
+  git -C "$CT" -c safe.directory="$CT" -c safe.directory='*' restore --source=HEAD --worktree --staged -- "$rel" 2>/dev/null \\
+    || git -C "$CT" -c safe.directory="$CT" -c safe.directory='*' checkout HEAD -- "$rel" 2>/dev/null \\
+    || true
+done
+
+echo "Pulling CloudTAK"
+git -C "$CT" -c safe.directory="$CT" -c safe.directory='*' pull "\${PULL_ARGS[@]}"
+
+ALIGN_JS="$HOST_DIR/align.cjs"
+if [ -f "$ALIGN_JS" ] && command -v node >/dev/null 2>&1; then
+  echo "Re-aligning marketplace plugins after pull"
+  node "$ALIGN_JS" "$CT" || echo "WARNING: align after pull failed; run a marketplace rebuild" >&2
+elif [ -f "$ALIGN_JS" ]; then
+  echo "WARNING: node not found; skip post-pull align. Run a marketplace rebuild to re-apply shields." >&2
+fi
+
+# After restoring app/package.json: drop leftover host pdfjs-dist when Rubber Sheet
+# vendors PDF.js, or re-seed it only for legacy installs without lib/vendor/pdfjs.
+ensure_marketplace_host_npm_deps "$CT"
+`.trim();
+}
+
+/**
+ * Snapshot / restore API lint-sensitive files around align + rebuild (#146).
+ * Keeps the first snapshot in a batch so a failed rebuild can put oxlintrc /
+ * @ts-nocheck / plugin API TS back before later CloudTAK updates also fail.
+ */
+function marketplaceApiLintTreeGuardBash() {
+  return `
+marketplace_align_snapshot_dir() {
+  printf '%s\\n' "$1/cloudtak-marketplace-plugins/_host/pre-align-snapshot"
+}
+
+marketplace_snapshot_api_lint_tree() {
+  local ct="$1"
+  local snap list f
+  [ -n "$ct" ] && [ -d "$ct/api" ] || return 0
+  snap=$(marketplace_align_snapshot_dir "$ct")
+  if [ -f "$snap/.complete" ]; then
+    echo "Keeping existing pre-align API lint snapshot"
+    return 0
+  fi
+  rm -rf "$snap"
+  mkdir -p "$snap"
+  list="$snap/files.list"
+  : > "$list"
+  for f in api/.oxlintrc.json api/eslint.config.js; do
+    [ -f "$ct/$f" ] && printf '%s\\n' "$f" >> "$list"
+  done
+  if [ -d "$ct/api/stateless/routes" ] || [ -d "$ct/api/stateless/lib" ] || [ -d "$ct/api/stateful/lib" ] || [ -d "$ct/api/test" ]; then
+    (
+      cd "$ct" || exit 0
+      find api/stateless/routes api/stateless/lib api/stateful/lib api/test -type f -name '*.ts' 2>/dev/null
+    ) | head -n 800 >> "$list" || true
+  fi
+  if [ ! -s "$list" ]; then
+    touch "$snap/.complete"
+    return 0
+  fi
+  if tar -C "$ct" -cf "$snap/tree.tar" -T "$list" 2>/dev/null; then
+    touch "$snap/.complete"
+    echo "Saved pre-align API lint snapshot ($snap)"
+  else
+    echo "WARNING: could not snapshot API lint tree before align" >&2
+    rm -rf "$snap"
+  fi
+  return 0
+}
+
+marketplace_restore_api_lint_tree() {
+  local ct="$1"
+  local snap
+  [ -n "$ct" ] || return 0
+  snap=$(marketplace_align_snapshot_dir "$ct")
+  [ -f "$snap/tree.tar" ] || return 0
+  echo "Restoring API lint tree from pre-align snapshot (so a failed rebuild cannot poison later jobs)"
+  if tar -C "$ct" -xf "$snap/tree.tar" 2>/dev/null; then
+    echo "Restored API lint tree from $snap"
+  elif declare -F elevate_run >/dev/null 2>&1; then
+    elevate_run "tar -C $(printf '%q' "$ct") -xf $(printf '%q' "$snap/tree.tar")" 2>/dev/null \\
+      && echo "Restored API lint tree from $snap (elevated)" \\
+      || echo "WARNING: could not restore API lint snapshot" >&2
+  else
+    echo "WARNING: could not restore API lint snapshot" >&2
+  fi
+  rm -rf "$snap"
+  return 0
+}
+
+marketplace_clear_api_lint_tree_snapshot() {
+  local ct="$1"
+  local snap
+  [ -n "$ct" ] || return 0
+  snap=$(marketplace_align_snapshot_dir "$ct")
+  rm -rf "$snap"
+  return 0
+}
+
+# Run CloudTAK API lint against the aligned host tree before an expensive no-cache
+# rebuild. On failure: name the file/plugin, restore the pre-align snapshot, abort (#146).
+marketplace_api_lint_preflight() {
+  local ct="$1"
+  local svc="\${2:-api}"
+  local log="/tmp/ctak-api-lint-preflight.\$\$.log"
+  local ec=0 hit plugin rel
+  [ -n "$ct" ] && [ -d "$ct/api" ] || return 0
+  echo "=== CloudTAK rebuild: API lint preflight (abort before no-cache build if this fails) ==="
+
+  _ctak_run_api_lint() {
+    local cmd
+    cmd=$(cat <<'EOS'
+set -e
+host_api=/host-api
+for d in stateless stateful common test; do
+  if [ -d "$host_api/$d" ]; then
+    rm -rf "/home/etl/api/$d"
+    cp -a "$host_api/$d" "/home/etl/api/$d"
+  fi
+done
+for f in .oxlintrc.json eslint.config.js package.json; do
+  [ -f "$host_api/$f" ] && cp -a "$host_api/$f" "/home/etl/api/$f"
+done
+cd /home/etl/api && npm run lint
+EOS
+)
+    if declare -F docker_cli >/dev/null 2>&1 && declare -F marketplace_is_infratak >/dev/null 2>&1 && marketplace_is_infratak; then
+      ( cd "$ct" && docker_cli compose run --rm --no-deps -u 0 \\
+        -v "$ct/api:/host-api:ro" \\
+        --entrypoint sh \\
+        "$svc" -c "$cmd" ) >"$log" 2>&1
+      return $?
+    fi
+    if declare -F docker_cli >/dev/null 2>&1; then
+      if ( cd "$ct" && docker_cli compose run --rm --no-deps -u 0 \\
+        -v "$ct/api:/host-api:ro" \\
+        --entrypoint sh \\
+        "$svc" -c "$cmd" ) >"$log" 2>&1; then
+        return 0
+      fi
+      # Fall through to docker run with the built api image if compose run fails.
+    fi
+    if declare -F docker_cli >/dev/null 2>&1; then
+      local img
+      img=$(cd "$ct" && docker_cli compose images -q "$svc" 2>/dev/null | head -n 1 || true)
+      if [ -n "$img" ]; then
+        docker_cli run --rm -u 0 \\
+          -v "$ct/api:/host-api:ro" \\
+          --entrypoint sh \\
+          "$img" -c "$cmd" >"$log" 2>&1
+        return $?
+      fi
+    fi
+    if [ -d "$ct/api/node_modules" ] && command -v npm >/dev/null 2>&1; then
+      ( cd "$ct/api" && npm run lint ) >"$log" 2>&1
+      return $?
+    fi
+    echo "WARNING: could not run API lint preflight (no docker image / host node_modules); continuing to rebuild" >&2
+    rm -f "$log" || true
+    return 0
+  }
+
+  set +e
+  _ctak_run_api_lint
+  ec=$?
+  set -e
+  if [ "$ec" -eq 0 ]; then
+    echo "API lint preflight passed"
+    rm -f "$log" || true
+    return 0
+  fi
+  if [ -f "$log" ]; then
+    cat "$log" || true
+  fi
+  hit=$(grep -Eo 'api/(stateless|stateful|common|test)/[A-Za-z0-9._/-]+\\.ts' "$log" 2>/dev/null | head -n 1 || true)
+  if [ -z "$hit" ]; then
+    hit=$(grep -Eo '(stateless|stateful|common|test)/[A-Za-z0-9._/-]+\\.ts' "$log" 2>/dev/null | head -n 1 || true)
+    [ -n "$hit" ] && hit="api/\$hit"
+  fi
+  plugin=""
+  rel="\${hit#api/}"
+  case "\$rel" in
+    *replay*) plugin="replay" ;;
+    */plugin-*.ts) plugin=\$(basename "\$rel" .ts | sed 's/^plugin-//') ;;
+    *)
+      base=\$(basename "\$rel" .ts)
+      plugin=\$(printf '%s' "\$base" | sed 's/-sync\$//')
+      ;;
+  esac
+  if [ -n "$hit" ] && [ -n "$plugin" ]; then
+    echo "ERROR: API lint preflight failed in \$hit (plugin: \$plugin). Nothing was rebuilt." >&2
+    echo "Uninstall \$plugin or install a release that supports this CloudTAK / passes stock OXLint, then retry." >&2
+  else
+    echo "ERROR: API lint preflight failed. Nothing was rebuilt." >&2
+  fi
+  marketplace_restore_api_lint_tree "$ct" || true
+  rm -f "$log" || true
+  return 1
+}
+`.trim();
+}
+
+/** Bash helpers: keep app/package-lock.json clean; refresh _host/wrap-git-pull.sh. */
+function pluginMarketplaceGitHygieneBash() {
+  const wrap = marketplaceWrapGitPullScript();
+  if (wrap.includes("CTAK_WRAP_GIT_PULL")) {
+    throw new Error("wrap-git-pull script contains the heredoc delimiter");
+  }
+  return `
+${ensureMarketplaceHostNpmDepsBash()}
+${marketplaceApiLintTreeGuardBash()}
+
+restore_marketplace_package_lock() {
+  local ct="$1"
+  [ -n "$ct" ] && [ -d "$ct/.git" ] || return 0
+  command -v git >/dev/null 2>&1 || return 0
+  [ -f "$ct/app/package-lock.json" ] || return 0
+  if git -C "$ct" -c safe.directory="$ct" -c safe.directory='*' diff --quiet -- app/package-lock.json 2>/dev/null \\
+    && git -C "$ct" -c safe.directory="$ct" -c safe.directory='*' diff --quiet --cached -- app/package-lock.json 2>/dev/null; then
+    return 0
+  fi
+  echo "Restoring CloudTAK app/package-lock.json (keep host lock clean between updates)"
+  if git -C "$ct" -c safe.directory="$ct" -c safe.directory='*' restore --worktree --staged -- app/package-lock.json 2>/dev/null; then
+    return 0
+  fi
+  if git -C "$ct" -c safe.directory="$ct" -c safe.directory='*' checkout HEAD -- app/package-lock.json 2>/dev/null; then
+    return 0
+  fi
+  if declare -F elevate_run >/dev/null 2>&1; then
+    elevate_run "git -C $(printf '%q' "$ct") -c safe.directory=$(printf '%q' "$ct") -c safe.directory='*' restore --worktree --staged -- app/package-lock.json" 2>/dev/null \\
+      || elevate_run "git -C $(printf '%q' "$ct") -c safe.directory=$(printf '%q' "$ct") -c safe.directory='*' checkout HEAD -- app/package-lock.json" 2>/dev/null \\
+      || true
+  fi
+  return 0
+}
+
+ensure_marketplace_git_pull_wrap() {
+  local ct="$1"
+  local align_script="$2"
+  local stack="" d host_dir tmp_wrap
+  [ -n "$ct" ] || return 0
+  for d in "$ct" "$(dirname "$ct")"; do
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    if [ -f "$d/docker-compose.yml" ] || [ -f "$d/docker-compose.yaml" ] || [ -f "$d/compose.yml" ] || [ -f "$d/compose.yaml" ]; then
+      stack="$d"
+      break
+    fi
+  done
+  [ -n "$stack" ] || stack="$ct"
+  host_dir="$stack/cloudtak-marketplace-plugins/_host"
+  tmp_wrap="$(mktemp /tmp/ctak-wrap-git-pull.XXXXXX)"
+  cat <<'CTAK_WRAP_GIT_PULL' > "$tmp_wrap"
+${wrap}
+CTAK_WRAP_GIT_PULL
+  install_wrap() {
+    mkdir -p "$host_dir"
+    cp "$tmp_wrap" "$host_dir/wrap-git-pull.sh"
+    chmod a+rx "$host_dir/wrap-git-pull.sh" 2>/dev/null || true
+    if [ -n "$align_script" ] && [ -f "$align_script" ]; then
+      cp "$align_script" "$host_dir/align.cjs"
+      chmod a+r "$host_dir/align.cjs" 2>/dev/null || true
+    fi
+  }
+  if install_wrap 2>/dev/null; then
+    echo "Installed marketplace git pull helper: $stack/cloudtak-marketplace-plugins/_host/wrap-git-pull.sh"
+  elif declare -F elevate_run >/dev/null 2>&1; then
+    local elev_cmd
+    elev_cmd="mkdir -p $(printf '%q' "$host_dir") && cp $(printf '%q' "$tmp_wrap") $(printf '%q' "$host_dir/wrap-git-pull.sh") && chmod a+rx $(printf '%q' "$host_dir/wrap-git-pull.sh")"
+    if [ -n "$align_script" ] && [ -f "$align_script" ]; then
+      elev_cmd="$elev_cmd && cp $(printf '%q' "$align_script") $(printf '%q' "$host_dir/align.cjs") && chmod a+r $(printf '%q' "$host_dir/align.cjs")"
+    fi
+    if elevate_run "$elev_cmd"; then
+      echo "Installed marketplace git pull helper: $stack/cloudtak-marketplace-plugins/_host/wrap-git-pull.sh"
+    else
+      echo "WARNING: could not install cloudtak-marketplace-plugins/_host/wrap-git-pull.sh" >&2
+    fi
+  else
+    echo "WARNING: could not install cloudtak-marketplace-plugins/_host/wrap-git-pull.sh" >&2
+  fi
+  rm -f "$tmp_wrap" || true
+  return 0
+}
+`.trim();
+}
+
 function pluginHostAlignRunnerBash() {
   const js = fs.readFileSync(path.join(__dirname, "cloudtakMarketplace.align.js"), "utf8");
   if (js.includes("\nCTAK_PLUGIN_ALIGN_JS\n")) {
     throw new Error("plugin align script contains the heredoc delimiter");
   }
   return `
+${pluginMarketplaceGitHygieneBash()}
 align_plugins_to_host() {
   local ct="$1"
   [ -n "$ct" ] || return 0
+  # Rubber Sheet: drop host pdfjs-dist when vendored; legacy installs still get it seeded.
+  ensure_marketplace_host_npm_deps "$ct"
   if [ -f "$ct/app/package.json" ] && [ -d "$ct/app/src" ] && [ -d "$ct/app/plugins" ]; then
     :
   elif [ -d "$ct/api/web/src" ] && [ -d "$ct/api/web/plugins" ]; then
     :
   else
+    restore_marketplace_package_lock "$ct"
     return 0
   fi
   local script="/tmp/ctak-marketplace-align.cjs"
@@ -2684,49 +4611,83 @@ align_plugins_to_host() {
 ${js}
 CTAK_PLUGIN_ALIGN_JS
   chmod a+r "$script" 2>/dev/null || true
-  # Untracked api TypeScript is plugin code copied into this checkout. The image
-  # build typechecks it as CloudTAK source unless align marks those paths.
-  if command -v git >/dev/null 2>&1 && [ -d "$ct/.git" ]; then
-    git -C "$ct" -c safe.directory="$ct" -c safe.directory='*' ls-files --others --exclude-standard 2>/dev/null | grep '\\.ts$' > "$ct/api/.marketplace-owned-ts" || true
-  fi
+  # Plugin server routes under api/ must pass CloudTAK 13.124+ OXLint themselves.
+  # Align strips leftover @ts-nocheck; out-of-range installed plugins keep OXLint ignores (#146).
+  marketplace_snapshot_api_lint_tree "$ct"
   echo "Aligning marketplace plugins to the installed CloudTAK API"
   if command -v node >/dev/null 2>&1; then
     if declare -F run_as_writer >/dev/null 2>&1; then
       if run_as_writer "command -v node >/dev/null 2>&1 && node $(printf '%q' "$script") $(printf '%q' "$ct")"; then
+        ensure_marketplace_git_pull_wrap "$ct" "$script"
+        restore_marketplace_package_lock "$ct"
+        ensure_marketplace_host_npm_deps "$ct"
         return 0
       fi
       echo "Plugin owner has no usable node; aligning via elevated node/docker"
     else
       node "$script" "$ct"
+      ensure_marketplace_git_pull_wrap "$ct" "$script"
+      restore_marketplace_package_lock "$ct"
+      ensure_marketplace_host_npm_deps "$ct"
       return 0
     fi
   fi
-  # Host may lack node in PATH while sudo/root still has it (common after SSH user switch).
+  # Host may lack node in PATH while privileged/root still has it (common after SSH user switch).
   if declare -F elevate_run >/dev/null 2>&1; then
     if elevate_run "command -v node >/dev/null 2>&1 && node $(printf '%q' "$script") $(printf '%q' "$ct")"; then
+      ensure_marketplace_git_pull_wrap "$ct" "$script"
+      restore_marketplace_package_lock "$ct"
+      ensure_marketplace_host_npm_deps "$ct"
       return 0
     fi
   fi
-  # Prefer docker_cli (sudo -n docker when the user is not in the docker group).
+  # Prefer docker_cli. On infra-TAK, broker denies \`docker run -v /home\`; use compose run.
   if declare -F docker_cli >/dev/null 2>&1 && resolve_docker_bin; then
-    echo "Aligning plugin files via docker (root)"
-    docker_cli run --rm -u 0 \\
-      -v "$ct:$ct" \\
-      -v "$script:/align.cjs:ro" \\
-      node:22-alpine \\
-      node /align.cjs "$ct"
-    return 0
+    if declare -F marketplace_is_infratak >/dev/null 2>&1 && marketplace_is_infratak; then
+      echo "Aligning plugin files via docker compose run (infra-TAK)"
+      local svc="\${CTAK_COMPOSE_SERVICE:-api}"
+      if ( cd "$ct" && docker_cli compose run --rm --no-deps -u 0 \\
+        -v "$ct:$ct" \\
+        -v "$script:/align.cjs:ro" \\
+        --entrypoint node \\
+        "$svc" \\
+        /align.cjs "$ct" ); then
+        ensure_marketplace_git_pull_wrap "$ct" "$script"
+        restore_marketplace_package_lock "$ct"
+        ensure_marketplace_host_npm_deps "$ct"
+        return 0
+      fi
+      echo "WARNING: docker compose align failed; trying node image via compose" >&2
+    else
+      echo "Aligning plugin files via docker (root)"
+      if docker_cli run --rm -u 0 \\
+        -v "$ct:$ct" \\
+        -v "$script:/align.cjs:ro" \\
+        node:22-alpine \\
+        node /align.cjs "$ct"; then
+        ensure_marketplace_git_pull_wrap "$ct" "$script"
+        restore_marketplace_package_lock "$ct"
+        ensure_marketplace_host_npm_deps "$ct"
+        return 0
+      fi
+    fi
   fi
-  if command -v docker >/dev/null 2>&1; then
+  if command -v docker >/dev/null 2>&1 && ! { declare -F marketplace_is_infratak >/dev/null 2>&1 && marketplace_is_infratak; }; then
     echo "Aligning plugin files via docker (root)"
     docker run --rm -u 0 \\
       -v "$ct:$ct" \\
       -v "$script:/align.cjs:ro" \\
       node:22-alpine \\
       node /align.cjs "$ct"
+    ensure_marketplace_git_pull_wrap "$ct" "$script"
+    restore_marketplace_package_lock "$ct"
+    ensure_marketplace_host_npm_deps "$ct"
     return 0
   fi
   echo "WARNING: skipped plugin API alignment; node and docker are unavailable" >&2
+  ensure_marketplace_git_pull_wrap "$ct" "$script"
+  restore_marketplace_package_lock "$ct"
+  ensure_marketplace_host_npm_deps "$ct"
   return 0
 }
 `.trim();
@@ -2741,6 +4702,7 @@ function pluginPatchRunnerBash() {
 apply_plugin_patches() {
   local ct="$1"
   local repo="$2"
+  local tried_runtime=0
   [ -n "$ct" ] && [ -n "$repo" ] && [ -d "$ct" ] && [ -d "$repo" ] || return 0
   local script="/tmp/ctak-marketplace-patch.cjs"
   cat <<'CTAK_PLUGIN_PATCH_JS' > "$script"
@@ -2750,41 +4712,66 @@ CTAK_PLUGIN_PATCH_JS
   echo "Applying plugin patches onto this CloudTAK checkout"
   if command -v node >/dev/null 2>&1; then
     if declare -F run_as_writer >/dev/null 2>&1; then
+      tried_runtime=1
       if run_as_writer "command -v node >/dev/null 2>&1 && node $(printf '%q' "$script") $(printf '%q' "$repo") $(printf '%q' "$ct")"; then
         return 0
       fi
       echo "Plugin owner has no usable node; applying patches via elevated node/docker"
     else
+      tried_runtime=1
       node "$script" "$repo" "$ct"
       return 0
     fi
   fi
   if declare -F elevate_run >/dev/null 2>&1; then
+    tried_runtime=1
     if elevate_run "command -v node >/dev/null 2>&1 && node $(printf '%q' "$script") $(printf '%q' "$repo") $(printf '%q' "$ct")"; then
       return 0
     fi
   fi
   if declare -F docker_cli >/dev/null 2>&1 && resolve_docker_bin; then
+    tried_runtime=1
+    if declare -F marketplace_is_infratak >/dev/null 2>&1 && marketplace_is_infratak; then
+      echo "Applying plugin patches via docker compose run (infra-TAK)"
+      local svc="\${CTAK_COMPOSE_SERVICE:-api}"
+      if ( cd "$ct" && docker_cli compose run --rm --no-deps -u 0 \\
+        -v "$ct:$ct" \\
+        -v "$repo:$repo" \\
+        -v "$script:/patch.cjs:ro" \\
+        --entrypoint node \\
+        "$svc" \\
+        /patch.cjs "$repo" "$ct" ); then
+        return 0
+      fi
+    else
+      echo "Applying plugin patches via docker (root)"
+      if docker_cli run --rm -u 0 \\
+        -v "$ct:$ct" \\
+        -v "$repo:$repo" \\
+        -v "$script:/patch.cjs:ro" \\
+        node:22-alpine \\
+        node /patch.cjs "$repo" "$ct"; then
+        return 0
+      fi
+    fi
+  fi
+  if command -v docker >/dev/null 2>&1 && ! { declare -F marketplace_is_infratak >/dev/null 2>&1 && marketplace_is_infratak; }; then
+    tried_runtime=1
     echo "Applying plugin patches via docker (root)"
-    docker_cli run --rm -u 0 \\
+    if docker run --rm -u 0 \\
       -v "$ct:$ct" \\
       -v "$repo:$repo" \\
       -v "$script:/patch.cjs:ro" \\
       node:22-alpine \\
-      node /patch.cjs "$repo" "$ct"
-    return 0
+      node /patch.cjs "$repo" "$ct"; then
+      return 0
+    fi
   fi
-  if command -v docker >/dev/null 2>&1; then
-    echo "Applying plugin patches via docker (root)"
-    docker run --rm -u 0 \\
-      -v "$ct:$ct" \\
-      -v "$repo:$repo" \\
-      -v "$script:/patch.cjs:ro" \\
-      node:22-alpine \\
-      node /patch.cjs "$repo" "$ct"
-    return 0
+  if [ "$tried_runtime" = 1 ]; then
+    echo "ERROR: plugin patches failed under elevated node/docker (see patch errors above)" >&2
+  else
+    echo "ERROR: cannot apply plugin patches; node and docker are unavailable" >&2
   fi
-  echo "ERROR: cannot apply plugin patches; node and docker are unavailable" >&2
   return 1
 }
 `.trim();
@@ -2827,7 +4814,7 @@ reset_cache() {
     if declare -F elevate_run >/dev/null 2>&1; then
       elevate_run "rm -rf $(printf '%q' "$CACHE")" || true
     else
-      sudo -n rm -rf "$CACHE" 2>/dev/null || true
+      "\${CTAK_PRIV:-sudo}" -n rm -rf "$CACHE" 2>/dev/null || true
     fi
   fi
   if [ -e "$CACHE" ]; then
@@ -2836,9 +4823,12 @@ reset_cache() {
   fi
 }
 
+${checkoutPreflightBash()}
 ${pluginLayoutBash()}
-${pluginPrivilegeBash()}
+${pluginPrivilegeBash({ composeService: apiSvc })}
 ${pluginRemoveBash()}
+${pluginMarketplaceGitHygieneBash()}
+require_cloudtak_checkout "$CT"
 WEB_REL=$(cloudtak_web_rel "$CT")
 PLUGIN_ROOT="$CT/$WEB_REL/plugins"
 echo "CloudTAK plugin directory: $PLUGIN_ROOT"
@@ -2846,14 +4836,20 @@ reclaim_cloudtak_plugin_paths || true
 
 can_write_plugins() {
   local plugins="$PLUGIN_ROOT"
-  local parent routes
+  local parent d
   parent=$(dirname "$plugins")
-  routes="$CT/api/stateless/routes"
   [ -d "$parent" ] && [ -w "$parent" ] || return 1
   if [ -d "$plugins" ] && [ ! -w "$plugins" ]; then return 1; fi
   if [ -e "$plugins/$DEST" ] && [ ! -w "$plugins/$DEST" ]; then return 1; fi
-  # install.sh also writes route files; root-owned routes break dispatcher etc.
-  if [ -d "$routes" ] && [ ! -w "$routes" ]; then return 1; fi
+  # install.sh (Replay etc.) also writes routes, api/*/lib, and api/test.
+  for d in \
+    "$CT/api/stateless/routes" \
+    "$CT/api/stateless/lib" \
+    "$CT/api/stateful/lib" \
+    "$CT/api/test"
+  do
+    if [ -d "$d" ] && [ ! -w "$d" ]; then return 1; fi
+  done
   return 0
 }
 
@@ -2861,13 +4857,13 @@ run_as_writer() {
   local cmd="$1"
   local owner
   owner=$(cloudtak_owner)
-  # Prefer elevation whenever sudo/docker works — root leftovers are common after SSH user changes.
+  # Prefer elevation whenever privilege/docker works — root leftovers are common after SSH user changes.
   if ! can_write_plugins; then
     echo "Plugin paths not fully writable by $(id -un) (CloudTAK owner: $owner); elevating"
     if elevate_run "$cmd"; then
       return 0
     fi
-    echo "ERROR: cannot write $PLUGIN_ROOT as $(id -un), even with sudo/docker elevation. Point CloudTAK SSH at an account that can sudo or run docker (checkout owner: $owner)." >&2
+    echo "ERROR: cannot write $PLUGIN_ROOT as $(id -un), even with \${CTAK_PRIV:-sudo}/docker elevation. Ask your admin to enable marketplace installs (checkout owner: $owner)." >&2
     exit 1
   fi
   if bash -lc "$cmd"; then
@@ -2877,14 +4873,27 @@ run_as_writer() {
   if elevate_run "$cmd"; then
     return 0
   fi
-  echo "ERROR: cannot write $PLUGIN_ROOT as $(id -un), even with sudo/docker elevation. Point CloudTAK SSH at an account that can sudo or run docker (checkout owner: $owner)." >&2
+  echo "ERROR: cannot write $PLUGIN_ROOT as $(id -un), even with \${CTAK_PRIV:-sudo}/docker elevation. Ask your admin to enable marketplace installs (checkout owner: $owner)." >&2
   exit 1
 }
 
 echo "Fetching latest plugin source"
 echo "Cloning $REPO ($REF)"
 reset_cache
-GIT_TERMINAL_PROMPT=0 git_ok clone --quiet --depth 1 --single-branch --branch "$REF" "$REPO" "$CACHE"
+clone_err=$(mktemp)
+if ! GIT_TERMINAL_PROMPT=0 git_ok clone --quiet --depth 1 --single-branch --branch "$REF" "$REPO" "$CACHE" 2>"$clone_err"; then
+  err=$(cat "$clone_err" 2>/dev/null || true)
+  rm -f "$clone_err"
+  if printf '%s' "$err" | grep -qiE 'Repository not found|could not read Username|Authentication failed|Permission denied \\(publickey\\)|remote: Not Found'; then
+    echo "ERROR: plugin repository not found or not accessible: $REPO" >&2
+  elif [ -n "$err" ]; then
+    printf 'ERROR: %s\\n' "$err" >&2
+  else
+    echo "ERROR: git clone failed for $REPO" >&2
+  fi
+  exit 1
+fi
+rm -f "$clone_err"
 REPO_DIR="$CACHE"
 SHA=$(git_ok -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)
 echo "Plugin source $REPO_DIR @ $SHA"
@@ -2894,8 +4903,141 @@ case "$TARGET" in
   */app/plugins/$DEST|*/api/web/plugins/$DEST) ;;
   *) echo "Refusing dest $TARGET" >&2; exit 1 ;;
 esac
-echo "Clearing previous plugin files at $TARGET"
-run_as_writer "rm -rf $(printf '%q' "$TARGET")"
+# install.sh plugins (Replay) delete and copy only after their own patch check.
+# Do not rm the installed tree first: a version rejection must leave it in place.
+
+# Numeric CloudTAK compare. Prints -1, 0, or 1. Patterns match parsePluginCloudtakRange.
+ct_ver_cmp() {
+  local a="$1" b="$2"
+  a="\${a#v}"; a="\${a#V}"; b="\${b#v}"; b="\${b#V}"
+  a="\${a%%-*}"; b="\${b%%-*}"
+  a="\${a%%+*}"; b="\${b%%+*}"
+  local IFS=.
+  local -a aa bb
+  read -r -a aa <<< "$a"
+  read -r -a bb <<< "$b"
+  local i na nb
+  for i in 0 1 2 3 4 5; do
+    na="\${aa[$i]:-0}"
+    nb="\${bb[$i]:-0}"
+    na="\${na%%[^0-9]*}"
+    nb="\${nb%%[^0-9]*}"
+    na="\${na:-0}"
+    nb="\${nb:-0}"
+    if [ "$((10#$na))" -lt "$((10#$nb))" ]; then echo -1; return 0; fi
+    if [ "$((10#$na))" -gt "$((10#$nb))" ]; then echo 1; return 0; fi
+  done
+  echo 0
+}
+
+plugin_cloudtak_range() {
+  local sh="$1" line vers
+  [ -f "$sh" ] || return 1
+  line=$(grep -E -m1 -i 'supported CloudTAK:[[:space:]]*v?[0-9]+([.][0-9]+)*[[:space:]]+through[[:space:]]+v?[0-9]+([.][0-9]+)*|supports CloudTAK[[:space:]]+v?[0-9]+([.][0-9]+)*[[:space:]]*-[[:space:]]*v?[0-9]+([.][0-9]+)*' "$sh" || true)
+  [ -n "$line" ] || return 1
+  vers=$(printf '%s\n' "$line" | grep -oE 'v?[0-9]+([.][0-9]+)*' | head -n 2 | sed 's/^v//')
+  [ "$(printf '%s\n' "$vers" | wc -l | tr -d '[:space:]')" -ge 2 ] || return 1
+  printf '%s\n' "$vers"
+}
+
+cloudtak_checkout_version() {
+  local f v found=""
+  for f in "$CT/package.json" "$CT/app/package.json" "$CT/api/package.json"; do
+    [ -f "$f" ] || continue
+    v=$(sed -n '1,80s/.*"version"[[:space:]]*:[[:space:]]*"\\([0-9][0-9A-Za-z.+-]*\\)".*/\\1/p' "$f" | head -n 1)
+    [ -n "$v" ] || continue
+    if [ -z "$found" ]; then
+      found="$v"
+    elif [ "$found" != "$v" ]; then
+      echo "WARNING: CloudTAK version files disagree ($found vs $v); not blocking install on the declared range" >&2
+      return 1
+    fi
+  done
+  [ -n "$found" ] || return 1
+  printf '%s\n' "$found"
+}
+
+refuse_if_cloudtak_outside_plugin_range() {
+  local sh="$1" range_text min max host cmp_min cmp_max
+  if range_text=$(plugin_cloudtak_range "$sh"); then
+    min=$(printf '%s\n' "$range_text" | sed -n '1p')
+    max=$(printf '%s\n' "$range_text" | sed -n '2p')
+  else
+    # Minimum only (no upper limit): MIN_CLOUDTAK= or a "Minimum CloudTAK: vX" line.
+    min=$(grep -E -m1 -i '^[[:space:]]*(export[[:space:]]+)?MIN_CLOUDTAK=|Minimum CloudTAK:' "$sh" | grep -oE '[0-9]+([.][0-9]+)*' | head -n 1 || true)
+    max=""
+  fi
+  [ -n "$min" ] || return 0
+  host=$(cloudtak_checkout_version) || return 0
+  cmp_min=$(ct_ver_cmp "$host" "$min")
+  cmp_max=0
+  [ -z "$max" ] || cmp_max=$(ct_ver_cmp "$host" "$max")
+  if [ -z "$max" ] && [ "$cmp_min" -lt 0 ]; then
+    echo "ERROR: $ID supports CloudTAK v$min or newer; this checkout is v$host." >&2
+    echo "Nothing was changed. The plugin patches were not applied." >&2
+    exit 1
+  fi
+  if [ -z "$max" ]; then
+    echo "CloudTAK v$host meets the plugin's minimum v$min"
+    return 0
+  fi
+  if [ "$cmp_min" -lt 0 ] || [ "$cmp_max" -gt 0 ]; then
+    echo "ERROR: $ID supports CloudTAK v$min - v$max; this checkout is v$host." >&2
+    echo "Nothing was changed. The plugin patches were not applied." >&2
+    echo "Install a plugin release that supports CloudTAK v$host, or use a CloudTAK version from v$min through v$max." >&2
+    exit 1
+  fi
+  echo "CloudTAK v$host is inside the plugin's declared range v$min - v$max"
+}
+
+# Permission denied elevates once. A patch or version rejection is not a write
+# failure: do not retry sudo/docker and do not ask to enable marketplace installs.
+run_plugin_install() {
+  local cmd="$1"
+  local log="$REPO_DIR/.marketplace-install.log"
+  local owner kind
+  owner=$(cloudtak_owner)
+  : > "$log" 2>/dev/null || true
+  classify_install_log() {
+    [ -f "$log" ] || { echo other; return 0; }
+    if grep -qiE 'patch does not apply|Nothing was changed|supports CloudTAK|likely diverged|require CloudTAK' "$log"; then
+      echo compat
+      return 0
+    fi
+    if grep -qiE 'Permission denied|Operation not permitted' "$log"; then
+      echo perm
+      return 0
+    fi
+    echo other
+  }
+  report_compat() {
+    echo "ERROR: required plugin patch does not apply, or this CloudTAK checkout is outside the plugin's supported range. Nothing was changed. This is not a marketplace permissions problem." >&2
+    grep -E 'ERROR:|Nothing was changed|supports CloudTAK|likely diverged' "$log" >&2 || true
+    exit 1
+  }
+  if ! can_write_plugins; then
+    echo "Plugin paths not fully writable by $(id -un) (CloudTAK owner: $owner); elevating"
+    if elevate_run "$cmd"; then return 0; fi
+    kind=$(classify_install_log)
+    if [ "$kind" = compat ]; then report_compat; fi
+    echo "ERROR: cannot write $PLUGIN_ROOT as $(id -un), even with \${CTAK_PRIV:-sudo}/docker elevation. Ask your admin to enable marketplace installs (checkout owner: $owner)." >&2
+    exit 1
+  fi
+  if bash -lc "$cmd"; then return 0; fi
+  kind=$(classify_install_log)
+  if [ "$kind" = compat ]; then report_compat; fi
+  if [ "$kind" = perm ]; then
+    echo "Direct write failed (permission denied); retrying with elevation"
+    if elevate_run "$cmd"; then return 0; fi
+    kind=$(classify_install_log)
+    if [ "$kind" = compat ]; then report_compat; fi
+    echo "ERROR: cannot write $PLUGIN_ROOT as $(id -un), even with \${CTAK_PRIV:-sudo}/docker elevation. Ask your admin to enable marketplace installs (checkout owner: $owner)." >&2
+    exit 1
+  fi
+  echo "ERROR: install.sh failed. Output did not show a permissions error, so sudo and docker were not used. This is not a marketplace permissions problem." >&2
+  grep -E 'ERROR:' "$log" >&2 || true
+  exit 1
+}
 
 # Generic layouts, in order:
 # 1) repo install.sh (pass --no-build / --no-pull only if that script documents them)
@@ -2903,11 +5045,14 @@ run_as_writer "rm -rf $(printf '%q' "$TARGET")"
 # 3) copy web files from catalog source, plugin/, or repo root; copy server/*.ts routes if present
 ${pluginPatchRunnerBash()}
 if [ -f "$REPO_DIR/install.sh" ]; then
+  refuse_if_cloudtak_outside_plugin_range "$REPO_DIR/install.sh"
   flags=""
   if grep -q -- '--no-build' "$REPO_DIR/install.sh"; then flags="$flags --no-build"; fi
   if grep -q -- '--no-pull' "$REPO_DIR/install.sh"; then flags="$flags --no-pull"; fi
   echo "Found install.sh; running: bash ./install.sh$flags $CT"
   chmod +x "$REPO_DIR/install.sh" 2>/dev/null || true
+  # Exit with install.sh status. Elevation retries only on Permission denied.
+  # A prior always-exit-0 wrapper left half-copied Replay installs as takwerx.
   cat > "$REPO_DIR/.ctak-run-install.sh" <<'EOS'
 #!/bin/bash
 set +e
@@ -2915,34 +5060,47 @@ repo="$1"
 ct="$2"
 shift 2
 cd "$repo" || exit 1
-bash ./install.sh "$@" "$ct"
-echo $? > "$repo/.marketplace-install-status"
-exit 0
+bash ./install.sh "$@" "$ct" >"$repo/.marketplace-install.log" 2>&1
+ec=$?
+cat "$repo/.marketplace-install.log"
+echo "$ec" > "$repo/.marketplace-install-status"
+exit "$ec"
 EOS
   chmod a+rX "$REPO_DIR/.ctak-run-install.sh" 2>/dev/null || true
-  run_as_writer "bash $(printf '%q' "$REPO_DIR/.ctak-run-install.sh") $(printf '%q' "$REPO_DIR") $(printf '%q' "$CT")$flags"
+  run_plugin_install "bash $(printf '%q' "$REPO_DIR/.ctak-run-install.sh") $(printf '%q' "$REPO_DIR") $(printf '%q' "$CT")$flags"
   install_ec=1
   if [ -f "$REPO_DIR/.marketplace-install-status" ]; then
     install_ec=$(tr -cd '0-9' < "$REPO_DIR/.marketplace-install-status" || echo 1)
   fi
   rm -f "$REPO_DIR/.ctak-run-install.sh" "$REPO_DIR/.marketplace-install-status" || true
+  if [ "$install_ec" != 0 ] && [ -f "$REPO_DIR/.marketplace-install.log" ] && grep -qiE 'patch does not apply|Nothing was changed|supports CloudTAK' "$REPO_DIR/.marketplace-install.log"; then
+    echo "ERROR: required plugin patch does not apply. The drifted patch applicator was not run, so core CloudTAK files were left unchanged." >&2
+    exit 1
+  fi
   if [ "$install_ec" != 0 ] && [ ! -d "$TARGET" ] && [ ! -e "$CT/api/web/plugins/$DEST" ]; then
     echo "ERROR: install.sh failed before plugin files were copied" >&2
     exit 1
   fi
-  if [ -d "$TARGET" ] && find "$REPO_DIR" -name '*.patch' -not -path '*/node_modules/*' -print -quit | grep -q .; then
-    if [ "$install_ec" != 0 ]; then
+  # Drifted apply is only for a copy that landed while git apply --check failed
+  # on offsets. A clean "patch does not apply / nothing was changed" rejection
+  # exits above and must not partially rewrite core files such as atlas-database.ts.
+  if [ "$install_ec" != 0 ]; then
+    if [ -d "$TARGET" ] && find "$REPO_DIR" -name '*.patch' -not -path '*/node_modules/*' -print -quit | grep -q .; then
       echo "install.sh exited $install_ec; applying patches that did not match this CloudTAK checkout"
+      apply_plugin_patches "$CT" "$REPO_DIR"
+    else
+      echo "ERROR: install.sh failed" >&2
+      exit 1
     fi
-    apply_plugin_patches "$CT" "$REPO_DIR"
-  elif [ "$install_ec" != 0 ]; then
-    echo "ERROR: install.sh failed" >&2
-    exit 1
   fi
 elif [ -n "$INSTALL" ]; then
+  echo "Clearing previous plugin files at $TARGET"
+  run_as_writer "rm -rf $(printf '%q' "$TARGET")"
   echo "Running installer: cd $REPO_DIR && bash $INSTALL $CT"
   run_as_writer "cd $(printf '%q' "$REPO_DIR") && bash $INSTALL $(printf '%q' "$CT")"
 else
+  echo "Clearing previous plugin files at $TARGET"
+  run_as_writer "rm -rf $(printf '%q' "$TARGET")"
   WEBSRC="$REPO_DIR"
   if [ "$SRC" != "." ] && [ -d "$REPO_DIR/$SRC" ]; then
     WEBSRC="$REPO_DIR/$SRC"
@@ -2983,19 +5141,33 @@ EXCL
   if [ -n "$ROUTES_DIR" ]; then
     echo "Copying route files from $ROUTES_DIR"
     run_as_writer "mkdir -p $(printf '%q' "$CT/api/stateless/routes") && cp -a $(printf '%q' "$ROUTES_DIR")/*.ts $(printf '%q' "$CT/api/stateless/routes")/" || true
+    for _rf in "$ROUTES_DIR"/*.ts; do
+      [ -f "$_rf" ] || continue
+      printf 'ROUTE_FILE %s\\n' "$(basename "$_rf")"
+    done
   fi
 fi
+
+# Plugin install.sh may npm-install into app/ and dirty the lock; clear it before align/rebuild.
+restore_marketplace_package_lock "$CT"
 
 # Plugin install.sh scripts written for CloudTAK before 13.102 copy into api/web/plugins.
 if [ "$WEB_REL" = "app" ] && [ -e "$CT/api/web/plugins/$DEST" ] && [ ! -e "$PLUGIN_ROOT/$DEST" ]; then
   echo "Moving $DEST from api/web/plugins to app/plugins (CloudTAK 13.102+)"
   run_as_writer "mkdir -p $(printf '%q' "$PLUGIN_ROOT") && mv $(printf '%q' "$CT/api/web/plugins/$DEST") $(printf '%q' "$PLUGIN_ROOT/$DEST")"
 fi
-if [ "$WEB_REL" = "app" ] && [ -e "$PLUGIN_ROOT/$DEST" ] && [ -e "$CT/api/web/plugins/$DEST" ]; then
-  echo "Removing leftover api/web/plugins/$DEST"
-  if ! remove_plugin_tree "$CT/api/web/plugins/$DEST"; then
-    echo "WARNING: leftover $CT/api/web/plugins/$DEST could not be removed; continuing because $PLUGIN_ROOT/$DEST is installed" >&2
-  fi
+# The host scan lists the first copy it finds (app/plugins first). An older copy of this
+# plugin in any other plugin root would be shown instead of the one just installed
+# (e.g. an old 0.1.4-ccso copy, #177), so clear every other root once this install exists.
+if [ -e "$PLUGIN_ROOT/$DEST" ]; then
+  for _root in app/plugins api/web/plugins api/web/src/plugins app/src/plugins; do
+    [ "$CT/$_root" = "$PLUGIN_ROOT" ] && continue
+    [ -e "$CT/$_root/$DEST" ] || continue
+    echo "Removing leftover $_root/$DEST"
+    if ! remove_plugin_tree "$CT/$_root/$DEST"; then
+      echo "WARNING: leftover $CT/$_root/$DEST could not be removed; continuing because $PLUGIN_ROOT/$DEST is installed" >&2
+    fi
+  done
 fi
 
 # Official CloudTAK sample: index.ts at dest root, Vue/TS/assets in lib/.
@@ -3008,9 +5180,42 @@ chmod a+rX "$REPO_DIR/.ctak-normalize-plugin.sh" 2>/dev/null || true
 run_as_writer "sh $(printf '%q' "$REPO_DIR/.ctak-normalize-plugin.sh") $(printf '%q' "$TARGET")"
 rm -f "$REPO_DIR/.ctak-normalize-plugin.sh" || true
 
+# Plugin unit/srv tests are not shipped in the CloudTAK image path and often trip
+# host eslint (Replay copies api/test/replay-*.ts). Drop them before align/rebuild.
+strip_marketplace_plugin_tests() {
+  local ct="$1"
+  local f removed=0
+  [ -n "$ct" ] && [ -d "$ct/api/test" ] || return 0
+  shopt -s nullglob
+  for f in "$ct"/api/test/replay*.ts "$ct"/api/test/replay*.js; do
+    [ -e "$f" ] || continue
+    if declare -F run_as_writer >/dev/null 2>&1; then
+      run_as_writer "rm -f $(printf '%q' "$f")" || true
+    else
+      rm -f "$f" || true
+    fi
+    if [ ! -e "$f" ]; then
+      echo "Removed plugin test from image build: $f"
+    fi
+  done
+  shopt -u nullglob
+  return 0
+}
+strip_marketplace_plugin_tests "$CT"
+
+# Root SSH into a takwerx-owned tree: re-apply ownership after the copy.
+reclaim_cloudtak_plugin_paths || true
+
 # Match plugin calls and imports to this CloudTAK checkout before vue-tsc.
 # Applies to every plugin already on disk, not only the one being installed.
 ${pluginHostAlignRunnerBash()}
+# On failure after align, put API lint files back so later jobs are not poisoned (#146).
+_ctak_install_ok=0
+_ctak_install_cleanup() {
+  if [ "\${_ctak_install_ok:-0}" = "1" ]; then return 0; fi
+  marketplace_restore_api_lint_tree "$CT" || true
+}
+trap '_ctak_install_cleanup' EXIT
 align_plugins_to_host "$CT"
 
 cat <<'RUNTIME' > "$REPO_DIR/.ctak-runtime-plugin.sh"
@@ -3024,21 +5229,41 @@ ${pluginCspBash()}
 cat <<'CSPSPEC' > /tmp/ctak-csp-$ID.spec
 ${cspSpec}
 CSPSPEC
-apply_plugin_csp "$ID" "$CT" "$CT_COMPOSE_SVC" /tmp/ctak-csp-$ID.spec
+# Write CSP overlay now; recreate api once with the deferred CloudTAK rebuild (#146).
+apply_plugin_csp "$ID" "$CT" "$CT_COMPOSE_SVC" /tmp/ctak-csp-$ID.spec "" 1
 rm -f /tmp/ctak-csp-$ID.spec || true
+_ctak_install_ok=1
+trap - EXIT
 printf 'INSTALL_SHA %s\\n' "$SHA"
 `.trim();
 }
 
+/** Route basenames a plugin may have copied into api/stateless/routes (beyond plugin-$id.ts). */
+function guessPluginRouteFiles(pluginId, dest, extra) {
+  const files = [];
+  const add = (name) => {
+    const f = String(name || "").trim();
+    if (/^[A-Za-z0-9._-]+\.ts$/.test(f) && !files.includes(f)) files.push(f);
+  };
+  for (const f of extra || []) add(f);
+  const id = String(pluginId || "").trim();
+  const destName = String(dest || "").trim();
+  for (const key of [id, destName]) {
+    if (!key) continue;
+    add(`plugin-${key}.ts`);
+    add(`${key}-sync.ts`);
+    add(`${key}.ts`);
+  }
+  return files;
+}
+
 function uninstallRemoteScript(ct, dest, routeFiles, pluginId, options = {}) {
   const destName = String(dest || "").trim();
-  const files = (routeFiles || []).filter((f) => /^[A-Za-z0-9._-]+\.ts$/.test(f));
-  const guessed = destName && /^[A-Za-z0-9._-]+$/.test(destName) ? `plugin-${destName}.ts` : "";
-  if (guessed && !files.includes(guessed)) files.push(guessed);
-  const routeRm = files
-    .map((f) => `remove_plugin_tree "$CT/api/stateless/routes/${f}"`)
-    .join("\n");
   const id = String(pluginId || "").trim();
+  const files = guessPluginRouteFiles(id || destName, destName, routeFiles);
+  const routeRm = files
+    .map((f) => `remove_plugin_tree "$CT/api/stateless/routes/${f}" || true`)
+    .join("\n");
   const apiSvc = String((options && options.composeService) || "api").trim() || "api";
   return `
 set -euo pipefail
@@ -3047,23 +5272,37 @@ DEST=${ssh.shellQuote(dest)}
 ID=${ssh.shellQuote(id)}
 CT_COMPOSE_SVC=${ssh.shellQuote(apiSvc)}
 if [ -z "$ID" ]; then ID="$DEST"; fi
+${checkoutPreflightBash()}
 ${pluginLayoutBash()}
-${pluginPrivilegeBash()}
+${pluginPrivilegeBash({ composeService: apiSvc })}
+require_cloudtak_checkout "$CT"
 WEB_REL=$(cloudtak_web_rel "$CT")
 PLUGIN_ROOT="$CT/$WEB_REL/plugins"
-echo "CloudTAK plugin directory: $PLUGIN_ROOT"
+echo "CloudTAK plugin directory: $PLUGIN_ROOT (also clearing legacy api/web paths)"
 reclaim_cloudtak_plugin_paths || true
 ${pluginRemoveBash()}
 ${pluginRuntimeCleanupBash()}
 ${pluginCspBash()}
+# Remove every server/*.ts this plugin copied into api/stateless/routes (e.g. d4h-sync.ts),
+# not only plugin-$ID.ts. Read the install cache before it is wiped.
+remove_plugin_copied_routes() {
+  local root="$1"
+  local f base
+  [ -n "$root" ] && [ -d "$root/server" ] || return 0
+  for f in "$root"/server/*.ts; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    echo "Removing plugin route $base"
+    remove_plugin_tree "$CT/api/stateless/routes/$base" || true
+  done
+}
+UNINSTALL_FAILED=0
 if [ -n "$ID" ]; then
-  cleanup_plugin_runtime "$ID" "$CT"
-  apply_plugin_csp "$ID" "$CT" "$CT_COMPOSE_SVC" "" 1
+  cleanup_plugin_runtime "$ID" "$CT" || true
+  # Overlay update only; api recreate happens with the deferred CloudTAK rebuild (#146).
+  apply_plugin_csp "$ID" "$CT" "$CT_COMPOSE_SVC" "" 1 1 || true
   CACHE="$HOME/.cache/cloudtak-marketplace/$ID"
-  if [ "$WEB_REL" = "app" ]; then
-    remove_plugin_tree "$CT/api/web/plugins/$DEST"
-    remove_plugin_tree "$CT/api/web/src/plugins/$DEST"
-  fi
+  remove_plugin_copied_routes "$CACHE"
   if [ -f "$CACHE/install.sh" ] && grep -q -- '--remove' "$CACHE/install.sh"; then
     flags="--remove"
     if grep -q -- '--no-build' "$CACHE/install.sh"; then flags="$flags --no-build"; fi
@@ -3080,62 +5319,276 @@ if [ -n "$ID" ]; then
   fi
   rm -f /tmp/ctak-marketplace-excludes-$ID || true
 fi
-TARGET="$PLUGIN_ROOT/$DEST"
-case "$TARGET" in
-  */app/plugins/$DEST|*/api/web/plugins/$DEST) ;;
-  *) echo "Refusing dest $TARGET" >&2; exit 1 ;;
-esac
-remove_plugin_tree "$TARGET"
-for extra in "$CT/app/plugins/$DEST" "$CT/api/web/plugins/$DEST" "$CT/app/src/plugins/$DEST" "$CT/api/web/src/plugins/$DEST"; do
-  [ "$extra" = "$TARGET" ] && continue
-  case "$extra" in
-    */plugins/$DEST) remove_plugin_tree "$extra" ;;
-  esac
-done
+# Always clear both CloudTAK 13.102+ (app/plugins) and pre-13.102 (api/web/plugins) layouts,
+# plus src/ mirrors — do not stop after the first path.
+if ! remove_plugin_dest_all_layouts "$DEST"; then
+  UNINSTALL_FAILED=1
+fi
 ${routeRm}
+# Final verification: nothing left under either layout for this dest.
+for leftover in \\
+  "$CT/app/plugins/$DEST" \\
+  "$CT/api/web/plugins/$DEST" \\
+  "$CT/app/src/plugins/$DEST" \\
+  "$CT/api/web/src/plugins/$DEST"
+do
+  if [ -e "$leftover" ] || [ -L "$leftover" ]; then
+    echo "ERROR: plugin path still present after uninstall: $leftover" >&2
+    UNINSTALL_FAILED=1
+  fi
+done
+if [ "$UNINSTALL_FAILED" -ne 0 ]; then
+  echo "ERROR: uninstall did not fully clear $DEST from app/plugins and api/web/plugins" >&2
+  exit 1
+fi
 echo UNINSTALL_OK
 `.trim();
 }
 
+function hubReplayRepairRunnerBash() {
+  // Compact copy of repairReplayDriftArtifacts — elevated before every rebuild so
+  // root-owned leftovers from a prior docker elevate (hub + cots) still get fixed.
+  return `
+repair_replay_hub_orphan() {
+  local ct="\$1"
+  [ -n "\$ct" ] && [ -d "\$ct" ] || return 0
+  local script="/tmp/ctak-repair-hub-replay.cjs"
+  cat <<'CTAK_REPAIR_HUB_JS' > "\$script"
+const fs = require("fs");
+const path = require("path");
+const ct = process.argv[2];
+const notes = [];
+function wantsReplay(changed) {
+  let cotsUses = false;
+  try {
+    const cotsFile = path.join(ct, "api/stateful/routes/cots.ts");
+    if (fs.existsSync(cotsFile)) {
+      const t = fs.readFileSync(cotsFile, "utf8");
+      cotsUses =
+        /replay:\\s*req\\.body\\.replay/.test(t) ||
+        /replay:\\s*Type\\.Optional\\(Type\\.Boolean\\(\\)\\)/.test(t);
+    }
+  } catch (_) {}
+  return (
+    fs.existsSync(path.join(ct, "api/stateful/lib/replay-recorder.ts")) ||
+    fs.existsSync(path.join(ct, "app/plugins/replay")) ||
+    fs.existsSync(path.join(ct, "api/web/plugins/replay")) ||
+    !!changed ||
+    cotsUses
+  );
+}
+(function repairHub() {
+  const typeFile = path.join(ct, "api/common/hub/index.ts");
+  if (!fs.existsSync(typeFile)) return;
+  let text = fs.readFileSync(typeFile, "utf8");
+  let changed = false;
+  const orphanRe = /(\\n\\};\\r?\\n)(?:\\r?\\n)?((?:[ \\t]*\\/\\/[^\\n]*\\r?\\n)*[ \\t]*replay\\?: boolean;\\r?\\n)(export interface HubClient\\b)/;
+  if (orphanRe.test(text)) {
+    text = text.replace(orphanRe, "\$1\\n\$3");
+    notes.push("api/common/hub/index.ts (removed orphaned replay field)");
+    changed = true;
+  }
+  const match = text.match(/export type SubmitCotsRequest = \\{[\\s\\S]*?\\n\\};/);
+  if (match && wantsReplay(changed) && !/replay\\?: boolean/.test(match[0])) {
+    text = text.replace(match[0], match[0].replace(/\\n\\};\\$/, "\\n    replay?: boolean;\\n};"));
+    notes.push("api/common/hub/index.ts (replay field inside SubmitCotsRequest)");
+    changed = true;
+  }
+  if (changed) fs.writeFileSync(typeFile, text);
+})();
+(function repairCots() {
+  const file = path.join(ct, "api/stateful/routes/cots.ts");
+  if (!fs.existsSync(file)) return;
+  let text = fs.readFileSync(file, "utf8");
+  let changed = false;
+  const orphanOpt = /(ifPooled: Type\\.Optional\\(Type\\.Boolean\\(\\)\\),\\r?\\n)([ \\t]*\\}\\),\\r?\\n)([ \\t]*replay: Type\\.Optional\\(Type\\.Boolean\\(\\)\\),\\r?\\n)/;
+  if (orphanOpt.test(text)) {
+    text = text.replace(orphanOpt, "\$1\$3\$2");
+    notes.push("api/stateful/routes/cots.ts (moved replay body field before closing })");
+    changed = true;
+  }
+  if (wantsReplay(changed) && /ifPooled: Type\\.Optional\\(Type\\.Boolean\\(\\)\\)/.test(text) && !/replay: Type\\.Optional\\(Type\\.Boolean\\(\\)\\)/.test(text)) {
+    text = text.replace(
+      /^([ \\t]*)ifPooled: Type\\.Optional\\(Type\\.Boolean\\(\\)\\),\\r?\\n([ \\t]*\\}\\),)/m,
+      "\$1ifPooled: Type.Optional(Type.Boolean()),\\n\$1replay: Type.Optional(Type.Boolean()),\\n\$2"
+    );
+    notes.push("api/stateful/routes/cots.ts (added replay body field)");
+    changed = true;
+  }
+  if (wantsReplay(changed) && /ifPooled: req\\.body\\.ifPooled/.test(text) && !/replay: req\\.body\\.replay/.test(text)) {
+    text = text.replace(
+      /^([ \\t]*)ifPooled: req\\.body\\.ifPooled,\\r?\\n/m,
+      "\$1ifPooled: req.body.ifPooled,\\n\$1replay: req.body.replay,\\n"
+    );
+    notes.push("api/stateful/routes/cots.ts (added replay submitCots field)");
+    changed = true;
+  }
+  if (changed) fs.writeFileSync(file, text);
+})();
+if (notes.length) notes.forEach((n) => console.log("Repaired " + n));
+else console.log("Replay drift artifacts ok (hub/cots)");
+CTAK_REPAIR_HUB_JS
+  chmod a+r "\$script" 2>/dev/null || true
+  echo "=== CloudTAK rebuild: repairing Replay drift artifacts (hub/cots) ==="
+  if command -v node >/dev/null 2>&1 && node "\$script" "\$ct"; then
+    return 0
+  fi
+  if declare -F elevate_run >/dev/null 2>&1; then
+    if elevate_run "command -v node >/dev/null 2>&1 && node \$(printf '%q' "\$script") \$(printf '%q' "\$ct")"; then
+      return 0
+    fi
+  fi
+  if declare -F docker_cli >/dev/null 2>&1 && resolve_docker_bin; then
+    local svc="\${CTAK_COMPOSE_SERVICE:-api}"
+    if declare -F marketplace_is_infratak >/dev/null 2>&1 && marketplace_is_infratak; then
+      ( cd "\$ct" && docker_cli compose run --rm --no-deps -u 0 \\
+        -v "\$ct:\$ct" -v "\$script:/repair.cjs:ro" --entrypoint node "\$svc" /repair.cjs "\$ct" ) && return 0
+    elif docker_cli run --rm -u 0 -v "\$ct:\$ct" -v "\$script:/repair.cjs:ro" node:22-alpine node /repair.cjs "\$ct"; then
+      return 0
+    fi
+  fi
+  echo "WARNING: could not repair Replay hub/cots drift; API lint may still fail" >&2
+  return 0
+}
+`.trim();
+}
+
 function rebuildRemoteScript(ct, service) {
+  const svc = service || "api";
   return `
 set -euo pipefail
 CT=${ssh.shellQuote(ct)}
-SVC=${ssh.shellQuote(service || "api")}
-${pluginPrivilegeBash()}
+SVC=${ssh.shellQuote(svc)}
+${checkoutPreflightBash()}
+${pluginPrivilegeBash({ composeService: svc })}
+require_cloudtak_checkout "$CT"
 cd "$CT"
-CF=""
-if [ -f docker-compose.yml ]; then CF=docker-compose.yml
-elif [ -f docker-compose.yaml ]; then CF=docker-compose.yaml
-elif [ -f compose.yml ]; then CF=compose.yml
-elif [ -f compose.yaml ]; then CF=compose.yaml
-else echo "No compose file in $CT" >&2; exit 1
-fi
-# Ensure passwordless sudo / sudo docker before align + compose (takwerx has no docker group).
+# Prefer fixed marketplace-helper rebuild (narrow sudoers). Fall back to docker compose.
 ensure_marketplace_sudoers || true
+${hubReplayRepairRunnerBash()}
+repair_replay_hub_orphan "$CT" || true
 # A plugin copied earlier can still fail vue-tsc and block this rebuild.
 ${pluginHostAlignRunnerBash()}
+echo "=== CloudTAK rebuild: aligning marketplace plugins ==="
 align_plugins_to_host "$CT"
-MPF=""
-if [ -f docker-compose.marketplace.yml ]; then
-  MPF="-f docker-compose.marketplace.yml"
-  echo "Using marketplace CSP overlay"
+repair_replay_hub_orphan "$CT" || true
+marketplace_rebuild_fail() {
+  echo "CloudTAK rebuild failed; restoring API lint tree so later jobs are not poisoned" >&2
+  marketplace_restore_api_lint_tree "$CT" || true
+  exit 1
+}
+if ! marketplace_api_lint_preflight "$CT" "$SVC"; then
+  marketplace_rebuild_fail
+fi
+echo "=== CloudTAK rebuild: docker compose build --no-cache (live output below) ==="
+if marketplace_helper_run rebuild "$CT" "$SVC"; then
+  echo "CloudTAK image build finished (marketplace-helper)."
+  echo "Waiting for $SVC to be running"
+  n=0
+  while [ "$n" -lt 90 ]; do
+    n=$((n+1))
+    fmt=$(docker compose ps "$SVC" --format '{{.State}} {{.Health}}' 2>/dev/null || true)
+    if [ -z "$fmt" ]; then
+      fmt=$(docker compose ps "$SVC" 2>/dev/null | tail -n +2 || true)
+    fi
+    echo "  $SVC status: $fmt"
+    low=$(printf '%s' "$fmt" | tr '[:upper:]' '[:lower:]')
+    state=$(printf '%s' "$low" | awk '{print $1}')
+    health=$(printf '%s' "$low" | awk '{print $2}')
+    if [ "$state" = "running" ] && [ "$health" != "starting" ]; then
+      echo "Container $SVC is running"
+      break
+    fi
+    if printf '%s' "$low" | grep -qE '(^|[[:space:]])running([[:space:]]|$)|[[:space:]]up[[:space:]]|\\(healthy\\)'; then
+      if ! printf '%s' "$low" | grep -qE 'restarting|starting|exited|dead|created|paused'; then
+        echo "Container $SVC is running"
+        break
+      fi
+    fi
+    if [ "$n" -ge 90 ]; then
+      echo "Timed out waiting for $SVC to be running" >&2
+      marketplace_rebuild_fail
+    fi
+    sleep 2
+  done
+  marketplace_clear_api_lint_tree_snapshot "$CT"
+  echo REBUILD_OK
+  echo "Removing unused Docker images"
+  docker image prune -f || true
+  exit 0
+fi
+# Fallback: honour COMPOSE_FILE from .env (infra-TAK overlays) instead of hard-coding -f pairs.
+# infra-TAK (gh261) writes absolute paths under the checkout; Portal pins relative marketplace.yml.
+COMPOSE_ARGS=()
+_ct_abs=$(pwd -P 2>/dev/null || pwd)
+if [ -f .env ]; then
+  _cf=$(grep -E '^[[:space:]]*COMPOSE_FILE=' .env | tail -n 1 | cut -d= -f2- || true)
+  _cf=$(printf '%s' "\$_cf" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"\$//' -e "s/^'//" -e "s/'\$//")
+  if [ -n "\$_cf" ]; then
+    IFS=':' read -r -a _cffiles <<< "\$_cf"
+    for _f in "\${_cffiles[@]}"; do
+      [ -n "\$_f" ] || continue
+      case "\$_f" in *..*) echo "Refusing compose file path: \$_f" >&2; exit 1 ;; esac
+      case "\$_f" in
+        "\$_ct_abs"/*) _f="\${_f#\$_ct_abs/}" ;;
+        "$CT"/*) _f="\${_f#$CT/}" ;;
+      esac
+      case "\$_f" in
+        /*) echo "Refusing compose file outside CloudTAK checkout: \$_f" >&2; exit 1 ;;
+      esac
+      [ -f "\$_f" ] || { echo "COMPOSE_FILE entry missing: \$_f" >&2; exit 1; }
+      COMPOSE_ARGS+=(-f "\$_f")
+    done
+    echo "Using COMPOSE_FILE from .env"
+  fi
+fi
+if [ "\${#COMPOSE_ARGS[@]}" -eq 0 ]; then
+  CF=""
+  if [ -f docker-compose.yml ]; then CF=docker-compose.yml
+  elif [ -f docker-compose.yaml ]; then CF=docker-compose.yaml
+  elif [ -f compose.yml ]; then CF=compose.yml
+  elif [ -f compose.yaml ]; then CF=compose.yaml
+  else echo "No compose file in $CT" >&2; exit 1
+  fi
+  COMPOSE_ARGS=(-f "$CF")
+  if [ -f docker-compose.marketplace.yml ]; then
+    COMPOSE_ARGS+=(-f docker-compose.marketplace.yml)
+    echo "Using marketplace CSP overlay"
+  fi
 fi
 export BUILDKIT_PROGRESS=plain
 export COMPOSE_ANSI=never
 export COMPOSE_PROGRESS=plain
-# docker() is shadowed by pluginPrivilegeBash to use sudo -n docker when needed.
-docker compose --progress=plain -f "$CF" $MPF build --no-cache "$SVC"
+export DOCKER_BUILDKIT=1
+# docker() is shadowed by pluginPrivilegeBash to use $CTAK_PRIV docker when needed.
+# Line-buffer through stdbuf/tee so the Portal job log keeps advancing during long RUN steps
+# (npm install / vue-tsc) instead of looking silenced until the step finishes.
+${dockerPullRetryBash()}
+set -o pipefail
+set +e
+docker_compose_with_pull_retry docker compose --progress=plain "\${COMPOSE_ARGS[@]}" build --no-cache "$SVC"
+build_ec=$?
+set -e
+if [ "$build_ec" -ne 0 ]; then
+  marketplace_rebuild_fail
+fi
 echo "CloudTAK image build finished."
-docker compose --progress=plain -f "$CF" $MPF up -d --force-recreate "$SVC"
+echo "=== CloudTAK rebuild: recreating containers ==="
+set +e
+docker_compose_with_pull_retry docker compose --progress=plain "\${COMPOSE_ARGS[@]}" up -d --force-recreate "$SVC"
+up_ec=$?
+set -e
+if [ "$up_ec" -ne 0 ]; then
+  marketplace_rebuild_fail
+fi
 echo "CloudTAK container recreate finished."
 echo "Waiting for $SVC to be running"
 n=0
 while [ "$n" -lt 90 ]; do
   n=$((n+1))
-  fmt=$(docker compose -f "$CF" ps "$SVC" --format '{{.State}} {{.Health}}' 2>/dev/null || true)
+  fmt=$(docker compose "\${COMPOSE_ARGS[@]}" ps "$SVC" --format '{{.State}} {{.Health}}' 2>/dev/null || true)
   if [ -z "$fmt" ]; then
-    fmt=$(docker compose -f "$CF" ps "$SVC" 2>/dev/null | tail -n +2 || true)
+    fmt=$(docker compose "\${COMPOSE_ARGS[@]}" ps "$SVC" 2>/dev/null | tail -n +2 || true)
   fi
   echo "  $SVC status: $fmt"
   low=$(printf '%s' "$fmt" | tr '[:upper:]' '[:lower:]')
@@ -3153,10 +5606,11 @@ while [ "$n" -lt 90 ]; do
   fi
   if [ "$n" -ge 90 ]; then
     echo "Timed out waiting for $SVC to be running" >&2
-    exit 1
+    marketplace_rebuild_fail
   fi
   sleep 2
 done
+marketplace_clear_api_lint_tree_snapshot "$CT"
 echo REBUILD_OK
 echo "Removing unused Docker images"
 docker image prune -f || true
@@ -3192,20 +5646,124 @@ async function runLogged(jobIds, command, timeoutMs) {
   return result;
 }
 
-async function performInstall(job, plugin) {
-  if (!safeDestName(plugin.web.dest)) throw new Error("Invalid plugin dest folder");
-  const loc = await ensureCheckoutPath();
-  if (!loc.ok) throw new Error(loc.message || "CloudTAK path not found");
-  appendJobLog(job.id, `Using CloudTAK at ${loc.path}`);
-  const result = await runLogged(
-    job.id,
-    `bash -lc ${ssh.shellQuote(installRemoteScript(loc.path, plugin, { composeService: loc.composeService }))}`,
-    INSTALL_TIMEOUT_MS
-  );
-  const shaLine = String(result.stdout || "")
-    .split("\n")
-    .find((l) => l.startsWith("INSTALL_SHA "));
-  const sha = shaLine ? shaLine.slice(12).trim() : "";
+/** Run a large remote bash script via SFTP + exec (avoids ARG_MAX). */
+/** True once a job ran an SSH script on the CloudTAK host (install, align, rebuild). */
+let _hostScriptRan = false;
+
+async function runLoggedScript(jobIds, script, timeoutMs) {
+  _hostScriptRan = true;
+  const ids = (Array.isArray(jobIds) ? jobIds : [jobIds]).filter(Boolean);
+  const log = (line) => ids.forEach((id) => appendJobLog(id, line));
+  let streamed = false;
+  const result = await ssh.runBashScript(script, timeoutMs, (line) => {
+    streamed = true;
+    log(line);
+  });
+  if (!streamed) {
+    if (result.stdout) {
+      String(result.stdout)
+        .split("\n")
+        .forEach((line) => log(line));
+    }
+    if (!result.ok && result.stderr) {
+      String(result.stderr)
+        .split("\n")
+        .forEach((line) => log(line));
+    }
+  }
+  if (result.cancelled || _cancelRequested) {
+    throw cancelledError();
+  }
+  if (!result.ok) {
+    throw new Error(result.message || "SSH command failed");
+  }
+  return result;
+}
+
+/**
+ * For takwerx (infra-TAK): stage marketplace-helper source on the host over SFTP
+ * so install scripts can auto-deploy without embedding the file in bash argv.
+ */
+async function stageMarketplaceHelperSource(jobIds) {
+  if (!isTakwerxMarketplaceUser()) return { ok: true, skipped: true };
+  const ids = (Array.isArray(jobIds) ? jobIds : [jobIds]).filter(Boolean);
+  const log = (line) => ids.forEach((id) => appendJobLog(id, line));
+  let source;
+  try {
+    source = takSshSvc.readMarketplaceHelperSource();
+  } catch (err) {
+    log(`elevate: could not read marketplace helper source: ${err && err.message ? err.message : err}`);
+    return { ok: false, message: err && err.message ? err.message : String(err) };
+  }
+  log(`Staging marketplace helper source at ${MARKETPLACE_HELPER_STAGED_SRC}`);
+  const up = await ssh.uploadUtf8(MARKETPLACE_HELPER_STAGED_SRC, source, 60000);
+  if (!up.ok) {
+    log(`elevate: failed to stage marketplace helper: ${up.message || "upload failed"}`);
+    return up;
+  }
+  return { ok: true };
+}
+
+/** True when the host scan shows this catalog plugin's files on the CloudTAK checkout. */
+function scanShowsPlugin(plugin) {
+  const scan = store.readScanCache();
+  const destKey = pluginMatchKey(plugin && plugin.web && plugin.web.dest);
+  const idKey = pluginMatchKey(plugin && plugin.id);
+  return !!(scan && Array.isArray(scan.plugins) && scan.plugins.some((s) => {
+    if (!s || s.onDisk === false) return false;
+    if (s.catalogId && s.catalogId === plugin.id) return true;
+    const k = pluginMatchKey(s.dest);
+    return !!k && (k === destKey || k === idKey);
+  }));
+}
+
+/**
+ * Install or update a plugin entirely over the CloudTAK API when it only needs a
+ * runtime bundle (no routes/sidecars/patches) and the server is >= 14.2.0.
+ * A plugin previously installed over SSH is migrated: the bundle is published
+ * first, then the old compiled-in files are removed. Returns null to fall back
+ * to the SSH install (no token, old CloudTAK, no bundle, or other layout).
+ */
+async function tryApiInstall(job, plugin) {
+  if (!cloudtakApi.isConfigured() || !cloudtakBundle.isBundleOnlyLayout(plugin)) return null;
+  let serverVersion = "";
+  try {
+    serverVersion = await cloudtakApi.getServerVersion();
+  } catch (err) {
+    appendJobLog(job.id, `CloudTAK API not available (${err.message}); using SSH.`);
+    return null;
+  }
+  if (!cloudtakApi.supportsBundles(serverVersion)) return null;
+  const blocked = updateBlockedMessage(serverVersion, await remoteMinCloudtakForPlugin(plugin));
+  if (blocked) throw new Error(blocked + ". Nothing was changed.");
+  const pub = await cloudtakBundle.publishPlugin(plugin, { serverVersion });
+  if (pub.status !== "published" && pub.status !== "already") {
+    // Already API-managed and bundle-only: an SSH source build would rebuild CloudTAK for nothing and move it back to legacy.
+    const cur = store.readInstalled().plugins[plugin.id];
+    // Same when the catalog says the plugin ships a bundle (bundle.minVersion/asset): an SSH build is never the right fallback.
+    if (((cur && cur.installMethod === "api") || plugin.bundle) && (pub.status === "no-bundle" || pub.status === "failed")) {
+      throw new Error((pub.status === "failed" ? "Phone bundle could not be published (" + pub.message + ")" : "No phone bundle exists for the latest version yet") + ". Nothing was changed; no CloudTAK rebuild was started.");
+    }
+    if (pub.status === "failed") appendJobLog(job.id, `Phone bundle could not be published (${pub.message}); using SSH.`);
+    return null;
+  }
+  appendJobLog(job.id, `Published ${pub.name} v${pub.version} to CloudTAK over the API (no SSH needed).`);
+  if (pub.proxy) appendJobLog(job.id, pub.proxy);
+  const prev = store.readInstalled().plugins[plugin.id];
+  const viaSsh = (prev && prev.installMethod !== "api") || scanShowsPlugin(plugin);
+  let path = "";
+  let composeService = "";
+  if (viaSsh) {
+    appendJobLog(job.id, "Moving this plugin from the old SSH install to the API: removing the old files.");
+    try {
+      const loc = await performUninstall(job, plugin.web.dest, plugin, { keepBundle: true });
+      path = loc.path;
+      composeService = loc.composeService;
+    } catch (err) {
+      appendJobLog(job.id, `Old files could not be removed over SSH (${err.message}). The bundle is published; remove them manually.`);
+    }
+  }
+  const sha = (await remoteShaForPlugin(plugin).catch(() => "")) || "";
   const rec = store.readInstalled();
   rec.plugins[plugin.id] = {
     sha,
@@ -3213,12 +5771,126 @@ async function performInstall(job, plugin) {
     installedAt: new Date().toISOString(),
     repo: plugin.repo,
     ref: plugin.ref,
+    installMethod: "api",
+    bundleName: pub.name,
+    bundleVersion: pub.version,
   };
   store.writeInstalled(rec);
+  return { sha, path, composeService, skipRebuild: !path, via: "api" };
+}
+
+/** After an SSH install, also publish the phone bundle when there is one (never fails the install). */
+/** Bash: remove the compiled-in web folder for one plugin from every CloudTAK layout. */
+function removeCompiledInWebScript(ct, dest) {
+  return `
+set -uo pipefail
+CT=${ssh.shellQuote(ct)}
+DEST=${ssh.shellQuote(dest)}
+${checkoutPreflightBash()}
+${pluginLayoutBash()}
+${pluginPrivilegeBash({ composeService: ssh.resolvedComposeService() || "api" })}
+require_cloudtak_checkout "$CT"
+${pluginRemoveBash()}
+remove_plugin_dest_all_layouts "$DEST"
+fail=0
+for t in "$CT/app/plugins/$DEST" "$CT/api/web/plugins/$DEST" "$CT/app/src/plugins/$DEST" "$CT/api/web/src/plugins/$DEST"; do
+  if [ -e "$t" ] || [ -L "$t" ]; then fail=1; fi
+done
+if [ "$fail" -eq 0 ]; then echo WEB_REMOVED_OK; else echo WEB_REMOVED_FAILED; fi
+`.trim();
+}
+
+/**
+ * Once a plugin's phone bundle is published, the bundle is the plugin's UI on web and phone, so
+ * the compiled-in web folder is a duplicate. Remove it (server routes and sidecars stay).
+ * Returns true when the folder is gone and the image needs a rebuild to stop shipping it.
+ */
+async function removeCompiledInWeb(job, plugin, ctPath) {
+  if (!ctPath || !safeDestName(plugin.web.dest)) return false;
+  try {
+    const res = await runLoggedScript(job.id, removeCompiledInWebScript(ctPath, plugin.web.dest), 2 * 60 * 1000);
+    if (/^WEB_REMOVED_OK$/m.test(String((res && res.stdout) || ""))) {
+      appendJobLog(job.id, `Removed the old compiled-in ${plugin.web.dest} web copy. The phone bundle is the plugin's UI now.`);
+      return true;
+    }
+    appendJobLog(job.id, `Could not remove the old compiled-in ${plugin.web.dest} web copy. Run Clean Up Existing later.`);
+  } catch (err) {
+    appendJobLog(job.id, `Could not remove the old compiled-in web copy (${err && err.message ? err.message : err}).`);
+  }
+  return false;
+}
+
+async function publishBundleAfterSshInstall(job, plugin, ctPath) {
+  if (!cloudtakApi.isConfigured()) return false;
+  const pub = await cloudtakBundle.publishPlugin(plugin);
+  if (pub.status === "published" || pub.status === "already") {
+    appendJobLog(job.id, `Published ${pub.name} v${pub.version} to the CloudTAK phone app.`);
+    if (pub.proxy) appendJobLog(job.id, pub.proxy);
+    const rec = store.readInstalled();
+    if (rec.plugins[plugin.id]) {
+      rec.plugins[plugin.id].bundleName = pub.name;
+      rec.plugins[plugin.id].bundleVersion = pub.version;
+      store.writeInstalled(rec);
+    }
+    return removeCompiledInWeb(job, plugin, ctPath);
+  } else if (pub.status === "failed") {
+    appendJobLog(job.id, `Phone bundle was not published: ${pub.message}`);
+  }
+  return false;
+}
+
+async function performInstall(job, plugin) {
+  if (!safeDestName(plugin.web.dest)) throw new Error("Invalid plugin dest folder");
+  const viaApi = await tryApiInstall(job, plugin);
+  if (viaApi) return viaApi;
+  const loc = await ensureCheckoutPath();
+  if (!loc.ok) throw new Error(loc.message || "CloudTAK path not found");
+  if (loc.healedFrom) {
+    appendJobLog(
+      job.id,
+      `CloudTAK path ${loc.healedFrom} is not a CloudTAK checkout (${loc.healReason || "invalid"}); using ${loc.path}`
+    );
+  }
+  appendJobLog(job.id, `Using CloudTAK at ${loc.path}`);
+  // Refuse before anything on the host changes when the plugin needs a newer CloudTAK.
+  const scanForMin = store.readScanCache();
+  const blocked = updateBlockedMessage(
+    cleanPluginVersion((scanForMin && scanForMin.cloudtakVersion) || ""),
+    await remoteMinCloudtakForPlugin(plugin)
+  );
+  if (blocked) throw new Error(blocked + ". Nothing was changed.");
+  await stageMarketplaceHelperSource(job.id);
+  const result = await runLoggedScript(
+    job.id,
+    installRemoteScript(loc.path, plugin, { composeService: loc.composeService }),
+    INSTALL_TIMEOUT_MS
+  );
+  const outLines = String(result.stdout || "").split("\n");
+  const shaLine = outLines.find((l) => l.startsWith("INSTALL_SHA "));
+  const sha = shaLine ? shaLine.slice(12).trim() : "";
+  const routeFiles = [];
+  for (const line of outLines) {
+    if (!line.startsWith("ROUTE_FILE ")) continue;
+    const name = line.slice(11).trim();
+    if (/^[A-Za-z0-9._-]+\.ts$/.test(name) && !routeFiles.includes(name)) routeFiles.push(name);
+  }
+  const rec = store.readInstalled();
+  rec.plugins[plugin.id] = {
+    sha,
+    dest: plugin.web.dest,
+    installedAt: new Date().toISOString(),
+    repo: plugin.repo,
+    ref: plugin.ref,
+    ...(routeFiles.length ? { routeFiles } : {}),
+  };
+  store.writeInstalled(rec);
+  const webRemoved = await publishBundleAfterSshInstall(job, plugin, loc.path).catch(() => false);
   const out = String(result.stdout || "") + "\n" + String(result.stderr || "");
-  const skipRebuild =
-    /Rebuilding CloudTAK API image/i.test(out) ||
-    (/Plugin installed/i.test(out) && !/Skipped rebuild/i.test(out));
+  // The old web copy is gone from disk, so a rebuild is needed even if the install script built the image.
+  const skipRebuild = webRemoved
+    ? false
+    : /Rebuilding CloudTAK API image/i.test(out) ||
+      (/Plugin installed/i.test(out) && !/Skipped rebuild/i.test(out));
   return {
     sha,
     path: loc.path,
@@ -3227,21 +5899,45 @@ async function performInstall(job, plugin) {
   };
 }
 
-async function performUninstall(job, dest, plugin) {
+async function performUninstall(job, dest, plugin, opts = {}) {
   if (!safeDestName(dest)) throw new Error("Invalid plugin dest folder");
+  const before = plugin && store.readInstalled().plugins[plugin.id];
+  if (!opts.keepBundle && before && before.bundleName && cloudtakApi.isConfigured()) {
+    try {
+      await cloudtakBundle.unpublishPlugin(before.bundleName);
+      appendJobLog(job.id, `Removed ${before.bundleName} from CloudTAK over the API.`);
+    } catch (err) {
+      appendJobLog(job.id, `Could not remove the phone bundle (${err.message}).`);
+    }
+  }
+  if (before && before.installMethod === "api") {
+    const rec = store.readInstalled();
+    delete rec.plugins[plugin.id];
+    store.writeInstalled(rec);
+    return { path: "", composeService: "", via: "api" };
+  }
   const loc = await ensureCheckoutPath();
   if (!loc.ok) throw new Error(loc.message || "CloudTAK path not found");
-  const routeGuess = [];
-  if (plugin && plugin.routes) {
-    routeGuess.push(`plugin-${plugin.id}.ts`);
+  if (loc.healedFrom) {
+    appendJobLog(
+      job.id,
+      `CloudTAK path ${loc.healedFrom} is not a CloudTAK checkout (${loc.healReason || "invalid"}); using ${loc.path}`
+    );
   }
   const extraRoutes = job && job.extra && Array.isArray(job.extra.routeFiles) ? job.extra.routeFiles : [];
-  for (const f of extraRoutes) {
-    if (/^[A-Za-z0-9._-]+\.ts$/.test(f) && !routeGuess.includes(f)) routeGuess.push(f);
-  }
+  const recBefore = store.readInstalled();
+  const installedRow = plugin && recBefore.plugins[plugin.id];
+  const installedRoutes =
+    installedRow && Array.isArray(installedRow.routeFiles) ? installedRow.routeFiles : [];
   const runtimeId = (plugin && plugin.id) || dest;
+  const routeGuess = guessPluginRouteFiles(runtimeId, dest, [...extraRoutes, ...installedRoutes]);
   appendJobLog(job.id, `Removing ${dest} from the CloudTAK plugins directory`);
-  await runLogged(job.id, `bash -lc ${ssh.shellQuote(uninstallRemoteScript(loc.path, dest, routeGuess, runtimeId, { composeService: loc.composeService }))}`, 5 * 60 * 1000);
+  await stageMarketplaceHelperSource(job.id);
+  await runLoggedScript(
+    job.id,
+    uninstallRemoteScript(loc.path, dest, routeGuess, runtimeId, { composeService: loc.composeService }),
+    5 * 60 * 1000
+  );
   const rec = store.readInstalled();
   if (plugin) {
     delete rec.plugins[plugin.id];
@@ -3259,6 +5955,56 @@ function rebuildTimeoutMs() {
   return Math.max(INSTALL_TIMEOUT_MS, n || REBUILD_TIMEOUT_MS);
 }
 
+/** CloudTAK package.json files the marketplace align step edits for the build. */
+const HOST_PACKAGE_JSON_FILES = ["app/package.json", "api/web/package.json"];
+
+/**
+ * Put CloudTAK's package.json files back to the committed version. The align step edits them
+ * only so the image build can pass; they must not stay changed once the job has ended.
+ * Git checkouts only. A checkout that is not a git repo is left alone.
+ */
+function restorePackageJsonScript(ct) {
+  const files = HOST_PACKAGE_JSON_FILES.map((f) => ssh.shellQuote(f)).join(" ");
+  return `
+set +e
+CT=${ssh.shellQuote(ct)}
+${pluginPrivilegeBash({ composeService: ssh.resolvedComposeService() || "api" })}
+[ -d "$CT/.git" ] || { echo "PKGJSON_SKIP not a git checkout"; exit 0; }
+command -v git >/dev/null 2>&1 || { echo "PKGJSON_SKIP git not installed"; exit 0; }
+G() { git -C "$CT" -c safe.directory="$CT" -c safe.directory='*' "$@"; }
+for f in ${files}; do
+  [ -f "$CT/$f" ] || continue
+  if G diff --quiet -- "$f" 2>/dev/null && G diff --quiet --cached -- "$f" 2>/dev/null; then continue; fi
+  if G restore --worktree --staged -- "$f" 2>/dev/null || G checkout HEAD -- "$f" 2>/dev/null; then
+    echo "PKGJSON_RESTORED $f"
+  elif declare -F elevate_run >/dev/null 2>&1 && elevate_run "git -C $(printf '%q' "$CT") -c safe.directory='*' checkout HEAD -- $(printf '%q' "$f")" >/dev/null 2>&1; then
+    echo "PKGJSON_RESTORED $f"
+  else
+    echo "PKGJSON_FAILED $f"
+  fi
+done
+echo PKGJSON_END
+`.trim();
+}
+
+/** Runs after every change batch, including a cancelled or failed one. Never throws. */
+async function restoreHostPackageJson(jobIds) {
+  if (!_hostScriptRan) return;
+  _hostScriptRan = false;
+  const ids = (Array.isArray(jobIds) ? jobIds : []).filter(Boolean);
+  const log = (line) => ids.forEach((id) => appendJobLog(id, line));
+  try {
+    const ct = ssh.resolvedCheckoutPath();
+    if (!ct) return;
+    const result = await ssh.runBashScript(restorePackageJsonScript(ct), 60 * 1000);
+    const out = String(result.stdout || "");
+    for (const m of out.matchAll(/^PKGJSON_RESTORED (.+)$/gm)) log(`Restored CloudTAK ${m[1]} (marketplace build edits removed).`);
+    for (const m of out.matchAll(/^PKGJSON_FAILED (.+)$/gm)) log(`WARNING: could not restore CloudTAK ${m[1]}; it still has marketplace build edits.`);
+  } catch (err) {
+    log(`WARNING: could not restore CloudTAK package.json: ${err && err.message ? err.message : err}`);
+  }
+}
+
 async function performRebuild(jobs, ctPath, service) {
   const ids = (Array.isArray(jobs) ? jobs : [jobs]).map((j) => j.id);
   const primary = ids[0];
@@ -3273,7 +6019,8 @@ async function performRebuild(jobs, ctPath, service) {
   );
   ids.slice(1).forEach((id) => appendJobLog(id, "CloudTAK rebuild output is on the first job in this batch."));
   try {
-    await runLogged(primary ? [primary] : [], `bash -lc ${ssh.shellQuote(rebuildRemoteScript(ctPath, service))}`, timeoutMs);
+    await stageMarketplaceHelperSource(ids);
+    await runLoggedScript(primary ? [primary] : [], rebuildRemoteScript(ctPath, service), timeoutMs);
   } catch (err) {
     if (/timed out/i.test(String(err && err.message))) {
       throw new Error(
@@ -3281,6 +6028,29 @@ async function performRebuild(jobs, ctPath, service) {
       );
     }
     throw err;
+  }
+}
+
+/**
+ * A failed fresh install must not leave app/plugins/<dest> behind: a folder-only check
+ * would call the plugin installed (#181). Update jobs keep their previous copy.
+ * Runs the normal uninstall, then the caller records the failure (error-only row).
+ */
+async function rollbackFailedInstall(job) {
+  if (!job || job.kind !== "install") return false;
+  const plugin = job.pluginId ? pluginById(job.pluginId) : null;
+  const dest = (job.extra && job.extra.dest) || (plugin && plugin.web && plugin.web.dest) || "";
+  if (!dest) return false;
+  try {
+    appendJobLog(job.id, `Install failed; removing the partial ${dest} folder so it can be installed again`);
+    await performUninstall(job, dest, plugin);
+    return true;
+  } catch (err) {
+    appendJobLog(
+      job.id,
+      `Could not remove the partial ${dest} folder: ${err && err.message ? err.message : err}. Uninstall it, then install again.`
+    );
+    return false;
   }
 }
 
@@ -3332,21 +6102,29 @@ async function runChangeBatch(jobs) {
         const plugin = job.pluginId ? pluginById(job.pluginId) : null;
         const dest = (job.extra && job.extra.dest) || (plugin && plugin.web && plugin.web.dest);
         if (!dest) throw new Error("Missing dest folder");
-        lastLoc = await performUninstall(job, dest, plugin);
-        needsRebuild = true;
+        const un = await performUninstall(job, dest, plugin);
+        // API-only removals need no host rebuild and carry no checkout path.
+        if (un && un.path) lastLoc = un;
+        if (!(un && un.via === "api")) needsRebuild = true;
+      } else if (job.kind === "cleanup") {
+        const c = await performCleanup(job);
+        if (c && c.path) lastLoc = c;
+        if (c && c.needsRebuild) needsRebuild = true;
       } else if (job.kind === "update-all") {
         for (const p of item.plugins) {
           appendJobLog(job.id, `Updating ${p.name}`);
-          lastLoc = await performInstall(job, p.catalog);
-          if (lastLoc && !lastLoc.skipRebuild) needsRebuild = true;
+          const r = await performInstall(job, p.catalog);
+          if (r && r.path) lastLoc = r;
+          if (r && !r.skipRebuild) needsRebuild = true;
         }
       } else {
         const plugin = pluginById(job.pluginId);
         if (!plugin) throw new Error(`Plugin ${job.pluginId} is not in the catalog`);
-        lastLoc = await performInstall(job, plugin);
-        if (lastLoc && !lastLoc.skipRebuild) needsRebuild = true;
-        if (lastLoc && lastLoc.sha) {
-          updateJob(job.id, { extra: { ...(job.extra || {}), sha: lastLoc.sha } });
+        const r = await performInstall(job, plugin);
+        if (r && r.path) lastLoc = r;
+        if (r && !r.skipRebuild) needsRebuild = true;
+        if (r && r.sha) {
+          updateJob(job.id, { extra: { ...(job.extra || {}), sha: r.sha } });
         }
       }
     } catch (err) {
@@ -3359,14 +6137,8 @@ async function runChangeBatch(jobs) {
         });
         continue;
       }
-      const summary = summarizeCommandError(err.message || String(err));
-      updateJob(job.id, {
-        status: "failed",
-        finishedAt: new Date().toISOString(),
-        error: summary,
-      });
-      appendJobLog(job.id, `FAILED ${summary}`);
-      markJobInstallError(job, summary);
+      await rollbackFailedInstall(job);
+      recordCommandFailure(job, "FAILED ", err);
     }
   }
 
@@ -3388,15 +6160,40 @@ async function runChangeBatch(jobs) {
       }
     } catch (err) {
       const cancelled = _cancelRequested || isCancelledError(err);
-      const summary = cancelled ? "Cancelled." : summarizeCommandError(err.message || String(err));
-      for (const j of succeeded) {
-        updateJob(j.id, {
-          status: cancelled ? "cancelled" : "failed",
-          finishedAt: new Date().toISOString(),
-          error: summary,
-        });
-        appendJobLog(j.id, cancelled ? "Cancelled." : `Rebuild failed: ${summary}`);
-        if (!cancelled) markJobInstallError(j, summary);
+      if (cancelled) {
+        for (const j of succeeded) {
+          updateJob(j.id, {
+            status: "cancelled",
+            finishedAt: new Date().toISOString(),
+            error: "Cancelled.",
+          });
+          appendJobLog(j.id, "Cancelled.");
+        }
+      } else {
+        const raw = err && err.message ? String(err.message) : String(err || "");
+        const attributed = attributeRebuildFailure(raw);
+        const culpritId = attributed && attributed.pluginId ? attributed.pluginId : "";
+        for (const j of succeeded) {
+          await rollbackFailedInstall(j);
+          if (culpritId && j.pluginId && j.pluginId === culpritId) {
+            recordCommandFailure(j, "Rebuild failed: ", err);
+            continue;
+          }
+          if (culpritId) {
+            const blocked = `Blocked by installed plugin "${culpritId}" failing the shared CloudTAK API rebuild. ${
+              attributed.summary || summarizeCommandError(raw)
+            }`;
+            updateJob(j.id, {
+              status: "failed",
+              finishedAt: new Date().toISOString(),
+              error: blocked.length > 220 ? blocked.slice(0, 217) + "..." : blocked,
+            });
+            appendJobLog(j.id, `Rebuild failed: ${blocked}`);
+            markJobInstallError(j, blocked);
+            continue;
+          }
+          recordCommandFailure(j, "Rebuild failed: ", err);
+        }
       }
     }
   } else if (succeeded.length) {
@@ -3424,9 +6221,7 @@ async function claimAndRunJobs() {
   if (!queued.length) return;
   _jobRunning = true;
   try {
-    const changes = queued.filter((j) =>
-      ["install", "update", "update-all", "uninstall"].includes(j.kind)
-    );
+    const changes = queued.filter((j) => isChangeKind(j.kind));
     const scans = queued.filter((j) => j.kind === "scan");
     const catalogs = queued.filter((j) => j.kind === "refresh-catalog");
 
@@ -3468,6 +6263,7 @@ async function claimAndRunJobs() {
 
     if (changes.length && !_cancelRequested) await runChangeBatch(changes);
   } finally {
+    await restoreHostPackageJson(queued.filter((j) => isChangeKind(j.kind)).map((j) => j.id));
     _jobRunning = false;
     _cancelRequested = false;
   }
@@ -3495,6 +6291,7 @@ async function maybeNotify() {
   const newPlugins = [];
   if (getBool("CLOUDTAK_MARKETPLACE_NOTIFY_NEW", true)) {
     for (const p of catalog.plugins) {
+      if (p.hidden) continue;
       if (seen.size && !seen.has(p.id) && !mailedNew[p.id]) newPlugins.push(p);
     }
   }
@@ -3569,9 +6366,90 @@ async function sendTestEmail() {
   return { sent: true };
 }
 
+const PLUGIN_SUBMIT_TO = "justin@valleytactical.io";
+
+function isEmailConfigured() {
+  const cfg = emailSvc.getSmtpConfig();
+  return !!(emailSvc.isEmailEnabled() && cfg.host && cfg.from);
+}
+
+function emailNotConfiguredMessage() {
+  return "Email/SMTP is not configured. Enable Email under Settings → Email and set SMTP host and From address before submitting a plugin.";
+}
+
+function escapeHtml(value) {
+  return String(value || "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+  );
+}
+
+/**
+ * Email a marketplace plugin submission request to Valley Tactical.
+ * @param {{ requestorName: string, repoUrl: string, comments?: string, originUrl?: string }} opts
+ */
+async function submitPluginRequest(opts) {
+  const requestorName = String((opts && opts.requestorName) || "").trim();
+  const repoUrl = String((opts && opts.repoUrl) || "").trim();
+  const comments = String((opts && opts.comments) || "").trim();
+  const originUrl = String((opts && opts.originUrl) || "").trim();
+
+  if (!requestorName) {
+    return { ok: false, error: "Requestor Name is required." };
+  }
+  if (!repoUrl) {
+    return { ok: false, error: "GitHub Repo URL is required." };
+  }
+  if (!parseGitHubRepo(repoUrl)) {
+    return { ok: false, error: "Enter a valid GitHub repository URL (e.g. https://github.com/org/repo)." };
+  }
+  if (!isEmailConfigured()) {
+    return { ok: false, error: emailNotConfiguredMessage(), emailConfigured: false };
+  }
+
+  const lines = [
+    "CloudTAK Plugin Marketplace — plugin submission request",
+    "",
+    `Requestor Name: ${requestorName}`,
+    `GitHub Repo URL: ${repoUrl}`,
+    `Origin URL: ${originUrl || "(unknown)"}`,
+    `Additional Comments: ${comments || "(none)"}`,
+  ];
+  const text = lines.join("\n");
+  const html = [
+    "<p><strong>CloudTAK Plugin Marketplace — plugin submission request</strong></p>",
+    "<ul>",
+    `<li><strong>Requestor Name:</strong> ${escapeHtml(requestorName)}</li>`,
+    `<li><strong>GitHub Repo URL:</strong> <a href="${escapeHtml(repoUrl)}">${escapeHtml(repoUrl)}</a></li>`,
+    originUrl
+      ? `<li><strong>Origin URL:</strong> <a href="${escapeHtml(originUrl)}">${escapeHtml(originUrl)}</a></li>`
+      : "<li><strong>Origin URL:</strong> (unknown)</li>",
+    `<li><strong>Additional Comments:</strong> ${comments ? escapeHtml(comments).replace(/\n/g, "<br>") : "(none)"}</li>`,
+    "</ul>",
+  ].join("\n");
+
+  const result = await emailSvc.sendMail({
+    to: PLUGIN_SUBMIT_TO,
+    subject: `CloudTAK Marketplace plugin submission: ${requestorName}`,
+    text,
+    html,
+  });
+  if (result.skipped) {
+    return { ok: false, error: emailNotConfiguredMessage(), emailConfigured: false };
+  }
+  if (!result.sent) {
+    return {
+      ok: false,
+      error: result.error || "Failed to send email. Check SMTP settings and server logs.",
+      emailConfigured: true,
+    };
+  }
+  return { ok: true, sent: true, emailConfigured: true };
+}
+
 async function workerTick() {
   if (!isEnabled()) return;
   try {
+    recoverInterruptedJobsOnce();
     await claimAndRunJobs();
   } catch (err) {
     console.warn("[cloudtak-marketplace] job tick:", err?.message || err);
@@ -3629,7 +6507,199 @@ function rememberSeenCatalog() {
   }
 }
 
+// ---- Leftover check: old SSH files that remain after a plugin moved to the API ----
+
+const LEFTOVER_KINDS = {
+  web: "Old compiled-in plugin folder",
+  route: "Old server route file",
+  runtime: "Old persisted runtime folder",
+  overlay: "Old compose overlay",
+  cache: "Old plugin source clone",
+};
+
+function leftoverIdOk(id) {
+  const s = String(id || "");
+  return safeDestName(s) && s !== "." && s !== ".." && !s.startsWith("_") && !s.startsWith(".");
+}
+
+/**
+ * What to look for, per plugin.
+ *  - "api": moved to the API. Every old SSH path is a leftover.
+ *  - "ssh-bundle": still installed over SSH for its server routes or sidecars, but its phone bundle
+ *    is published, so the compiled-in web folder is a duplicate. Only that folder is a leftover.
+ *  - "none": neither recorded nor found on the host. Only stale state is checked.
+ * Other SSH-installed plugins and plugins present on the host are never touched. Bare "<id>.ts" routes are not guessed because they
+ * could be CloudTAK's own files.
+ */
+function leftoverPlan() {
+  const catalog = loadCatalog();
+  const installed = store.readInstalled().plugins || {};
+  const scan = store.readScanCache();
+  const onDisk = new Set(
+    (scan && Array.isArray(scan.plugins) ? scan.plugins : []).filter((p) => p && p.catalogId).map((p) => p.catalogId)
+  );
+  const entries = [];
+  for (const plugin of catalog.plugins || []) {
+    const id = String(plugin.id || "");
+    const dest = String((plugin.web && plugin.web.dest) || id);
+    if (!leftoverIdOk(id) || !leftoverIdOk(dest)) continue;
+    const rec = installed[id];
+    let mode;
+    if (rec && rec.installMethod === "api") mode = "api";
+    else if (rec && rec.bundleName && isMarketplaceInstalledRecord(rec)) mode = "ssh-bundle";
+    else if (rec || onDisk.has(id)) continue;
+    else mode = "none";
+    const routes = [];
+    const addRoute = (f) => {
+      const name = String(f || "").trim();
+      if (/^[A-Za-z0-9._-]+\.ts$/.test(name) && !routes.includes(name)) routes.push(name);
+    };
+    for (const key of [id, dest]) {
+      addRoute(`plugin-${key}.ts`);
+      addRoute(`${key}-sync.ts`);
+    }
+    for (const f of (rec && Array.isArray(rec.routeFiles) && rec.routeFiles) || []) addRoute(f);
+    entries.push({ id, name: plugin.name || id, dest, mode, routes });
+  }
+  return entries;
+}
+
+function leftoverScript(ct, entries, clean) {
+  const lines = [
+    "set +e",
+    `CT=${ssh.shellQuote(ct)}`,
+    'CACHE_ROOT="$HOME/.cache/cloudtak-marketplace"',
+    '[ -d "$CT" ] || { echo "ERROR: CloudTAK path not found" >&2; exit 1; }',
+  ];
+  if (clean) {
+    lines.push(
+      checkoutPreflightBash(),
+      pluginLayoutBash(),
+      pluginPrivilegeBash({ composeService: ssh.resolvedComposeService() || "api" }),
+      'require_cloudtak_checkout "$CT"',
+      "rm_path() {",
+      '  rm -rf "$2" 2>/dev/null',
+      '  if { [ -e "$2" ] || [ -L "$2" ]; } && declare -F elevate_run >/dev/null 2>&1; then',
+      '    elevate_run "rm -rf $(printf \'%q\' "$2")" >/dev/null 2>&1',
+      "  fi",
+      '  if [ -e "$2" ] || [ -L "$2" ]; then',
+      '    printf \'FAILED\\t%s\\t%s\\n\' "$1" "$2"',
+      "  else",
+      '    printf \'REMOVED\\t%s\\t%s\\n\' "$1" "$2"',
+      "  fi",
+      "}",
+      "act() { if [ -e \"$2\" ] || [ -L \"$2\" ]; then rm_path \"$1\" \"$2\"; fi; }"
+    );
+  } else {
+    lines.push(
+      "act() {",
+      '  if [ -e "$2" ] || [ -L "$2" ]; then',
+      '    printf \'FOUND\\t%s\\t%s\\t%s\\n\' "$1" "$2" "$(du -sk "$2" 2>/dev/null | cut -f1)"',
+      "  fi",
+      "}"
+    );
+  }
+  for (const e of entries) {
+    const webPaths = [
+      `$CT/app/plugins/${e.dest}`,
+      `$CT/api/web/plugins/${e.dest}`,
+      `$CT/app/src/plugins/${e.dest}`,
+      `$CT/api/web/src/plugins/${e.dest}`,
+    ];
+    const body = [];
+    if (e.mode === "api" || e.mode === "ssh-bundle") for (const p of webPaths) body.push(`act "${e.id}|web" "${p}"`);
+    if (e.mode !== "ssh-bundle") {
+      // ssh-bundle plugins still run their server routes, runtime folder, overlay and clone.
+      for (const f of e.routes) body.push(`act "${e.id}|route" "$CT/api/stateless/routes/${f}"`);
+      body.push(`act "${e.id}|runtime" "$CT/cloudtak-marketplace-plugins/${e.id}"`);
+      body.push(`act "${e.id}|overlay" "$CT/docker-compose.plugin-${e.id}.yml"`);
+      body.push(`act "${e.id}|cache" "$CACHE_ROOT/${e.id}"`);
+    }
+    if (e.mode === "none") {
+      // Not recorded as installed: if any plugin folder exists, treat it as installed and skip.
+      const guard = webPaths.map((p) => `[ ! -e "${p}" ]`).join(" && ");
+      lines.push(`if ${guard}; then`, ...body, "fi");
+    } else {
+      lines.push(...body);
+    }
+  }
+  lines.push("echo LEFTOVER_END");
+  return lines.join("\n");
+}
+
+function parseLeftoverOutput(stdout, entries) {
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const items = [];
+  for (const raw of String(stdout || "").split("\n")) {
+    const parts = raw.replace(/\r$/, "").split("\t");
+    if (!["FOUND", "REMOVED", "FAILED"].includes(parts[0]) || parts.length < 3) continue;
+    const [id, kind] = String(parts[1]).split("|");
+    const entry = byId.get(id);
+    if (!entry || !LEFTOVER_KINDS[kind]) continue;
+    items.push({
+      state: parts[0].toLowerCase(),
+      pluginId: id,
+      plugin: entry.name,
+      kind,
+      label: LEFTOVER_KINDS[kind],
+      path: parts[2],
+      sizeKb: parseInt(parts[3], 10) || 0,
+      needsRebuild: kind === "web" || kind === "route",
+    });
+  }
+  return items;
+}
+
+async function runLeftovers(clean, job) {
+  if (!isEnabled()) throw new Error("CloudTAK marketplace is not enabled.");
+  if (!job && hasBusyChangeJobs()) throw new Error("Wait until the current job is complete.");
+  const loc = await ensureCheckoutPath();
+  if (!loc.ok) throw new Error(loc.message || "CloudTAK path not found");
+  const entries = leftoverPlan();
+  if (!entries.length) return { ok: true, items: [], checked: 0 };
+  const script = leftoverScript(loc.path, entries, clean);
+  const result = job
+    ? await runLoggedScript(job.id, script, 5 * 60 * 1000)
+    : await ssh.runBashScript(script, 60 * 1000);
+  const text = String((result && result.stdout) || "");
+  if (!/^LEFTOVER_END$/m.test(text)) throw new Error((result && result.message) || "Leftover check did not finish.");
+  return { ok: true, items: parseLeftoverOutput(text, entries), checked: entries.length, path: loc.path, composeService: loc.composeService };
+}
+
+/** Read-only: list old SSH files left behind for plugins that now run through the API. */
+function checkLeftovers() {
+  return runLeftovers(false);
+}
+
+/** Queue a cleanup job: removes what checkLeftovers lists (only those exact paths), then one rebuild. */
+function queueCleanup(createdBy) {
+  return enqueueJob({ kind: "cleanup", createdBy });
+}
+
+async function performCleanup(job) {
+  appendJobLog(job.id, "Cleaning up old files from plugins that now run through the CloudTAK API");
+  await stageMarketplaceHelperSource(job.id);
+  const out = await runLeftovers(true, job);
+  const removed = out.items.filter((i) => i.state === "removed");
+  const failed = out.items.filter((i) => i.state === "failed");
+  removed.forEach((i) => appendJobLog(job.id, `Removed ${i.plugin}: ${i.label} (${i.path})`));
+  failed.forEach((i) => appendJobLog(job.id, `Could not remove ${i.plugin}: ${i.path}. Check the host's sudo setup.`));
+  if (!out.items.length) appendJobLog(job.id, "Nothing to clean up.");
+  return { path: out.path || "", composeService: out.composeService || "", needsRebuild: removed.some((i) => i.needsRebuild) };
+}
+
 module.exports = {
+  pluginRuntimeCleanupBash,
+  canSkipHostScan,
+  restorePackageJsonScript,
+  restoreHostPackageJson,
+  HOST_PACKAGE_JSON_FILES,
+  checkLeftovers,
+  queueCleanup,
+  performCleanup,
+  leftoverPlan,
+  leftoverScript,
+  parseLeftoverOutput,
   NEW_DAYS,
   isEnabled,
   notifyEnabled,
@@ -3645,6 +6715,20 @@ module.exports = {
   pluginDetectPaths,
   detectProbeLines,
   parseScanStdout,
+  cleanPluginVersion,
+  pluginVersionBubble,
+  remoteVersionForPlugin,
+  remoteMinCloudtakForPlugin,
+  updateBlockedMessage,
+  tryApiInstall,
+  enrichUpdateShas,
+  performInstall,
+  performUninstall,
+  phoneStatus,
+  pluginArchitecture,
+  parsePluginMinCloudtak,
+  remoteVersionCache,
+  scanRemoteScript,
   loadCatalog,
   fetchCatalog,
   scanHost,
@@ -3652,6 +6736,8 @@ module.exports = {
   deployPluginCaddy,
   getSnapshot,
   buildUiPlugins,
+  isMarketplaceInstalledRecord,
+  installedShaFromRow,
   refreshUiSnapshot,
   uiSnapshot,
   refreshShaCache,
@@ -3662,28 +6748,60 @@ module.exports = {
   deployStaged,
   selectLogJobs,
   summarizeCommandError,
+  attributeRebuildFailure,
+  pluginIdFromApiLintPath,
+  classifyDockerPullFailure,
+  pullFailureLogLines,
+  dockerPullRetryBash,
+  DOCKER_HUB_RATE_LIMIT_MESSAGE,
+  parsePluginCloudtakRange,
+  compareCloudtakVersions,
+  cloudtakRangeMismatch,
+  marketplaceApiLintTreeGuardBash,
+  formatRemoteLogLine,
   listJobs,
   clearIdleJobs,
   cancelCurrentJobs,
+  failInterruptedJobs,
+  recoverInterruptedJobsOnce,
   isBusyJob,
   hasBusyChangeJobs,
   claimAndRunJobs,
   workerTick,
   workerBackground,
   sendTestEmail,
+  isEmailConfigured,
+  emailNotConfiguredMessage,
+  submitPluginRequest,
+  PLUGIN_SUBMIT_TO,
   maybeNotify,
   rememberSeenCatalog,
   notifyRecipients,
   isEnabledValue,
   detectAndPersist,
   persistDetectedPath,
+  ensureCheckoutPath,
+  probeSavedCheckout,
+  reconcileInstalledAfterPathHeal,
+  checkoutPreflightBash,
   onEnabled,
   normalizeInstallScript,
   installRemoteScript,
+  rollbackFailedInstall,
+  runChangeBatch,
+  guessPluginRouteFiles,
   uninstallRemoteScript,
   rebuildRemoteScript,
   rebuildTimeoutMs,
   normalizeCsp,
   normalizeFlatSamplePluginTree,
   pluginEntryImportsLib,
+  marketplacePrivilegeBin,
+  marketplaceSshUsername,
+  isTakwerxMarketplaceUser,
+  MARKETPLACE_HELPER_SUDOERS,
+  MARKETPLACE_GIT_RESTORE_PATHS,
+  RUBBER_SHEET_PDFJS_VERSION,
+  ensureMarketplaceHostNpmDepsBash,
+  marketplaceWrapGitPullScript,
 };

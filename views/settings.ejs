@@ -147,7 +147,7 @@
         <% } %>
         <% if (_settingsPerm("page.plugin_manager")) { %>
         <a href="/plugin-manager" class="settings-hub-card">
-          <span class="settings-hub-card-main"><span class="settings-hub-card-title">Plugin Manager</span></span>
+          <span class="settings-hub-card-main"><span class="settings-hub-card-title">ATAK Plugin Manager</span></span>
         </a>
         <% } %>
         <% if (_settingsPerm("page.access_control")) { %>
@@ -203,10 +203,6 @@
       </div>
     </section>
 
-    <%
-      const _marketplaceCardBetaOn = String((settings && settings.BETA_MODE) || "").trim().toLowerCase() === "true";
-    %>
-    <% if (_marketplaceCardBetaOn) { %>
     <section class="settings-hub-category" aria-labelledby="settingsCatModules">
       <h2 class="settings-hub-category-title" id="settingsCatModules">
         <svg class="settings-hub-category-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
@@ -218,7 +214,6 @@
         </div>
       </div>
     </section>
-    <% } %>
 
     </div>
   </div>
@@ -233,6 +228,7 @@
         "ALLOWED_CLIENT_TAK_AWARE",
         "ALLOWED_CLIENT_TAK_TRACKER",
         "ALLOWED_CLIENT_ATAK",
+        "ALLOWED_CLIENT_TAK_BEACON",
         "ALLOWED_CLIENT_LIVE_MAP",
         "ALLOWED_CLIENT_CLOUDTAK",
         "ALLOWED_CLIENT_DATA_PACKAGE",
@@ -249,7 +245,10 @@
         "REQUEST_ACCESS_ENABLED",
         "REQUEST_ACCESS_REQUIRE_ALL_AGENCY_DETAILS",
         "BETA_MODE",
+        "USER_PHONE_NUMBER_FIELD_ENABLED",
+        "SMS_CONSENT_ENABLED",
         "LIVE_MAP_ENABLED",
+        "AUTO_IMPORT_ICONSETS_ENABLED",
         "MOU_ENABLED",
         "MOU_SEND_EMAILS",
         "CLOUDTAK_MARKETPLACE_ENABLED",
@@ -362,9 +361,14 @@
       for (let i = 1; i <= 3; i++) {
         autoCreateGroupKeys.push(
           `AUTO_CREATE_AGENCY_GROUP_TITLE_${i}`,
+          `AUTO_CREATE_AGENCY_GROUP_BEHAVIOR_${i}`,
+          `AUTO_CREATE_AGENCY_GROUP_PRIVATE_${i}`,
           `AUTO_CREATE_COUNTY_GROUP_TITLE_${i}`,
+          `AUTO_CREATE_COUNTY_GROUP_BEHAVIOR_${i}`,
           `AUTO_CREATE_REGION_GROUP_TITLE_${i}`,
-          `AUTO_CREATE_STATE_GROUP_TITLE_${i}`
+          `AUTO_CREATE_REGION_GROUP_BEHAVIOR_${i}`,
+          `AUTO_CREATE_STATE_GROUP_TITLE_${i}`,
+          `AUTO_CREATE_STATE_GROUP_BEHAVIOR_${i}`
         );
       }
 
@@ -380,6 +384,9 @@
         "DASHBOARD_TAK_STATS_REFRESH_SECONDS",
 
         "TAK_URL",
+        "TAK_SERVER_MODE",
+        "TAK_DOCKER_CONTAINER",
+        "TAK_ENROLL_HOST",
         "TAK_API_P12_PATH",
         "TAK_API_P12_PASSPHRASE",
         "TAK_CA_PATH",
@@ -392,6 +399,7 @@
         "ALLOWED_CLIENT_TAK_AWARE",
         "ALLOWED_CLIENT_TAK_TRACKER",
         "ALLOWED_CLIENT_ATAK",
+        "ALLOWED_CLIENT_TAK_BEACON",
         "ALLOWED_CLIENT_LIVE_MAP",
         "ALLOWED_CLIENT_CLOUDTAK",
         "ALLOWED_CLIENT_DATA_PACKAGE",
@@ -448,8 +456,10 @@
         "REQUEST_ACCESS_ENABLED",
         "REQUEST_ACCESS_REQUIRE_ALL_AGENCY_DETAILS",
         "BETA_MODE",
+        "USER_PHONE_NUMBER_FIELD_ENABLED",
         "DEFAULT_THEME_MODE",
         "LIVE_MAP_ENABLED",
+        "AUTO_IMPORT_ICONSETS_ENABLED",
         "DEFAULT_MAP_SOURCE",
         "OPENADDRESSES_TOKEN",
         "PRIMARY_BUTTON_COLOR",
@@ -463,6 +473,7 @@
         "SMS_BREVO_API_KEY",
         "SMS_BREVO_SENDER",
         "SMS_TEST_TO",
+        "SMS_CONSENT_TEXT",
 
         ...bookmarkKeys,
         ...additionalAgencyTypeKeys,
@@ -680,6 +691,34 @@
           <div class="grid2">
             <% renderField("TAK_URL","TAK URL","Full Marti URL, e.g. https://tak.example.gov:8443/Marti."); %>
             <% renderField("TAK_CLIENT_CONNECTION_PORT","Client Connection Port","Port used by TAK clients for enrollment and TLS connections. Default: 8089.","8089"); %>
+            <%
+              const takServerModeIsDocker =
+                String((settings && settings.TAK_SERVER_MODE) || "").trim().toLowerCase() === "docker";
+            %>
+            <label class="settings-field">
+              <span class="settings-label">
+                <span>TAK Server type</span>
+                <% renderHelpTip("Standard: TAK Server is installed directly on the SSH host (/opt/tak). Docker: TAK Server runs in a container on the SSH host; the portal reaches its certificates, CoreConfig and restart through that container."); %>
+              </span>
+              <select id="takServerModeSelect" name="settings[TAK_SERVER_MODE]">
+                <option value="standard" <%= takServerModeIsDocker ? "" : "selected" %>>Standard server</option>
+                <option value="docker" <%= takServerModeIsDocker ? "selected" : "" %>>Docker server</option>
+              </select>
+            </label>
+            <div id="takDockerFields" style="display:<%= takServerModeIsDocker ? 'contents' : 'none' %>;">
+              <% renderField("TAK_DOCKER_CONTAINER","Docker container name","Name of the TAK Server container on the SSH host (docker ps). Default: takserver."); %>
+            </div>
+            <% renderField("TAK_ENROLL_HOST","External enrollment host","Hostname or IP that devices use to reach TAK Server (QR codes, iTAK/ATAK enrollment). Leave blank to use the host from TAK URL. Works in Standard or Docker mode (e.g. when TAK URL is an internal hostname)."); %>
+            <script>
+              (function () {
+                var sel = document.getElementById("takServerModeSelect");
+                var box = document.getElementById("takDockerFields");
+                if (!sel || !box) return;
+                sel.addEventListener("change", function () {
+                  box.style.display = sel.value === "docker" ? "contents" : "none";
+                });
+              })();
+            </script>
 
         <label class="settings-field">
           <span class="settings-label">
@@ -830,6 +869,16 @@
             />
           </div>
 
+          <label class="settings-field">
+            <span class="settings-label">Key Type</span>
+            <select id="sshKeyTypeSelect" class="input">
+              <option value="" selected>Keep Current Key (new RSA 4096 if none)</option>
+              <option value="rsa">RSA 4096 (Default)</option>
+              <option value="ecdsa-256">ECDSA P-256 (FIPS - ADVANCED USERS)</option>
+              <option value="ecdsa-384">ECDSA P-384 (FIPS - ADVANCED USERS)</option>
+              <option value="ecdsa-521">ECDSA P-521 (FIPS - ADVANCED USERS)</option>
+            </select>
+          </label>
           <div style="margin-top:.75rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;">
             <button type="button" class="btn" id="sshSetupBtn">Set Up SSH (Generate Key, Install on Server, Configure Sudo, and Test)</button>
             <button type="button" class="btn" id="sshTestOnlyBtn">Test SSH Connection</button>
@@ -940,6 +989,7 @@
         "user_created_password_set.html",
         "user_created_no_password.html",
         "user_reenabled.html",
+        "agency_username_changed.html",
         "groups_updated.html",
         "password_changed.html",
         "mutual_aid_created.html",
@@ -956,6 +1006,7 @@
         "user_created_password_set.html": "User Created (with Password)",
         "user_created_no_password.html": "User Created (without Password)",
         "user_reenabled.html": "User Re-Enabled (existing password)",
+        "agency_username_changed.html": "Agency Username Identifier Changed",
         "groups_updated.html": "Groups Updated",
         "password_changed.html": "Password Changed by Admin",
         "mutual_aid_created.html": "Mutual Aid",
@@ -1169,6 +1220,14 @@
             </div>
           </div>
 
+          <div style="margin-top:1rem;">
+            <% renderField("SMS_CONSENT_ENABLED","SMS Consent Notice","","false"); %>
+          </div>
+          <label class="settings-field" id="smsConsentTextField" style="margin-top:.5rem;max-width:100%;<%= String(settings.SMS_CONSENT_ENABLED || '').toLowerCase() === 'true' ? '' : 'display:none;' %>">
+            <span class="settings-label">Consent Notice Text</span>
+            <textarea name="settings[SMS_CONSENT_TEXT]" rows="4" maxlength="1000" style="width:100%;" placeholder="e.g. I agree to receive text messages from this agency. Message and data rates may apply. Reply STOP to opt out."><%= settings.SMS_CONSENT_TEXT || '' %></textarea>
+          </label>
+
           <label class="settings-field" style="margin-top:1rem;max-width:100%;">
             <span class="settings-label">SMS test recipient(s)</span>
             <input type="text" name="settings[SMS_TEST_TO]" value="<%= settings.SMS_TEST_TO || '' %>" placeholder="To number(s), comma-separated — used by Send test SMS" autocomplete="off" />
@@ -1205,6 +1264,16 @@
         }
         if (sel) sel.addEventListener("change", syncSmsPanels);
         syncSmsPanels();
+        var consentField = document.getElementById("smsConsentTextField");
+        var consentToggle = document.querySelector('input[name="settings[SMS_CONSENT_ENABLED]"]');
+        if (consentField && consentToggle) {
+          document.addEventListener("click", function (ev) {
+            if (!ev.target.closest || !ev.target.closest("[data-settings-bool-toggle]")) return;
+            setTimeout(function () {
+              consentField.style.display = consentToggle.value === "true" ? "" : "none";
+            }, 0);
+          });
+        }
         var brevoBtn = document.getElementById("smsBrevoDeliveryBtn");
         if (brevoBtn) {
           brevoBtn.addEventListener("click", function () {
@@ -2076,7 +2145,7 @@
               type="hidden"
               id="callsignFormatInput"
               name="settings[CALLSIGN_FORMAT_EXPRESSION]"
-              value="<%- (settings.CALLSIGN_FORMAT_EXPRESSION || '{{agencyAbbreviation}}-{{lastNameUpper}}-{{badgeNumber}}') %>"
+              value="<%= (settings.CALLSIGN_FORMAT_EXPRESSION || '{{agencyAbbreviation}}-{{lastNameUpper}}-{{badgeNumber}}') %>"
             />
 
 
@@ -2508,6 +2577,7 @@
             </label>
             <% renderField("USERNAME_PREFIX_LABEL","Username Descriptor Text","Displayed on Users, Pending User Requests, Request Access, and the user CSV import template. Default: Badge Number / Username","Badge Number / Username"); %>
             <% renderField("BETA_MODE","Enable Beta Features","Shows in-development features for global admins (e.g. Getting Started). Also selects the update channel: on tracks the latest main branch; off updates to the last GitHub Release (including rolling back if you were on main). Settings and other data in the Docker volume are kept. Data Package, Locate Persons, and Data Sync are available regardless of this setting."); %>
+            <% renderField("USER_PHONE_NUMBER_FIELD_ENABLED","User's Phone Number Field","When on, shows an optional phone number field on the Users create form and edit modal, the request access page, and the pending user request approve form (after radio callsign). Also includes a phone column in the user CSV import template. Stored on the Authentik user as attribute phone."); %>
           </div>
           <script>
             (function () {
@@ -2861,31 +2931,53 @@
               if (raw === "true" || raw === "false") return raw === "true";
               return !!defaultOn;
             }
-            function autoCreateTitles(prefix, defaultTitle) {
-              const titles = [];
+            function autoCreateBehavior(raw) {
+              const v = String(raw || "").trim().toLowerCase();
+              if (v === "read" || v === "write" || v === "both") return v;
+              return "both";
+            }
+            function autoCreatePrivate(raw) {
+              return String(raw || "").trim().toLowerCase() === "yes" ? "yes" : "no";
+            }
+            function autoCreateSlots(titlePrefix, defaultTitle, { includePrivate = false } = {}) {
+              const slots = [];
+              const behaviorPrefix = String(titlePrefix || "").replace(/_TITLE$/, "_BEHAVIOR");
+              const privatePrefix = String(titlePrefix || "").replace(/_TITLE$/, "_PRIVATE");
               for (let i = 1; i <= 3; i++) {
-                const t = String(settings[`${prefix}_${i}`] || "").trim();
-                if (t) titles.push(t);
+                const t = String(settings[`${titlePrefix}_${i}`] || "").trim();
+                if (!t) continue;
+                const slot = {
+                  title: t,
+                  behavior: autoCreateBehavior(settings[`${behaviorPrefix}_${i}`]),
+                };
+                if (includePrivate) {
+                  slot.private = autoCreatePrivate(settings[`${privatePrefix}_${i}`]);
+                }
+                slots.push(slot);
               }
-              if (!titles.length && defaultTitle) titles.push(defaultTitle);
-              return titles;
+              if (!slots.length && defaultTitle) {
+                const fallback = { title: defaultTitle, behavior: "both" };
+                if (includePrivate) fallback.private = "no";
+                slots.push(fallback);
+              }
+              return slots;
             }
             const autoCreateInitial = {
               agency: {
                 enabled: autoCreateEnabled("AUTO_CREATE_AGENCY_GROUPS_ENABLED", true),
-                titles: autoCreateTitles("AUTO_CREATE_AGENCY_GROUP_TITLE", "Main"),
+                titles: autoCreateSlots("AUTO_CREATE_AGENCY_GROUP_TITLE", "Main", { includePrivate: true }),
               },
               county: {
                 enabled: autoCreateEnabled("AUTO_CREATE_COUNTY_GROUPS_ENABLED", false),
-                titles: autoCreateTitles("AUTO_CREATE_COUNTY_GROUP_TITLE", "Interop"),
+                titles: autoCreateSlots("AUTO_CREATE_COUNTY_GROUP_TITLE", "Interop"),
               },
               region: {
                 enabled: autoCreateEnabled("AUTO_CREATE_REGION_GROUPS_ENABLED", false),
-                titles: autoCreateTitles("AUTO_CREATE_REGION_GROUP_TITLE", "Interop"),
+                titles: autoCreateSlots("AUTO_CREATE_REGION_GROUP_TITLE", "Interop"),
               },
               state: {
                 enabled: autoCreateEnabled("AUTO_CREATE_STATE_GROUPS_ENABLED", false),
-                titles: autoCreateTitles("AUTO_CREATE_STATE_GROUP_TITLE", "Interop"),
+                titles: autoCreateSlots("AUTO_CREATE_STATE_GROUP_TITLE", "Interop"),
               },
             };
           %>
@@ -2989,17 +3081,77 @@
                 });
               }
 
-              function createRow(section, value) {
+              function scheduleSave() {
+                notifyDataSyncGroupsChanged();
+                if (typeof window.scheduleSettingsAutoSave === 'function') {
+                  window.scheduleSettingsAutoSave();
+                }
+              }
+
+              function normalizeBehavior(v) {
+                var b = String(v || '').trim().toLowerCase();
+                if (b === 'read' || b === 'write' || b === 'both') return b;
+                return 'both';
+              }
+
+              function normalizePrivate(v) {
+                return String(v || '').trim().toLowerCase() === 'yes' ? 'yes' : 'no';
+              }
+
+              function makeBehaviorSelect(value) {
+                var sel = document.createElement('select');
+                sel.setAttribute('data-acg-behavior', '1');
+                sel.setAttribute('aria-label', 'Channel behavior');
+                [
+                  { value: 'both', label: 'BOTH - Send and Receive (default)' },
+                  { value: 'read', label: 'READ - Receive Only' },
+                  { value: 'write', label: 'WRITE - Send Only' }
+                ].forEach(function (opt) {
+                  var o = document.createElement('option');
+                  o.value = opt.value;
+                  o.textContent = opt.label;
+                  sel.appendChild(o);
+                });
+                sel.value = normalizeBehavior(value);
+                sel.addEventListener('change', scheduleSave);
+                return sel;
+              }
+
+              function makePrivateSelect(value) {
+                var sel = document.createElement('select');
+                sel.setAttribute('data-acg-private', '1');
+                sel.setAttribute('aria-label', 'Hide from agency admins');
+                [
+                  { value: 'no', label: 'Visible To Agency Admins' },
+                  { value: 'yes', label: 'Hidden From Agency Admins' }
+                ].forEach(function (opt) {
+                  var o = document.createElement('option');
+                  o.value = opt.value;
+                  o.textContent = opt.label;
+                  sel.appendChild(o);
+                });
+                sel.value = normalizePrivate(value);
+                sel.addEventListener('change', scheduleSave);
+                return sel;
+              }
+
+              function createRow(section, slot) {
+                var type = section.getAttribute('data-acg-type') || '';
                 var list = section.querySelector('[data-acg-titles]');
                 var row = document.createElement('div');
                 row.className = 'settings-auto-create-row';
                 row.setAttribute('data-acg-row', '1');
 
+                var conf = slot && typeof slot === 'object' ? slot : { title: slot || '' };
+
                 var input = document.createElement('input');
                 input.type = 'text';
                 input.placeholder = 'Group title';
-                input.value = value || '';
+                input.value = conf.title || '';
                 input.setAttribute('data-acg-title', '1');
+
+                var behaviorSel = makeBehaviorSelect(conf.behavior);
+                var privateSel = type === 'agency' ? makePrivateSelect(conf.private) : null;
 
                 var remove = document.createElement('button');
                 remove.type = 'button';
@@ -3008,24 +3160,18 @@
                 remove.setAttribute('aria-label', 'Remove title');
                 remove.textContent = 'Remove';
 
-                input.addEventListener('input', function () {
-                  notifyDataSyncGroupsChanged();
-                  if (typeof window.scheduleSettingsAutoSave === 'function') {
-                    window.scheduleSettingsAutoSave();
-                  }
-                });
+                input.addEventListener('input', scheduleSave);
                 remove.addEventListener('click', function () {
                   var rows = section.querySelectorAll('[data-acg-row]');
                   if (rows.length <= 1) return;
                   row.remove();
                   updateSectionUi(section);
-                  notifyDataSyncGroupsChanged();
-                  if (typeof window.scheduleSettingsAutoSave === 'function') {
-                    window.scheduleSettingsAutoSave();
-                  }
+                  scheduleSave();
                 });
 
                 row.appendChild(input);
+                row.appendChild(behaviorSel);
+                if (privateSel) row.appendChild(privateSel);
                 row.appendChild(remove);
                 list.appendChild(row);
                 updateSectionUi(section);
@@ -3045,10 +3191,20 @@
                   rows.forEach(function (row, idx) {
                     var t = String((row.querySelector('[data-acg-title]') || {}).value || '').trim();
                     if (!t) return;
-                    titles.push({ index: idx + 1, title: t });
+                    var entry = {
+                      index: idx + 1,
+                      title: t,
+                      behavior: normalizeBehavior((row.querySelector('[data-acg-behavior]') || {}).value)
+                    };
+                    if (type === 'agency') {
+                      entry.private = normalizePrivate((row.querySelector('[data-acg-private]') || {}).value);
+                    }
+                    titles.push(entry);
                   });
                   if (!titles.length && enabled) {
-                    titles.push({ index: 1, title: defaults[type] });
+                    var fallback = { index: 1, title: defaults[type], behavior: 'both' };
+                    if (type === 'agency') fallback.private = 'no';
+                    titles.push(fallback);
                   }
                   out[type] = { enabled: enabled, titles: titles };
                 });
@@ -3080,18 +3236,15 @@
 
                 var titles = Array.isArray(conf.titles) && conf.titles.length
                   ? conf.titles.slice(0, MAX)
-                  : [defaults[type]];
+                  : [{ title: defaults[type], behavior: 'both', private: 'no' }];
                 titles.forEach(function (t) { createRow(section, t); });
                 updateSectionUi(section);
 
                 section.querySelector('[data-acg-add]').addEventListener('click', function () {
                   var n = section.querySelectorAll('[data-acg-row]').length;
                   if (n >= MAX) return;
-                  createRow(section, '');
-                  notifyDataSyncGroupsChanged();
-                  if (typeof window.scheduleSettingsAutoSave === 'function') {
-                    window.scheduleSettingsAutoSave();
-                  }
+                  createRow(section, { title: '', behavior: 'both', private: 'no' });
+                  scheduleSave();
                 });
               }
 
@@ -3113,24 +3266,48 @@
                   hiddenHost.appendChild(en);
 
                   var rows = [].slice.call(section.querySelectorAll('[data-acg-row]'));
-                  var titles = rows
+                  var slots = rows
                     .map(function (row) {
-                      return String((row.querySelector('[data-acg-title]') || {}).value || '').trim();
+                      var title = String((row.querySelector('[data-acg-title]') || {}).value || '').trim();
+                      if (!title) return null;
+                      var slot = {
+                        title: title,
+                        behavior: normalizeBehavior((row.querySelector('[data-acg-behavior]') || {}).value)
+                      };
+                      if (type === 'agency') {
+                        slot.private = normalizePrivate((row.querySelector('[data-acg-private]') || {}).value);
+                      }
+                      return slot;
                     })
                     .filter(Boolean)
                     .slice(0, MAX);
 
                   // Keep at least the default title slot value when enabled with empty inputs
-                  if (!titles.length && enabled) {
-                    titles = [defaults[type]];
+                  if (!slots.length && enabled) {
+                    slots = [{ title: defaults[type], behavior: 'both', private: 'no' }];
                   }
 
                   for (var i = 1; i <= MAX; i++) {
-                    var inp = document.createElement('input');
-                    inp.type = 'hidden';
-                    inp.name = 'settings[' + prefix + '_GROUP_TITLE_' + i + ']';
-                    inp.value = titles[i - 1] || '';
-                    hiddenHost.appendChild(inp);
+                    var slot = slots[i - 1] || null;
+                    var titleInp = document.createElement('input');
+                    titleInp.type = 'hidden';
+                    titleInp.name = 'settings[' + prefix + '_GROUP_TITLE_' + i + ']';
+                    titleInp.value = slot ? slot.title : '';
+                    hiddenHost.appendChild(titleInp);
+
+                    var behaviorInp = document.createElement('input');
+                    behaviorInp.type = 'hidden';
+                    behaviorInp.name = 'settings[' + prefix + '_GROUP_BEHAVIOR_' + i + ']';
+                    behaviorInp.value = slot ? normalizeBehavior(slot.behavior) : 'both';
+                    hiddenHost.appendChild(behaviorInp);
+
+                    if (type === 'agency') {
+                      var privateInp = document.createElement('input');
+                      privateInp.type = 'hidden';
+                      privateInp.name = 'settings[' + prefix + '_GROUP_PRIVATE_' + i + ']';
+                      privateInp.value = slot ? normalizePrivate(slot.private) : 'no';
+                      hiddenHost.appendChild(privateInp);
+                    }
                   }
                 });
               }
@@ -3195,9 +3372,15 @@
                   const out = [];
                   for (let i = 1; i <= 3; i++) {
                     const t = String(settings[`AUTO_CREATE_AGENCY_GROUP_TITLE_${i}`] || "").trim();
-                    if (t) out.push({ index: i, title: t });
+                    if (!t) continue;
+                    out.push({
+                      index: i,
+                      title: t,
+                      behavior: autoCreateBehavior(settings[`AUTO_CREATE_AGENCY_GROUP_BEHAVIOR_${i}`]),
+                      private: autoCreatePrivate(settings[`AUTO_CREATE_AGENCY_GROUP_PRIVATE_${i}`]),
+                    });
                   }
-                  if (!out.length) out.push({ index: 1, title: "Main" });
+                  if (!out.length) out.push({ index: 1, title: "Main", behavior: "both", private: "no" });
                   return out;
                 })(),
               },
@@ -3207,9 +3390,14 @@
                   const out = [];
                   for (let i = 1; i <= 3; i++) {
                     const t = String(settings[`AUTO_CREATE_COUNTY_GROUP_TITLE_${i}`] || "").trim();
-                    if (t) out.push({ index: i, title: t });
+                    if (!t) continue;
+                    out.push({
+                      index: i,
+                      title: t,
+                      behavior: autoCreateBehavior(settings[`AUTO_CREATE_COUNTY_GROUP_BEHAVIOR_${i}`]),
+                    });
                   }
-                  if (!out.length) out.push({ index: 1, title: "Interop" });
+                  if (!out.length) out.push({ index: 1, title: "Interop", behavior: "both" });
                   return out;
                 })(),
               },
@@ -3219,9 +3407,14 @@
                   const out = [];
                   for (let i = 1; i <= 3; i++) {
                     const t = String(settings[`AUTO_CREATE_STATE_GROUP_TITLE_${i}`] || "").trim();
-                    if (t) out.push({ index: i, title: t });
+                    if (!t) continue;
+                    out.push({
+                      index: i,
+                      title: t,
+                      behavior: autoCreateBehavior(settings[`AUTO_CREATE_STATE_GROUP_BEHAVIOR_${i}`]),
+                    });
                   }
-                  if (!out.length) out.push({ index: 1, title: "Interop" });
+                  if (!out.length) out.push({ index: 1, title: "Interop", behavior: "both" });
                   return out;
                 })(),
               },
@@ -3490,7 +3683,7 @@
             <h2 id="settingsModalTitle-allowed-client-devices">Supported TAK Clients</h2>
             <span class="settings-help-tip">
               <button type="button" class="settings-help-btn" aria-label="Help" aria-expanded="false">?</button>
-              <span class="settings-help-popover" role="tooltip">Choose which TAK client apps appear on Setup My Device. Platforms with no enabled apps are hidden from users. For ATAK, you can optionally upload an APK so Setup My Device offers a direct download instead of the Play Store.</span>
+              <span class="settings-help-popover" role="tooltip">Choose which TAK client apps appear on Setup My Device. Platforms with no enabled apps are hidden from users. For ATAK, you can optionally upload an APK so Setup My Device and Mutual Aid deployment packets offer a direct portal download instead of the Play Store.</span>
             </span>
           </div>
           <button type="button" class="btn settings-modal-close" data-close-settings-modal aria-label="Close">Close</button>
@@ -3531,9 +3724,21 @@
             const sshPrivilegedReadyForClients =
               typeof sshPrivilegedReady !== "undefined" ? !!sshPrivilegedReady : false;
 
-            function parseClientOrder(key, defaults, insertMissingAtStart) {
+            let customClientList = [];
+            try { customClientList = JSON.parse(String((settings && settings.CUSTOM_TAK_CLIENTS) || "[]")); } catch (_) { customClientList = []; }
+            if (!Array.isArray(customClientList)) customClientList = [];
+            customClientList = customClientList.filter(function (c) { return c && c.id && c.name; });
+            function customIdsFor(platform) {
+              return customClientList.filter(function (c) { return c.platform === platform; }).map(function (c) { return "custom:" + c.id; });
+            }
+            function customById(appId) {
+              return customClientList.find(function (c) { return "custom:" + c.id === appId; }) || null;
+            }
+
+            function parseClientOrder(key, defaults, insertMissingAtStart, extraIds) {
+              const extra = extraIds || [];
               const known = defaults.slice();
-              const knownSet = new Set(known);
+              const knownSet = new Set(known.concat(extra));
               const raw = (settings && typeof settings[key] === "string")
                 ? settings[key]
                 : "";
@@ -3542,7 +3747,8 @@
                 .map((s) => s.trim())
                 .filter((id) => id && knownSet.has(id));
               const missing = known.filter((id) => !parsed.includes(id));
-              return insertMissingAtStart ? missing.concat(parsed) : parsed.concat(missing);
+              const base = insertMissingAtStart ? missing.concat(parsed) : parsed.concat(missing);
+              return base.concat(extra.filter((id) => !base.includes(id)));
             }
             const iosAppDefs = {
               tak_aware: { key: "ALLOWED_CLIENT_TAK_AWARE", label: "TAK Aware", defaultOn: "true" },
@@ -3551,14 +3757,15 @@
             };
             const androidAppDefs = {
               atak: { key: "ALLOWED_CLIENT_ATAK", label: "ATAK", defaultOn: "true" },
+              tak_beacon: { key: "ALLOWED_CLIENT_TAK_BEACON", label: "TAK Beacon", defaultOn: "false" },
             };
             const webAppDefs = {
               live_map: { key: "ALLOWED_CLIENT_LIVE_MAP", label: "TAK Portal Live Map", defaultOn: "true" },
               cloudtak: { key: "ALLOWED_CLIENT_CLOUDTAK", label: "CloudTAK", defaultOn: cloudtakDefaultOn },
             };
-            const iosOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_IOS", ["tak_aware", "tak_tracker", "itak"]);
-            const androidOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_ANDROID", ["atak"]);
-            const webOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_WEB", ["live_map", "cloudtak"], true);
+            const iosOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_IOS", ["tak_aware", "tak_tracker", "itak"], false, customIdsFor("ios"));
+            const androidOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_ANDROID", ["atak", "tak_beacon"], false, customIdsFor("android"));
+            const webOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_WEB", ["live_map", "cloudtak"], true, customIdsFor("web"));
 
             function renderAllowedClientApp(opts) {
               const key = opts.key;
@@ -3571,14 +3778,15 @@
               const showAtakApkUpload = !!opts.showAtakApkUpload;
               const locked = !!opts.locked;
               const requiresLiveMap = !!opts.requiresLiveMap;
-              const rawVal = (settings && typeof settings[key] === "string")
+              const custom = opts.custom || null;
+              const rawVal = (!custom && settings && typeof settings[key] === "string")
                 ? settings[key].toLowerCase()
                 : "";
               const currentVal =
                 rawVal === "true" ? "true" :
                 rawVal === "false" ? "false" :
                 defaultOn;
-              const isOn = locked ? false : currentVal === "true";
+              const isOn = locked ? false : (custom ? custom.enabled !== false : currentVal === "true");
               const isRecommended = recommended === appId;
               const atakApkInfo =
                 typeof atakApk !== "undefined" && atakApk && typeof atakApk === "object"
@@ -3592,6 +3800,7 @@
               data-allowed-client-section="<%= section %>"
               data-allowed-client-app="<%= appId %>"
               <% if (locked) { %>data-allowed-client-locked="1"<% } %>
+              <% if (custom) { %>data-custom-client-id="<%= custom.id %>"<% } %>
               <% if (requiresLiveMap) { %>data-allowed-client-requires-live-map="1" aria-hidden="<%= unavailable ? 'true' : 'false' %>"<% } %>
               draggable="true"
             >
@@ -3646,6 +3855,12 @@
                     </span>
                   <% } %>
                 </span>
+                <% if (custom) { %>
+                  <span class="settings-custom-client-actions" data-custom-client-actions>
+                    <button type="button" class="btn" data-custom-client-edit>Edit</button>
+                    <button type="button" class="btn danger" data-custom-client-remove>Remove</button>
+                  </span>
+                <% } %>
                 <button
                   type="button"
                   class="settings-toggle <%= isOn ? 'is-on' : 'is-off' %>"
@@ -3656,7 +3871,7 @@
                 ></button>
                 <input
                   type="hidden"
-                  name="settings[<%= key %>]"
+                  <% if (!custom) { %>name="settings[<%= key %>]"<% } %>
                   value="<%= isOn ? 'true' : 'false' %>"
                   data-settings-bool-input
                 />
@@ -3674,6 +3889,11 @@
           <h3 class="settings-allowed-client-platform">iOS</h3>
           <div class="settings-auto-create-section" data-allowed-client-section-group="ios">
             <% iosOrder.forEach(function (appId) {
+              const customDef = customById(appId);
+              if (customDef) {
+                renderAllowedClientApp({ label: customDef.name, section: "ios", appId: appId, recommended: recommendedIos, custom: customDef });
+                return;
+              }
               const def = iosAppDefs[appId];
               if (!def) return;
               renderAllowedClientApp({
@@ -3692,6 +3912,11 @@
           <h3 class="settings-allowed-client-platform">Android</h3>
           <div class="settings-auto-create-section" data-allowed-client-section-group="android">
             <% androidOrder.forEach(function (appId) {
+              const customDef = customById(appId);
+              if (customDef) {
+                renderAllowedClientApp({ label: customDef.name, section: "android", appId: appId, recommended: recommendedAndroid, custom: customDef });
+                return;
+              }
               const def = androidAppDefs[appId];
               if (!def) return;
               renderAllowedClientApp({
@@ -3711,6 +3936,11 @@
           <h3 class="settings-allowed-client-platform">Web Browser</h3>
           <div class="settings-auto-create-section" data-allowed-client-section-group="web">
             <% webOrder.forEach(function (appId) {
+              const customDef = customById(appId);
+              if (customDef) {
+                renderAllowedClientApp({ label: customDef.name, section: "web", appId: appId, recommended: recommendedWeb, custom: customDef });
+                return;
+              }
               const def = webAppDefs[appId];
               if (!def) return;
               renderAllowedClientApp({
@@ -3734,8 +3964,13 @@
               const pcAppDefs = {
                 data_package: { key: "ALLOWED_CLIENT_DATA_PACKAGE", label: "Data Package", defaultOn: "false" },
               };
-              const pcOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_PC", ["data_package"]);
+              const pcOrder = parseClientOrder("ALLOWED_CLIENT_ORDER_PC", ["data_package"], false, customIdsFor("pc"));
               pcOrder.forEach(function (appId) {
+                const customDef = customById(appId);
+                if (customDef) {
+                  renderAllowedClientApp({ label: customDef.name, section: "pc", appId: appId, recommended: recommendedPc, custom: customDef });
+                  return;
+                }
                 const def = pcAppDefs[appId];
                 if (!def) return;
                 renderAllowedClientApp({
@@ -3755,6 +3990,308 @@
             <input type="hidden" name="settings[ALLOWED_CLIENT_RECOMMENDED_PC]" value="<%= recommendedPc %>" data-allowed-client-recommended-input="pc" />
             <input type="hidden" name="settings[ALLOWED_CLIENT_ORDER_PC]" value="<%= pcOrder.join(',') %>" data-allowed-client-order-input="pc" />
           </div>
+
+          <%
+            const ccTip = function (text) {
+              return '<span class="settings-help-tip"><button type="button" class="settings-help-btn" aria-label="Help" aria-expanded="false">?</button><span class="settings-help-popover" role="tooltip">' +
+                String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + '</span></span>';
+            };
+          %>
+          <div class="settings-auto-create-section" id="customClientsSection" data-custom-clients-section>
+            <input type="hidden" name="settings[CUSTOM_TAK_CLIENTS]" id="customClientsJson" value="<%= JSON.stringify(customClientList) %>" />
+            <template id="ccItemTemplate">
+              <% renderAllowedClientApp({ label: "__NAME__", section: "__SECTION__", appId: "custom:__ID__", recommended: "", custom: { id: "__ID__", name: "__NAME__", enabled: true } }); %>
+            </template>
+            <div class="customClientsEditor" id="customClientsEditor" style="display:none;">
+              <div class="customClientsGrid">
+                <label class="customClientsField"><span>Name</span><input type="text" id="ccName" maxlength="60" autocomplete="off" /></label>
+                <label class="customClientsField"><span>Platform</span>
+                  <select id="ccPlatform">
+                    <option value="ios">iOS</option>
+                    <option value="android">Android</option>
+                    <option value="web">Web</option>
+                    <option value="pc">PC</option>
+                  </select>
+                </label>
+                <div class="customClientsField customClientsWide">
+                  <span><span id="ccDownloadLabel">Download</span> <%- ccTip("A link (App Store, TestFlight, Play Store) or an uploaded file such as an APK. For Web, the address to open.") %></span>
+                  <input type="text" id="ccDownload" maxlength="2000" placeholder="https://..." autocomplete="off" />
+                  <div class="customClientsFileRow">
+                    <input type="file" id="ccFile" accept=".apk,.aab,.ipa,.zip,.exe,.msi,.dmg,.pkg,.deb,.appimage" style="display:none;" tabindex="-1" />
+                    <button type="button" class="btn" id="ccUpload">Upload File</button>
+                    <button type="button" class="btn" id="ccFileRemove" style="display:none;">Remove File</button>
+                    <span class="settings-help customClientsFileName" id="ccFileName"></span>
+                  </div>
+                </div>
+                <label class="customClientsField" data-cc-mobile><span>Enrollment QR <%- ccTip("Which enrollment QR the app reads. Standard works with ATAK and TAK Aware.") %></span>
+                  <select id="ccEnroll">
+                    <option value="standard">Standard / ATAK</option>
+                    <option value="itak">iTAK</option>
+                    <option value="none">None</option>
+                  </select>
+                </label>
+                <label class="customClientsField" data-cc-mobile><span>Open In App Link <%- ccTip("Optional. A URL scheme that opens your app, for example myapp://enroll?host={host}&username={username}&token={token}. Without it the button is not shown.") %></span><input type="text" id="ccScheme" maxlength="1000" placeholder="myapp://enroll?host={host}&amp;username={username}&amp;token={token}" autocomplete="off" /></label>
+                <label class="customClientsField customClientsCheck" data-cc-mobile><input type="checkbox" id="ccPref" /><span>Preference QR <%- ccTip("Show a Scan QR step that configures device preferences.") %></span></label>
+                <label class="customClientsField customClientsWide"><span>Instructions <%- ccTip("Optional short text shown on the card.") %></span><textarea id="ccInstructions" rows="3" maxlength="1000"></textarea></label>
+              </div>
+              <div id="ccError" class="settings-help" style="color:var(--danger,#dc2626);display:none;"></div>
+              <div class="row" style="gap:0.5rem;margin-top:0.5rem;">
+                <button type="button" class="btn success" id="ccSave">Save Client</button>
+                <button type="button" class="btn" id="ccCancel">Cancel</button>
+              </div>
+            </div>
+            <span id="customClientsAddRow"><button type="button" class="btn" id="customClientsAdd">Add Custom Client</button> <%- ccTip("Add your own TAK client app. It appears in its platform block above, where you can star, reorder, toggle, edit or remove it. Enabled clients show as cards on Setup My Device.") %></span>
+          </div>
+
+          <script>
+            (function () {
+              var modal = document.getElementById("settingsModal-allowed-client-devices");
+              var hidden = document.getElementById("customClientsJson");
+              var editor = document.getElementById("customClientsEditor");
+              var addBtn = document.getElementById("customClientsAdd");
+              var addRow = document.getElementById("customClientsAddRow");
+              var tpl = document.getElementById("ccItemTemplate");
+              if (!modal || !hidden || !editor || !addBtn || !tpl) return;
+              var clients = [];
+              try { clients = JSON.parse(hidden.value || "[]"); } catch (e) { clients = []; }
+              if (!Array.isArray(clients)) clients = [];
+              var MAX = 25;
+              var editingId = "";
+
+              function $(id) { return document.getElementById(id); }
+              function persist() {
+                hidden.value = JSON.stringify(clients);
+                if (typeof window.scheduleSettingsAutoSave === "function") window.scheduleSettingsAutoSave();
+              }
+              function find(id) { return clients.find(function (c) { return c.id === id; }) || null; }
+              function group(platform) { return modal.querySelector('[data-allowed-client-section-group="' + platform + '"]'); }
+              function rowFor(id) { return modal.querySelector('[data-custom-client-id="' + id + '"]'); }
+              function recInput(platform) { return modal.querySelector('[data-allowed-client-recommended-input="' + platform + '"]'); }
+              function syncOrder(platform) {
+                var g = group(platform);
+                var h = modal.querySelector('[data-allowed-client-order-input="' + platform + '"]');
+                if (!g || !h) return;
+                h.value = [].slice.call(g.querySelectorAll("[data-allowed-client-item]")).map(function (el) {
+                  return el.getAttribute("data-allowed-client-app");
+                }).filter(Boolean).join(",");
+              }
+              function clearStarIfCustom(platform, id) {
+                var r = recInput(platform);
+                if (r && r.value === "custom:" + id) r.value = "";
+              }
+              function placeRow(row, platform) {
+                var g = group(platform);
+                if (!g) return;
+                var anchor = g.querySelector("[data-allowed-client-recommended-input]") || g.querySelector("[data-allowed-client-order-input]");
+                row.setAttribute("data-allowed-client-section", platform);
+                if (anchor) g.insertBefore(row, anchor); else g.appendChild(row);
+              }
+              function setRowName(row, name) {
+                var label = row.querySelector(".settings-label span");
+                if (label) label.textContent = name;
+                var toggle = row.querySelector("[data-settings-bool-toggle]");
+                if (toggle) toggle.setAttribute("aria-label", name);
+              }
+              function addRow(c) {
+                if (!/^[a-z0-9_-]{1,40}$/.test(String(c.id)) || !/^(ios|android|web|pc)$/.test(String(c.platform))) return;
+                var frag = tpl.content.cloneNode(true);
+                var fill = function (v) {
+                  return v.replace(/__ID__/g, String(c.id)).replace(/__SECTION__/g, String(c.platform)).replace(/__NAME__/g, "");
+                };
+                [].slice.call(frag.querySelectorAll("*")).forEach(function (el) {
+                  [].slice.call(el.attributes).forEach(function (a) {
+                    if (a.value.indexOf("__") !== -1) el.setAttribute(a.name, fill(a.value));
+                  });
+                  [].slice.call(el.childNodes).forEach(function (n) {
+                    if (n.nodeType === 3 && n.nodeValue.indexOf("__") !== -1) n.nodeValue = fill(n.nodeValue);
+                  });
+                });
+                var row = frag.querySelector("[data-allowed-client-item]");
+                if (!row) return;
+                setRowName(row, c.name);
+                placeRow(row, c.platform);
+                if (typeof modal.bindAllowedClientItem === "function") modal.bindAllowedClientItem(row);
+              }
+
+              var fileUrl = "";
+              var fileName = "";
+              function setFile(url, name) {
+                fileUrl = url || "";
+                fileName = name || "";
+                var has = !!fileUrl;
+                $("ccDownload").style.display = has ? "none" : "";
+                $("ccFileName").textContent = has ? "Uploaded: " + fileName : "";
+                $("ccFileRemove").style.display = has ? "" : "none";
+                $("ccUpload").textContent = has ? "Replace File" : "Upload File";
+              }
+              function validHttp(v) {
+                if (!v) return true;
+                try { var u = new URL(v); return u.protocol === "http:" || u.protocol === "https:"; } catch (e) { return false; }
+              }
+              function validScheme(v) {
+                if (!v) return true;
+                var m = /^([a-z][a-z0-9+.-]{1,31}):\/\/\S*$/i.exec(v);
+                if (!m) return false;
+                return ["javascript", "data", "vbscript", "file", "blob", "about", "http", "https"].indexOf(m[1].toLowerCase()) === -1;
+              }
+              function syncPlatformFields() {
+                var p = $("ccPlatform").value;
+                var mobile = p === "ios" || p === "android";
+                [].forEach.call(editor.querySelectorAll("[data-cc-mobile]"), function (el) {
+                  el.style.display = mobile ? "" : "none";
+                });
+                $("ccDownloadLabel").textContent = p === "web" ? "Address to Open" : "Download Link or File";
+                $("ccUpload").style.display = p === "web" ? "none" : "";
+                if (p === "web") setFile("", "");
+              }
+              function openEditor(id) {
+                editingId = id || "";
+                var c = id ? find(id) : null;
+                c = c || { platform: "ios", enrollQr: "standard" };
+                $("ccName").value = c.name || "";
+                $("ccPlatform").value = c.platform || "ios";
+                var isFile = /^\/api\/custom-clients\/file\//.test(c.downloadUrl || "");
+                $("ccDownload").value = isFile ? "" : (c.downloadUrl || "");
+                setFile(isFile ? c.downloadUrl : "", isFile ? (c.fileName || "file") : "");
+                $("ccEnroll").value = c.enrollQr || "standard";
+                $("ccScheme").value = c.urlScheme || "";
+                $("ccPref").checked = !!c.prefQr;
+                $("ccInstructions").value = c.instructions || "";
+                $("ccError").style.display = "none";
+                syncPlatformFields();
+                editor.style.display = "block";
+                addRow.style.display = "none";
+                $("ccName").focus();
+              }
+              function closeEditor() {
+                editor.style.display = "none";
+                addRow.style.display = "";
+                editingId = "";
+              }
+              function fail(msg) {
+                var el = $("ccError");
+                el.textContent = msg;
+                el.style.display = "block";
+              }
+              function updateAddState() { addBtn.disabled = clients.length >= MAX; }
+
+              $("ccPlatform").addEventListener("change", syncPlatformFields);
+              $("ccFileRemove").addEventListener("click", function () { setFile("", ""); });
+              $("ccUpload").addEventListener("click", function () { $("ccFile").click(); });
+              $("ccFile").addEventListener("change", function () {
+                var input = $("ccFile");
+                if (!input.files || !input.files.length) return;
+                var file = input.files[0];
+                input.value = "";
+                var btn = $("ccUpload");
+                btn.disabled = true;
+                btn.textContent = "Uploading… 0%";
+                $("ccError").style.display = "none";
+                var fd = new FormData();
+                fd.append("file", file);
+                var xhr = new XMLHttpRequest();
+                xhr.open("POST", "/api/settings/custom-clients/upload");
+                xhr.withCredentials = true;
+                xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+                xhr.setRequestHeader("Accept", "application/json");
+                xhr.upload.onprogress = function (evt) {
+                  if (evt.lengthComputable && evt.total) btn.textContent = "Uploading… " + Math.round((evt.loaded / evt.total) * 100) + "%";
+                };
+                xhr.onload = function () {
+                  btn.disabled = false;
+                  var data = null;
+                  try { data = JSON.parse(xhr.responseText); } catch (e) { data = null; }
+                  if (xhr.status >= 200 && xhr.status < 300 && data && data.ok) {
+                    setFile(data.downloadUrl, data.fileName);
+                  } else {
+                    setFile(fileUrl, fileName);
+                    fail((data && data.error) || "Upload failed.");
+                  }
+                };
+                xhr.onerror = function () { btn.disabled = false; setFile(fileUrl, fileName); fail("Upload failed."); };
+                xhr.send(fd);
+              });
+              addBtn.addEventListener("click", function () { openEditor(""); });
+              $("ccCancel").addEventListener("click", closeEditor);
+              $("ccSave").addEventListener("click", function () {
+                var name = $("ccName").value.trim();
+                var platform = $("ccPlatform").value;
+                var download = fileUrl || $("ccDownload").value.trim();
+                var scheme = $("ccScheme").value.trim();
+                if (!name) return fail("Name is required.");
+                if (platform === "web" && !download) return fail("Web clients need an address to open.");
+                if (!fileUrl && !validHttp(download)) return fail("Download link must start with http:// or https://.");
+                var mobile = platform === "ios" || platform === "android";
+                if (mobile && !validScheme(scheme)) return fail("URL scheme must look like myapp://... (not http, https or javascript).");
+                var prev = editingId ? find(editingId) : null;
+                var next = {
+                  id: prev ? prev.id : "c" + Math.random().toString(16).slice(2, 12).padEnd(10, "0"),
+                  name: name,
+                  platform: platform,
+                  downloadUrl: download,
+                  fileName: fileUrl ? fileName : "",
+                  enrollQr: mobile ? $("ccEnroll").value : "none",
+                  prefQr: mobile ? $("ccPref").checked : false,
+                  urlScheme: mobile ? scheme : "",
+                  instructions: $("ccInstructions").value.trim(),
+                  enabled: prev ? prev.enabled !== false : true
+                };
+                if (prev) {
+                  clients[clients.indexOf(prev)] = next;
+                  var row = rowFor(next.id);
+                  if (row) {
+                    setRowName(row, name);
+                    if (prev.platform !== platform) {
+                      clearStarIfCustom(prev.platform, next.id);
+                      var star = row.querySelector("[data-allowed-client-star]");
+                      if (star) { star.classList.remove("is-filled"); star.classList.add("is-empty"); star.setAttribute("aria-pressed", "false"); }
+                      placeRow(row, platform);
+                      syncOrder(prev.platform);
+                      syncOrder(platform);
+                    }
+                  }
+                } else {
+                  clients.push(next);
+                  addRow(next);
+                  syncOrder(platform);
+                }
+                updateAddState();
+                persist();
+                closeEditor();
+              });
+
+              modal.addEventListener("click", function (e) {
+                var t = e.target;
+                if (!t || !t.closest) return;
+                var row = t.closest("[data-custom-client-id]");
+                if (!row) return;
+                var id = row.getAttribute("data-custom-client-id");
+                var c = find(id);
+                if (!c) return;
+                if (t.closest("[data-custom-client-edit]")) {
+                  e.preventDefault();
+                  openEditor(id);
+                } else if (t.closest("[data-custom-client-remove]")) {
+                  e.preventDefault();
+                  if (!window.confirm("Remove " + c.name + "?")) return;
+                  clearStarIfCustom(c.platform, id);
+                  clients.splice(clients.indexOf(c), 1);
+                  row.parentNode.removeChild(row);
+                  syncOrder(c.platform);
+                  if (editingId === id) closeEditor();
+                  updateAddState();
+                  persist();
+                } else if (t.closest("[data-settings-bool-toggle]")) {
+                  setTimeout(function () {
+                    var toggle = row.querySelector("[data-settings-bool-toggle]");
+                    c.enabled = !!(toggle && toggle.classList.contains("is-on"));
+                    persist();
+                  }, 0);
+                }
+              });
+              updateAddState();
+            })();
+          </script>
 
           <script>
             (function () {
@@ -3838,7 +4375,7 @@
                 }, { offset: Number.NEGATIVE_INFINITY, element: null }).element;
               }
 
-              modal.querySelectorAll("[data-allowed-client-item]").forEach(function (item) {
+              function bindAllowedClientItem(item) {
                 item.addEventListener("dragstart", function (e) {
                   if (item.classList.contains("is-unavailable")) {
                     e.preventDefault();
@@ -3848,6 +4385,7 @@
                     e.target.closest("[data-allowed-client-star]") ||
                     e.target.closest("[data-settings-bool-toggle]") ||
                     e.target.closest("[data-atak-apk-actions]") ||
+                    e.target.closest("[data-custom-client-actions]") ||
                     e.target.closest("input") ||
                     e.target.closest("label.settings-field")
                   )) {
@@ -3865,7 +4403,9 @@
                     window.scheduleSettingsAutoSave();
                   }
                 });
-              });
+              }
+              modal.bindAllowedClientItem = bindAllowedClientItem;
+              modal.querySelectorAll("[data-allowed-client-item]").forEach(bindAllowedClientItem);
 
               modal.querySelectorAll("[data-allowed-client-section-group]").forEach(function (group) {
                 group.addEventListener("dragover", function (e) {
@@ -4218,6 +4758,116 @@
               
             </label>
           </div>
+
+          <div class="grid2">
+            <% renderField("AUTO_IMPORT_ICONSETS_ENABLED","Auto-Import Icon Sets","When on, iconset ZIPs found in TAK Server data packages and Data Sync missions are imported automatically (checked every few minutes). Each file is tried once; invalid files are skipped.","false"); %>
+          </div>
+
+          <div class="settings-oa-section" data-icon-sets-section>
+            <div class="settings-oa-header">
+              <h3>Custom Icon Sets</h3>
+              <input type="file" id="iconSetFile" accept=".zip,application/zip" style="display:none;" tabindex="-1" />
+              <button type="button" class="btn" data-icon-set-upload>Import ZIP</button>
+            </div>
+            <p class="settings-oa-msg" data-icon-set-msg aria-live="polite"></p>
+            <div class="settings-oa-table-wrap listCardTableWrap">
+              <table class="table settings-oa-table listCardTable">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Icons</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody data-icon-set-tbody>
+                  <tr class="emptyStateRow"><td colspan="3" class="muted">No Custom Icon Sets</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <script>
+            (function () {
+              var section = document.querySelector("[data-icon-sets-section]");
+              if (!section) return;
+              var fileInput = document.getElementById("iconSetFile");
+              var uploadBtn = section.querySelector("[data-icon-set-upload]");
+              var msg = section.querySelector("[data-icon-set-msg]");
+              var tbody = section.querySelector("[data-icon-set-tbody]");
+              var hdrs = { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" };
+              function say(text, isError) {
+                msg.textContent = text || "";
+                msg.classList.toggle("is-error", !!isError);
+              }
+              function cell(text) {
+                var td = document.createElement("td");
+                td.textContent = text;
+                return td;
+              }
+              function render(sets) {
+                tbody.textContent = "";
+                if (!sets.length) {
+                  var empty = document.createElement("tr");
+                  empty.className = "emptyStateRow";
+                  var ec = cell("No Custom Icon Sets");
+                  ec.colSpan = 3;
+                  ec.className = "muted";
+                  empty.appendChild(ec);
+                  tbody.appendChild(empty);
+                  return;
+                }
+                sets.forEach(function (set) {
+                  var tr = document.createElement("tr");
+                  var a = document.createElement("td");
+                  var rm = document.createElement("button");
+                  rm.type = "button";
+                  rm.className = "btn danger";
+                  rm.textContent = "Remove";
+                  rm.addEventListener("click", function () {
+                    if (!window.confirm("Remove This Icon Set?")) return;
+                    fetch("/api/settings/icon-sets/" + encodeURIComponent(set.uid), {
+                      method: "DELETE",
+                      credentials: "same-origin",
+                      headers: hdrs,
+                    }).then(handle);
+                  });
+                  a.appendChild(rm);
+                  tr.appendChild(cell(set.name));
+                  tr.appendChild(cell(String(set.pngCount)));
+                  tr.appendChild(a);
+                  tbody.appendChild(tr);
+                });
+              }
+              function handle(res) {
+                return res.json().then(function (body) {
+                  if (!res.ok || !body.ok) {
+                    say(body.error || "Request Failed", true);
+                    return;
+                  }
+                  say(body.imported ? "Imported " + body.imported.name : "Removed", false);
+                  render(body.iconsets || []);
+                });
+              }
+              uploadBtn.addEventListener("click", function () { fileInput.click(); });
+              fileInput.addEventListener("change", function () {
+                var f = fileInput.files && fileInput.files[0];
+                if (!f) return;
+                var fd = new FormData();
+                fd.append("iconset", f);
+                say("Importing…", false);
+                fetch("/api/settings/icon-sets", {
+                  method: "POST",
+                  credentials: "same-origin",
+                  headers: hdrs,
+                  body: fd,
+                }).then(handle).catch(function () { say("Import Failed", true); });
+                fileInput.value = "";
+              });
+              fetch("/api/settings/icon-sets", { credentials: "same-origin", headers: hdrs })
+                .then(function (r) { return r.json(); })
+                .then(function (b) { if (b && b.ok) render(b.iconsets || []); })
+                .catch(function () {});
+            })();
+          </script>
 
           <div class="settings-oa-section" data-openaddresses-section>
             <div class="settings-oa-header">
@@ -4732,6 +5382,37 @@
       const takSshReady = String((settings && settings.TAK_SSH_ONBOARDED) || "").toLowerCase() === "true";
       const takSshHostLabel = String((settings && settings.TAK_SSH_HOST) || "").trim() || "not set";
       const emailOn = String((settings && settings.EMAIL_ENABLED) || "").toLowerCase() === "true";
+      const mpHost = (typeof cloudtakMarketplaceHostStatus !== "undefined" && cloudtakMarketplaceHostStatus)
+        ? cloudtakMarketplaceHostStatus
+        : {};
+      const mpHostConfigured = !!mpHost.configured;
+      const mpHostPath = String(mpHost.checkoutPath || "").trim();
+      const mpHostReady = mpHostConfigured && !!mpHostPath;
+      const mpHostUserAt = [mpHost.username, mpHost.host].filter(Boolean).join("@");
+      let mpHostStatusClass = "is-pending";
+      let mpHostStatusTitle = "Checking CloudTAK host…";
+      let mpHostStatusDetail = "";
+      if (mpHostReady) {
+        mpHostStatusClass = "is-ok";
+        mpHostStatusTitle = "CloudTAK host configured";
+        mpHostStatusDetail = (mpHostUserAt || "SSH ready") + " — " + mpHostPath
+          + (mpHost.composeService ? " (service " + mpHost.composeService + ")" : "");
+      } else if (mpHostConfigured) {
+        mpHostStatusClass = "is-warn";
+        mpHostStatusTitle = "SSH configured — CloudTAK path not set";
+        mpHostStatusDetail = (mpHostUserAt ? mpHostUserAt + ". " : "")
+          + "Use Detect CloudTAK or Test connection to find the checkout path.";
+      } else {
+        mpHostStatusClass = "is-bad";
+        mpHostStatusTitle = "CloudTAK host not configured";
+        if (mpHost.useTakSsh !== false) {
+          mpHostStatusDetail = mpHost.takConfigured
+            ? "TAK Server SSH is available, but CloudTAK marketplace SSH could not be resolved. Check Connection & Certificates."
+            : "Use TAK Server SSH (enable it above) after completing TAK Server → Connection & Certificates, or turn off Use TAK Server SSH and configure a dedicated CloudTAK host.";
+        } else {
+          mpHostStatusDetail = "Enter CloudTAK SSH host, user, and password, then Save SSH, generate key, and test.";
+        }
+      }
     %>
     <div class="modalOverlay settings-modal-overlay" id="settingsModal-cloudtak-marketplace" data-settings-modal="cloudtak-marketplace" style="display:none;" aria-hidden="true">
       <div class="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle-cloudtak-marketplace">
@@ -4749,7 +5430,32 @@
           <div class="grid2">
             <% renderField("CLOUDTAK_MARKETPLACE_ENABLED","Enable CloudTAK Plugin Marketplace","When on, CloudTAK Marketplace appears under Addons for global admins. When off, that link is hidden and the worker does not scan or install.","false"); %>
           </div>
+          <div id="cloudtakMarketplaceHostStatus" class="cloudtak-host-status <%= mpHostStatusClass %>" role="status" aria-live="polite">
+            <span class="cloudtak-host-status-dot" aria-hidden="true"></span>
+            <div class="cloudtak-host-status-body">
+              <strong class="cloudtak-host-status-title" id="cloudtakMarketplaceHostStatusTitle"><%= mpHostStatusTitle %></strong>
+              <span class="cloudtak-host-status-detail" id="cloudtakMarketplaceHostStatusDetail"><%= mpHostStatusDetail %></span>
+            </div>
+          </div>
           <div id="cloudtakMarketplaceEnabledFields" style="display:<%= mpEnabledOn ? 'block' : 'none' %>;">
+            <h3 style="margin:1rem 0 0.5rem;">API connection</h3>
+            <div class="settings-help" style="margin:0 0 0.5rem;">
+              With a CloudTAK admin API token, plugins that include a phone bundle install, update and remove over the CloudTAK API (no SSH) and are published to the iOS/Android app automatically. Deleting a user here also erases their CloudTAK profile. To create the token in CloudTAK: sign in as a system admin, expand the sidebar, open Settings, then API Tokens, click the plus button, name the token, save, and copy it. It is stored encrypted and never shown again.
+            </div>
+            <div class="grid2">
+              <div class="field">
+                <label for="cloudtakApiUrl">CloudTAK URL</label>
+                <input type="url" id="cloudtakApiUrl" placeholder="https://cloudtak.example.com" autocomplete="off" style="min-width:0;width:100%;" />
+              </div>
+              <div class="field">
+                <label for="cloudtakApiToken">API token</label>
+                <input type="password" id="cloudtakApiToken" placeholder="Paste API token (etl.…)" autocomplete="new-password" style="min-width:0;width:100%;" />
+              </div>
+            </div>
+            <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn" id="cloudtakApiSaveBtn">Save API connection and test</button>
+              <span id="cloudtakApiMsg" class="settings-help" style="margin:0;min-width:0;overflow-wrap:anywhere;" role="status" aria-live="polite"></span>
+            </div>
             <h3 style="margin:1rem 0 0.5rem;">SSH</h3>
             <div class="grid2">
               <% renderField("CLOUDTAK_MARKETPLACE_USE_TAK_SSH","Use TAK Server SSH","On: reuse Connection &amp; Certificates SSH. Off: a different CloudTAK host.","true"); %>
@@ -4795,6 +5501,16 @@
                 </label>
               </div>
               <p class="muted" style="font-size:0.85rem;">Enter host, user, and password, then save. The portal generates a key, installs it on that host, tests the login, and detects CloudTAK if the test passes.</p>
+              <label class="settings-field">
+            <span class="settings-label">Key Type</span>
+            <select id="cloudtakSshKeyTypeSelect" class="input">
+              <option value="" selected>Keep Current Key (new RSA 4096 if none)</option>
+              <option value="rsa">RSA 4096 (Default)</option>
+              <option value="ecdsa-256">ECDSA P-256 (FIPS - ADVANCED USERS)</option>
+              <option value="ecdsa-384">ECDSA P-384 (FIPS - ADVANCED USERS)</option>
+              <option value="ecdsa-521">ECDSA P-521 (FIPS - ADVANCED USERS)</option>
+            </select>
+          </label>
               <div style="margin-top:0.75rem;display:flex;gap:0.5rem;flex-wrap:wrap;">
                 <button type="button" class="btn" id="cloudtakMarketplaceSetupBtn">Save SSH, generate key, and test</button>
               </div>
@@ -5668,6 +6384,55 @@
     function mpSettingInput(key) {
       return document.querySelector('#settingsModal-cloudtak-marketplace input[name="settings[' + key + ']"]');
     }
+    function applyCloudtakHostStatus(ssh) {
+      var box = document.getElementById("cloudtakMarketplaceHostStatus");
+      var titleEl = document.getElementById("cloudtakMarketplaceHostStatusTitle");
+      var detailEl = document.getElementById("cloudtakMarketplaceHostStatusDetail");
+      if (!box || !titleEl || !detailEl) return;
+      var s = ssh || {};
+      var configured = !!s.configured;
+      var path = String(s.checkoutPath || "").trim();
+      var userAt = [s.username, s.host].filter(Boolean).join("@");
+      var kind = "is-pending";
+      var title = "Checking CloudTAK host…";
+      var detail = "";
+      if (configured && path) {
+        kind = "is-ok";
+        title = "CloudTAK host configured";
+        detail = (userAt || "SSH ready") + " — " + path
+          + (s.composeService ? " (service " + s.composeService + ")" : "");
+      } else if (configured) {
+        kind = "is-warn";
+        title = "SSH configured — CloudTAK path not set";
+        detail = (userAt ? userAt + ". " : "")
+          + "Use Detect CloudTAK or Test connection to find the checkout path.";
+      } else {
+        kind = "is-bad";
+        title = "CloudTAK host not configured";
+        if (s.useTakSsh !== false) {
+          detail = s.takConfigured
+            ? "TAK Server SSH is available, but CloudTAK marketplace SSH could not be resolved. Check Connection & Certificates."
+            : "Use TAK Server SSH (enable it above) after completing TAK Server → Connection & Certificates, or turn off Use TAK Server SSH and configure a dedicated CloudTAK host.";
+        } else {
+          detail = "Enter CloudTAK SSH host, user, and password, then Save SSH, generate key, and test.";
+        }
+      }
+      box.classList.remove("is-pending", "is-ok", "is-warn", "is-bad");
+      box.classList.add(kind);
+      titleEl.textContent = title;
+      detailEl.textContent = detail;
+    }
+    function refreshCloudtakHostStatus() {
+      return mpJson("/api/cloudtak-marketplace/status")
+        .then(function (j) {
+          if (j && j.ssh) applyCloudtakHostStatus(j.ssh);
+          return j;
+        })
+        .catch(function () {
+          /* keep last known server-rendered status */
+        });
+    }
+    window.refreshCloudtakHostStatus = refreshCloudtakHostStatus;
     function applyCloudtakDetectFields(j) {
       var pathInput = mpSettingInput("CLOUDTAK_MARKETPLACE_PATH");
       var svcInput = mpSettingInput("CLOUDTAK_MARKETPLACE_COMPOSE_SERVICE");
@@ -5693,14 +6458,17 @@
         .then(function (j) {
           if (!j || !j.ok) {
             sshMpStatus.textContent = (j && (j.message || j.error)) || "Could not find a CloudTAK checkout. Configure SSH, then use Detect.";
+            refreshCloudtakHostStatus();
             return j;
           }
           applyCloudtakDetectFields(j);
           sshMpStatus.textContent = "Found " + (j.path || "") + (j.composeService ? " (service " + j.composeService + ")" : "");
+          refreshCloudtakHostStatus();
           return j;
         })
         .catch(function (err) {
           sshMpStatus.textContent = err.message || "Detect failed.";
+          refreshCloudtakHostStatus();
         });
     }
     function tryAutoDetectOnEnable() {
@@ -5728,6 +6496,14 @@
         syncCloudtakMarketplaceModal();
         var field = toggle.closest(".settings-field");
         var input = field && field.querySelector("[data-settings-bool-input]");
+        if (input && (
+          input.name === "settings[CLOUDTAK_MARKETPLACE_ENABLED]" ||
+          input.name === "settings[CLOUDTAK_MARKETPLACE_USE_TAK_SSH]"
+        )) {
+          window.setTimeout(function () {
+            refreshCloudtakHostStatus();
+          }, 500);
+        }
         if (input && input.name === "settings[CLOUDTAK_MARKETPLACE_ENABLED]" && input.value === "true") {
           window.setTimeout(tryAutoDetectOnEnable, 450);
         }
@@ -5741,6 +6517,37 @@
         });
       });
     }
+    (function wireCloudtakApi() {
+      var saveBtn = document.getElementById("cloudtakApiSaveBtn");
+      var msg = document.getElementById("cloudtakApiMsg");
+      var urlIn = document.getElementById("cloudtakApiUrl");
+      var tokIn = document.getElementById("cloudtakApiToken");
+      if (!saveBtn || !msg || !urlIn || !tokIn) return;
+      function describe(t) {
+        if (!t) return "";
+        return t.ok
+          ? "Connected to CloudTAK v" + t.version + (t.bundles ? "" : " (phone bundles need v14.2.0 or newer)")
+          : t.message || "Could not connect.";
+      }
+      mpJson("/api/cloudtak-marketplace/api-connection").then(function (j) {
+        if (!j || !j.ok) return;
+        urlIn.value = j.url || "";
+        if (j.configured) tokIn.placeholder = "Token saved (paste a new one to replace it)";
+      }).catch(function () {});
+      saveBtn.addEventListener("click", function () {
+        var body = { url: urlIn.value };
+        if (tokIn.value.trim()) body.token = tokIn.value;
+        msg.textContent = "Saving…";
+        mpJson("/api/cloudtak-marketplace/api-connection", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(body)
+        }).then(function (j) {
+          msg.textContent = j && j.ok ? describe(j.test) || "Saved." : (j && j.error) || "Save failed.";
+          if (j && j.ok) { tokIn.value = ""; if (j.configured) tokIn.placeholder = "Token saved (paste a new one to replace it)"; }
+        }).catch(function (e) { msg.textContent = (e && e.message) || "Save failed."; });
+      });
+    })();
     var detectBtn = document.getElementById("cloudtakMarketplaceDetectBtn");
     var testBtn = document.getElementById("cloudtakMarketplaceTestBtn");
     var setupBtn = document.getElementById("cloudtakMarketplaceSetupBtn");
@@ -5758,14 +6565,19 @@
               applyCloudtakDetectFields(j);
               if (j.path) {
                 sshMpStatus.textContent = formatCloudtakSshResult(j, "OK. Detected CloudTAK.");
+                refreshCloudtakHostStatus();
                 return;
               }
               sshMpStatus.textContent = formatCloudtakSshResult(j, "OK. Detecting CloudTAK…");
               return autoDetectCloudtakCheckout();
             }
             sshMpStatus.textContent = formatCloudtakSshResult(j, "");
+            refreshCloudtakHostStatus();
           })
-          .catch(function (err) { sshMpStatus.textContent = err.message || "Test failed."; });
+          .catch(function (err) {
+            sshMpStatus.textContent = err.message || "Test failed.";
+            refreshCloudtakHostStatus();
+          });
       });
     }
     if (setupBtn && sshMpStatus) {
@@ -5783,12 +6595,19 @@
         fetch("/api/cloudtak-marketplace/ssh/setup", {
           method: "POST",
           headers: { Accept: "application/json", "Content-Type": "application/json" },
-          body: JSON.stringify({ host: host, port: port, username: sshUser, password: password }),
+          body: JSON.stringify({
+            host: host,
+            port: port,
+            username: sshUser,
+            password: password,
+            keyType: ((document.getElementById("cloudtakSshKeyTypeSelect") || {}).value || ""),
+          }),
         })
           .then(function (r) { return r.json(); })
           .then(function (j) {
             if (!j || !j.ok) {
               sshMpStatus.textContent = (j && (j.error || j.message)) || "SSH setup failed.";
+              refreshCloudtakHostStatus();
               return;
             }
             if (cloudtakPassInput) cloudtakPassInput.value = "";
@@ -5796,8 +6615,12 @@
             sshMpStatus.textContent = formatCloudtakSshResult(j, j.detectOk === false
               ? "SSH key installed and test passed, but CloudTAK was not detected."
               : "SSH key installed. Test passed. CloudTAK detected.");
+            refreshCloudtakHostStatus();
           })
-          .catch(function (err) { sshMpStatus.textContent = err.message || "SSH setup failed."; })
+          .catch(function (err) {
+            sshMpStatus.textContent = err.message || "SSH setup failed.";
+            refreshCloudtakHostStatus();
+          })
           .finally(function () { setupBtn.disabled = false; });
       });
     }
@@ -5817,8 +6640,12 @@
           .then(function (r) { return r.json(); })
           .then(function (j) {
             keyStatus.textContent = j.ok ? "Key saved to " + (j.path || "data/ssh") : (j.error || "Upload failed");
+            refreshCloudtakHostStatus();
           })
-          .catch(function (err) { keyStatus.textContent = err.message || "Upload failed."; });
+          .catch(function (err) {
+            keyStatus.textContent = err.message || "Upload failed.";
+            refreshCloudtakHostStatus();
+          });
       });
     }
     var testEmailBtn = document.getElementById("cloudtakMarketplaceTestEmailBtn");
@@ -5896,6 +6723,9 @@
       } else if (data && data.sudoSetup === "password") {
         lines.push("  • " + (getSshPrivilegeCmd() === "dzdo" ? "dzdo" : "Sudo") + ": using stored password for privileged commands");
       }
+      if (data && data.takAdmin) {
+        lines.push("  • TAK Admin API: " + (data.takAdmin.ok ? "OK" : String(data.takAdmin.message || "failed")));
+      }
       return lines.join("\n");
     }
 
@@ -5967,6 +6797,7 @@
             username,
             password,
             privilegeCmd: getSshPrivilegeCmd(),
+            keyType: ((document.getElementById("sshKeyTypeSelect") || {}).value || ""),
           });
           if (passInput) passInput.value = "";
           lastSshTestPassed = !!data.testPassed;
@@ -6648,6 +7479,9 @@
         }
         if (id === "portal-database" && typeof window.startLegacyImportStatus === "function") {
           window.startLegacyImportStatus();
+        }
+        if (id === "cloudtak-marketplace" && typeof window.refreshCloudtakHostStatus === "function") {
+          window.refreshCloudtakHostStatus();
         }
       }
 

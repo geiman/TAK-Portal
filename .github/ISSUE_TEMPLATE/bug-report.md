@@ -2,8 +2,8 @@
 name: Bug Report
 about: Create a report to help us improve
 title: ''
-labels: bug, enhancement
-assignees: AdventureSeeker423
+labels: bug
+assignees: ValleyTacticalSolutions
 
 ---
 

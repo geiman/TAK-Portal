@@ -1,0 +1,177 @@
+/**
+ * Proof: data package upload must pass Marti `Groups` query params so TAK does
+ * not assign every group from the uploading certificate.
+ */
+const assert = require("assert");
+const dataPackagesSvc = require("../services/dataPackages.service");
+
+const {
+  buildMissionUploadParams,
+  normalizeGroupsList,
+  groupsMetadataValue,
+  metadataStringPutConfig,
+  parseExpirationMillis,
+  pickPackageRecord,
+  packageNamesEqual,
+  planContentAddressedDelete,
+} = dataPackagesSvc;
+
+assert.deepStrictEqual(normalizeGroupsList([" FL Interop ", "", "DAVIS Main"]), [
+  "FL Interop",
+  "DAVIS Main",
+]);
+assert.deepStrictEqual(normalizeGroupsList('["FL Interop","DAVIS Main"]'), [
+  "FL Interop",
+  "DAVIS Main",
+]);
+assert.strictEqual(groupsMetadataValue(["FL Interop", "DAVIS Main"]), "FL Interop,DAVIS Main");
+
+const params = buildMissionUploadParams({
+  hash: "abc123",
+  filename: "TDOT Cameras - Chattanooga",
+  creatorUid: "admin",
+  groups: ["FL Interop", "DAVIS Main"],
+  keywords: ["missionpackage", "alpha"],
+  mimetype: "application/zip",
+});
+
+assert.ok(params instanceof URLSearchParams, "missionupload params should be URLSearchParams");
+assert.strictEqual(params.get("hash"), "abc123");
+assert.strictEqual(params.get("filename"), "TDOT Cameras - Chattanooga");
+assert.strictEqual(params.get("creatorUid"), "admin");
+assert.strictEqual(params.get("mimetype"), "application/zip");
+
+const keywords = params.getAll("keyword");
+assert.deepStrictEqual(keywords, ["missionpackage", "alpha"]);
+
+const groups = params.getAll("Groups");
+assert.deepStrictEqual(
+  groups,
+  ["FL Interop", "DAVIS Main"],
+  "Groups must be repeated query params (capital G)"
+);
+assert.strictEqual(params.getAll("groups").length, 0, "must not use lowercase groups");
+
+const qs = params.toString();
+assert.ok(
+  qs.includes("Groups=FL+Interop") || qs.includes("Groups=FL%20Interop"),
+  "query string must include Groups=FL Interop"
+);
+assert.ok(qs.includes("Groups=DAVIS+Main") || qs.includes("Groups=DAVIS%20Main"));
+
+// Without selected groups, still add missionpackage keyword and omit Groups.
+const bare = buildMissionUploadParams({
+  hash: "deadbeef",
+  filename: "pack.zip",
+  creatorUid: "",
+});
+assert.strictEqual(bare.get("creatorUid"), "tak-portal");
+assert.deepStrictEqual(bare.getAll("keyword"), ["missionpackage"]);
+assert.strictEqual(bare.getAll("Groups").length, 0);
+
+const putCfg = metadataStringPutConfig();
+assert.strictEqual(putCfg.headers["Content-Type"], "application/json");
+assert.strictEqual(
+  putCfg.transformRequest[0]("FL Interop"),
+  '"FL Interop"',
+  "string metadata body must be JSON-encoded"
+);
+
+const uploadSrc = require("fs").readFileSync(
+  require("path").join(__dirname, "../services/dataPackages.service.js"),
+  "utf8"
+);
+assert.ok(
+  uploadSrc.includes("buildMissionUploadParams"),
+  "uploadDataPackage must build missionupload params via helper"
+);
+assert.ok(
+  uploadSrc.includes('params.append("Groups", group)'),
+  "upload must append case-sensitive Groups params"
+);
+
+const routeSrc = require("fs").readFileSync(
+  require("path").join(__dirname, "../routes/dataPackages.routes.js"),
+  "utf8"
+);
+assert.ok(
+  /uploadDataPackage\([\s\S]*groups/.test(routeSrc),
+  "upload route must pass selected groups into uploadDataPackage"
+);
+assert.ok(
+  !/metaPatch\.groups\s*=/.test(routeSrc),
+  "upload route must not rely on post-upload groups metadata PATCH"
+);
+
+assert.strictEqual(parseExpirationMillis(""), null);
+assert.strictEqual(parseExpirationMillis("none"), null);
+assert.strictEqual(parseExpirationMillis("2027-09-10T19:08:00"), Date.parse("2027-09-10T19:08:00"));
+assert.strictEqual(parseExpirationMillis(1700000000), 1700000000000);
+assert.throws(() => parseExpirationMillis("not-a-date"), /invalid/i);
+
+assert.ok(
+  /expiration/.test(routeSrc) && /parseExpirationMillis/.test(routeSrc),
+  "upload route must accept optional expiration"
+);
+
+const twinHash = "2a4590d7141026b5b3cde9dffd097f27c40fe4d2247b7844c35371679d40a661";
+const twinRows = [
+  {
+    hash: twinHash,
+    filename: "TDOT Cameras - Test",
+    groups: "Hogwarts Co CAD_READ,MA - Test MA",
+  },
+  {
+    hash: twinHash,
+    filename: "TDOT Cameras - Chattanooga",
+    groups: "Davis Main",
+  },
+];
+assert.ok(packageNamesEqual("TDOT Cameras - Test", "TDOT Cameras - Test.zip"));
+assert.strictEqual(
+  pickPackageRecord(twinRows, { hash: twinHash, name: "TDOT Cameras - Chattanooga" }).filename,
+  "TDOT Cameras - Chattanooga"
+);
+assert.strictEqual(
+  pickPackageRecord(twinRows, { hash: twinHash, name: "TDOT Cameras - Test" }).groups,
+  "Hogwarts Co CAD_READ,MA - Test MA"
+);
+assert.strictEqual(
+  pickPackageRecord(twinRows, { hash: twinHash, name: "Missing Name" }),
+  null,
+  "named lookup must not fall back to a hash twin"
+);
+assert.strictEqual(
+  pickPackageRecord(twinRows, { hash: twinHash }).filename,
+  "TDOT Cameras - Test",
+  "hash-only lookup may use first row"
+);
+
+const simplePlan = planContentAddressedDelete(twinRows, {
+  hash: twinHash,
+  name: "",
+});
+assert.strictEqual(simplePlan.mode, "simple");
+assert.strictEqual(simplePlan.keep.length, 0);
+
+const twinPlan = planContentAddressedDelete(twinRows, {
+  hash: twinHash,
+  name: "TDOT Cameras - Test",
+});
+assert.strictEqual(twinPlan.mode, "restore_siblings");
+assert.strictEqual(twinPlan.keep.length, 1);
+assert.strictEqual(twinPlan.keep[0].filename, "TDOT Cameras - Chattanooga");
+
+const missingPlan = planContentAddressedDelete(twinRows, {
+  hash: twinHash,
+  name: "Does Not Exist",
+});
+assert.strictEqual(missingPlan.mode, "missing");
+
+assert.ok(
+  /deleteDataPackage\(hash,\s*\{\s*fileName/.test(routeSrc) ||
+    /deleteDataPackage\(\s*hash,\s*\{\s*fileName/.test(routeSrc),
+  "delete route must pass fileName so hash twins are preserved"
+);
+
+console.log("dataPackages.uploadGroups.test.js: ok");

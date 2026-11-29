@@ -659,13 +659,18 @@
   filter: brightness(0.95);
 }
 
-.userQrModal {
-  max-width: 480px;
+#qrOverlay .userQrModal {
+  width: min(520px, 96vw);
+  max-width: 520px;
+  /* Grow with details when the viewport allows; no inner scrollbar. */
+  max-height: calc(100dvh - 24px);
+  overflow: hidden;
 }
 .userQrSingleCol {
   text-align: center;
   margin: 0 auto;
-  max-width: 320px;
+  width: 100%;
+  max-width: none;
 }
 .userQrPairImg {
   max-width: 280px;
@@ -674,24 +679,37 @@
   border-radius: 14px;
   display: block;
   margin: 0 auto;
+  transition: max-width 0.15s ease;
+}
+#qrOverlay .userQrModal.qr-details-open .userQrPairImg {
+  max-width: 220px;
 }
 .userQrPairActions {
-  gap: 10px;
+  gap: 8px;
   margin-top: 14px;
   justify-content: stretch;
   flex-wrap: nowrap;
+  width: 100%;
 }
 .userQrPairActions .btn {
+  flex: 1 1 0;
   width: auto;
   min-width: 0;
   max-width: none;
   white-space: nowrap;
+  padding-left: 8px;
+  padding-right: 8px;
+  box-sizing: border-box;
 }
-.userQrPairActions .btn#qrSaveBtn {
-  flex: 2 1 0;
-}
-.userQrPairActions .btn#qrCopyBtn {
-  flex: 1 1 0;
+.qrDetailsPanel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  text-align: left;
+  line-height: 1.7;
+  word-break: break-all;
+  user-select: text;
 }
 .qrPacketBtn {
   background: #2e7d32;
@@ -733,8 +751,8 @@
   display: flex;
   flex-direction: column;
   width: min(1280px, 100%);
-  height: min(92vh, 100%);
-  max-height: 100%;
+  height: min(92vh, 100dvh - 24px);
+  max-height: min(92vh, 100dvh - 24px);
   min-height: 0;
   overflow: hidden;
 }
@@ -757,7 +775,9 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 #membersOverlay .membersSplit {
   flex: 1 1 0%;
@@ -985,7 +1005,6 @@
   align-items: center;
   gap: 10px;
   margin-top: 12px;
-  padding-top: 12px;
   flex-wrap: wrap;
 }
 #membersOverlay .membersMassFooter .msg {
@@ -994,6 +1013,49 @@
 body.noScroll .main {
   overflow: hidden !important;
 }
+@media (max-height: 900px) and (min-width: 991px) {
+  #membersOverlay {
+    align-items: flex-start;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  #membersOverlay .membersModal {
+    flex: 0 0 auto;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    margin-block: auto;
+  }
+  #membersOverlay .modalHeader {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    background: var(--raised);
+  }
+  #membersOverlay .modalBody,
+  #membersOverlay .membersSplit,
+  #membersOverlay .membersSplit.has-mass,
+  #membersOverlay.has-delegate .membersSplit,
+  #membersOverlay .membersSplitPane,
+  #membersOverlay .membersDelegatePane,
+  #membersOverlay.has-delegate .membersDelegatePane {
+    flex: 0 0 auto;
+    min-height: auto;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  #membersOverlay .membersListBox,
+  #membersOverlay .membersMassListBox,
+  #membersOverlay .membersDelegatePane .membersMassListBox {
+    flex: 0 0 auto;
+    min-height: 8rem;
+    max-height: min(36dvh, 18rem);
+  }
+}
+
 @media (max-width: 990px) {
   #membersOverlay {
     padding: 0;
@@ -1200,14 +1262,7 @@ body.noScroll .main {
     margin-top: 4px;
   }
   #membersOverlay .membersMassFooter {
-    position: sticky;
-    bottom: 0;
-    z-index: 4;
-    background: var(--raised);
     margin-top: 12px;
-    padding-top: 12px;
-    padding-bottom: max(12px, env(safe-area-inset-bottom));
-    box-shadow: 0 -10px 16px var(--raised);
     flex-wrap: wrap;
   }
   #membersOverlay .membersMassFooter .btn {
@@ -1250,6 +1305,12 @@ body.noScroll .main {
         <div class="row userQrPairActions">
           <button class="btn success" type="button" id="qrSaveBtn" disabled>Save Image</button>
           <button class="btn" type="button" id="qrCopyBtn" disabled>Copy URL</button>
+          <button class="btn" type="button" id="qrDetailsBtn" disabled>Show Details</button>
+        </div>
+        <div id="qrDetailsPanel" class="qrDetailsPanel" style="display:none;">
+          <div><strong>Host:</strong> <span id="qrDetailHost"></span></div>
+          <div><strong>Username:</strong> <span id="qrDetailUser"></span></div>
+          <div><strong>Password:</strong> <span id="qrDetailPass"></span></div>
         </div>
       </div>
       <div class="maQrPacketFooter">
@@ -1294,7 +1355,7 @@ body.noScroll .main {
               <option value="no">No</option>
               <option value="yes">Yes</option>
             </select>
-            <input id="editExpireAt" type="datetime-local" style="min-width: 240px;" />
+            <input id="editExpireAt" type="datetime-local" style="min-width: 0; width: 100%; max-width: 100%; box-sizing: border-box;" />
           </div>
         </label>
 
@@ -1520,7 +1581,7 @@ body.noScroll .main {
             </div>
           </div>
 
-          <div class="membersMassFooter row">
+          <div class="modalStickyFooter membersMassFooter row">
             <span id="massMsg" class="msg"></span>
             <button class="btn" id="massSkipBtn" type="button" style="display:none;">Skip Group Assignment</button>
             <button class="btn success" id="massApplyBtn" type="button">ASSIGN FOR SELECTED AGENCIES</button>
@@ -1546,9 +1607,10 @@ body.noScroll .main {
   </div>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="/enrollDetails.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js" integrity="sha384-JcnsjUPPylna1s1fvi1u12X5qjY5OL56iySh75FdtrwhO/SWXgMjoVqcKyIIWOLk" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js" integrity="sha384-mZT2gIty7ZDdOGkxfP6joZcYdMW1Jvj9dRlfpTmaJAKKXTqzygtB22k7FLe+KZC1" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js" integrity="sha384-ZZ1pncU3bQe8y31yfZdMFdSpttDoPmOZg2wguVK9almUodir1PghgT0eY7Mrty8H" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script>
 const CAN_SEE_GROUPS = <%= typeof perm === "function" && perm("page.groups") ? "true" : "false" %>;
 const ENROLLMENT_FLYER_HTML = <%- JSON.stringify(typeof enrollmentFlyerHtml !== "undefined" ? enrollmentFlyerHtml : "") %>;
@@ -2187,6 +2249,15 @@ const qrCopyBtn = document.getElementById("qrCopyBtn");
 const qrSaveBtn = document.getElementById("qrSaveBtn");
 const qrDownloadPacketBtn = document.getElementById("qrDownloadPacketBtn");
 const qrMsg = document.getElementById("qrMsg");
+const qrDetailsBtn = document.getElementById("qrDetailsBtn");
+const qrDetailsPanel = document.getElementById("qrDetailsPanel");
+
+function hideQrDetails() {
+  if (qrDetailsPanel) qrDetailsPanel.style.display = "none";
+  if (qrDetailsBtn) qrDetailsBtn.textContent = "Show Details";
+  const modal = qrOverlay?.querySelector(".userQrModal");
+  if (modal) modal.classList.remove("qr-details-open");
+}
 const emailPacketSendBtn = document.getElementById("emailPacketSendBtn");
 const emailPacketTo = document.getElementById("emailPacketTo");
 
@@ -2232,6 +2303,7 @@ async function ensureEnrollmentQrReady(item) {
 
 function setQrPacketButtonsEnabled(enabled) {
   if (qrCopyBtn) qrCopyBtn.disabled = !enabled;
+  if (qrDetailsBtn) qrDetailsBtn.disabled = !enabled;
   if (qrSaveBtn) qrSaveBtn.disabled = !enabled;
   if (qrDownloadPacketBtn) qrDownloadPacketBtn.disabled = !enabled;
   if (emailPacketSendBtn) emailPacketSendBtn.disabled = !enabled;
@@ -2243,6 +2315,7 @@ function openQrModal(item){
   qrTitle.textContent = `Enrollment QR — ${formatMutualAidTypeLabel(item.type) || item.type} — ${item.title}`;
   qrActiveId = item.id;
   qrActiveItem = item;
+  hideQrDetails();
   if (emailPacketTo) emailPacketTo.value = "";
 
   const cached = enrollmentQrByItemId.get(String(item.id));
@@ -2284,6 +2357,19 @@ qrCopyBtn.onclick = async () => {
   if (!qrEnrollUrl) return;
   await copyToClipboard(qrEnrollUrl);
   setMsg(qrMsg, "Copied!", true);
+};
+qrDetailsBtn.onclick = () => {
+  if (!qrDetailsPanel) return;
+  if (qrDetailsPanel.style.display !== "none") return hideQrDetails();
+  const d = window.EnrollDetails.parseEnrollUrl(qrEnrollUrl);
+  if (!d) return setMsg(qrMsg, "No details available.", false);
+  document.getElementById("qrDetailHost").textContent = d.host;
+  document.getElementById("qrDetailUser").textContent = d.username;
+  document.getElementById("qrDetailPass").textContent = d.password;
+  qrDetailsPanel.style.display = "block";
+  qrDetailsBtn.textContent = "Hide Details";
+  const modal = qrOverlay?.querySelector(".userQrModal");
+  if (modal) modal.classList.add("qr-details-open");
 };
 qrSaveBtn.onclick = () => {
   if (!qrActiveId) return;
@@ -2391,10 +2477,36 @@ if (emailPacketSendBtn) emailPacketSendBtn.onclick = emailDeploymentPacket;
 //   DP_COLOR_BLUE, DP_COLOR_DARK_BLUE, ... DP_COLOR_YELLOW
 //   DP_ROLE_TEAM_MEMBER, DP_ROLE_TEAM_LEAD, ... DP_ROLE_K9
 const SETTINGS = <%- JSON.stringify(settings || {}) %>;
+const ATAK_APK = <%- JSON.stringify(typeof atakApk !== "undefined" && atakApk ? atakApk : {}) %>;
 
 function getSetting(key) {
   const v = SETTINGS ? SETTINGS[key] : "";
   return String(v ?? "").trim();
+}
+
+function getPortalPublicBase() {
+  const fromSettings = String(getSetting("TAK_PORTAL_PUBLIC_URL") || "")
+    .trim()
+    .replace(/\/+$/, "");
+  if (fromSettings) return fromSettings;
+  try {
+    return String(window.location.origin || "").replace(/\/+$/, "");
+  } catch (_) {
+    return "";
+  }
+}
+
+function getAtakDownloadUrlForPacket() {
+  const playStore =
+    "https://play.google.com/store/apps/details?id=com.atakmap.app.civ";
+  const publicPath =
+    ATAK_APK && ATAK_APK.uploaded
+      ? String(ATAK_APK.publicDownloadUrl || "").trim()
+      : "";
+  if (!publicPath) return playStore;
+  const base = getPortalPublicBase();
+  if (!base) return publicPath;
+  return `${base}${publicPath.startsWith("/") ? publicPath : `/${publicPath}`}`;
 }
 
 // If a color/role definition is blank, don't include it.
@@ -2459,10 +2571,11 @@ function makeQrDataUrl(text, cellSize = 8, margin = 2) {
 
 const appStoreQrCache = new Map();
 function getCachedAppStoreQr(name, url) {
-  const hit = appStoreQrCache.get(name);
+  const key = `${name}\0${url}`;
+  const hit = appStoreQrCache.get(key);
   if (hit) return hit;
   const dataUrl = makeQrDataUrl(url, 10, 2);
-  appStoreQrCache.set(name, dataUrl);
+  appStoreQrCache.set(key, dataUrl);
   return dataUrl;
 }
 
@@ -2921,9 +3034,7 @@ async function renderEnrollmentFlyerPageImage(qrDataUrl, itakQrDataUrl = "") {
     "Mutual Aid Channel";
   const eventName = String(qrActiveItem?.title || "").trim() || "Mutual Aid Operation";
   const typeLabel = formatMutualAidTypeLabel(qrActiveItem?.type) || "Event";
-  const portalBase = String(getSetting("TAK_PORTAL_PUBLIC_URL") || "")
-    .trim()
-    .replace(/\/+$/, "");
+  const portalBase = getPortalPublicBase();
   const requestAccessUrl = portalBase
     ? `${portalBase}/request-access`
     : "/request-access";
@@ -3326,7 +3437,7 @@ async function buildDeploymentPacketPdf() {
     let y = margin;
 
     const takAwareUrl = "https://apps.apple.com/us/app/tak-aware/id6738631659";
-    const atakUrl = "https://play.google.com/store/apps/details?id=com.atakmap.app.civ";
+    const atakUrl = getAtakDownloadUrlForPacket();
     const takAwareQr = getCachedAppStoreQr("takAware", takAwareUrl);
     const atakQr = getCachedAppStoreQr("atak", atakUrl);
 

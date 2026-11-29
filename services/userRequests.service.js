@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { isValidEmail } = require("./safeRegex");
 const agenciesStore = require("./agencies.service");
 const accessSvc = require("./access.service");
 const store = require("./userRequests.store");
@@ -11,7 +12,7 @@ const { getBool } = require("./env");
 
 function genId() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
 }
 
 function genReviewToken() {
@@ -20,6 +21,11 @@ function genReviewToken() {
 
 function normalizeEmail(v) {
   return String(v || "").trim().toLowerCase();
+}
+
+function normalizeRequestPhone(raw) {
+  if (!usersSvc.isUserPhoneNumberFieldEnabled()) return "";
+  return String(raw ?? "").trim().slice(0, 40);
 }
 
 function normalizeStr(v) {
@@ -471,6 +477,16 @@ function validateCreate(input) {
     agency
   );
   const radioCallsign = normalizeStr(input.radioCallsign);
+  const phone = normalizeRequestPhone(input.phone);
+  if (phone) {
+    const consentOn =
+      String(settingsSvc.get("SMS_CONSENT_ENABLED", "false")).toLowerCase() === "true" &&
+      String(settingsSvc.get("SMS_CONSENT_TEXT", "")).trim() !== "";
+    const agreed = ["1", "true", "on", "yes"].includes(String(input.smsConsent ?? "").toLowerCase());
+    if (consentOn && !agreed) {
+      throw new Error("Please agree to the SMS consent notice to provide a phone number");
+    }
+  }
   const otherAgency = normalizeStr(input.otherAgency);
   const otherReason = normalizeStr(input.otherReason);
   const requestedAgency = normalizeRequestedAgencyFields(input || {});
@@ -478,13 +494,15 @@ function validateCreate(input) {
   if (!firstName) throw new Error("First Name is required");
   if (!lastName) throw new Error("Last Name is required");
   if (!email) throw new Error("Email Address is required");
-  if (!/^\S+@\S+\.[A-Za-z]{2,}$/.test(email)) {
+  if (!isValidEmail(email)) {
     throw new Error("Email Address must be valid");
   }
   if (!badgeNumber) throw new Error("Badge Number is required");
-  if (!/^[A-Za-z0-9._-]+$/.test(badgeNumber)) {
-    throw new Error("Badge Number can only contain letters, numbers, periods, dashes, and underscores");
-  }
+  const badgeTokenErr = accessSvc.validateTakUsernameToken(
+    badgeNumber,
+    "Badge Number"
+  );
+  if (badgeTokenErr) throw new Error(badgeTokenErr);
   if (!agencySuffix) throw new Error("Agency is required");
 
   const isOther = agencySuffix === "__other__";
@@ -497,6 +515,19 @@ function validateCreate(input) {
       "REQUEST_ACCESS_REQUIRE_ALL_AGENCY_DETAILS",
       false
     );
+    if (requestedAgency.suffix) {
+      const suffixErr = accessSvc.validateTakUsernameToken(
+        requestedAgency.suffix,
+        "Username Suffix/Prefix"
+      );
+      if (suffixErr) throw new Error(suffixErr);
+      const previewUsername = accessSvc.buildUsernameWithAgencyToken(
+        badgeNumber,
+        requestedAgency
+      );
+      const usernameErr = accessSvc.validateTakUsername(previewUsername);
+      if (usernameErr) throw new Error(usernameErr);
+    }
     if (requireAllAgencyDetails) {
       const gpErr = agenciesStore.validateGroupPrefix(requestedAgency.groupPrefix);
       if (gpErr) throw new Error(gpErr);
@@ -517,7 +548,7 @@ function validateCreate(input) {
 
   if (!isOther) {
     if (!agency) throw new Error("Selected agency is not valid");
-    if (!agenciesStore.isAgencyPublicEnrollmentEligible(agency)) {
+    if (!agenciesStore.isAgencyRequestAccessEligible(agency)) {
       throw new Error(
         "The selected agency is not currently accepting access requests."
       );
@@ -529,6 +560,10 @@ function validateCreate(input) {
         "The email provided does not match the selected agency's email domain"
       );
     }
+
+    const previewUsername = buildUsernameForAgency(badgeNumber, agency);
+    const usernameErr = accessSvc.validateTakUsername(previewUsername);
+    if (usernameErr) throw new Error(usernameErr);
   }
 
   return {
@@ -537,6 +572,7 @@ function validateCreate(input) {
     email,
     badgeNumber,
     radioCallsign,
+    phone,
     agencySuffix,
     otherAgency,
     otherReason,
@@ -607,7 +643,8 @@ function shouldAutoApproveRequest(agency, validated) {
   const defaultTpl = templatesStore.getDefaultTemplateForAgency(agency.suffix);
   if (!defaultTpl) return false;
   const list = agenciesStore.domainsListFromStored(agency.lookupDomain);
-  if (list.length > 0 && !agenciesStore.emailDomainInAgencyList(validated.email, agency.lookupDomain)) {
+  if (list.length === 0) return false;
+  if (!agenciesStore.emailDomainInAgencyList(validated.email, agency.lookupDomain)) {
     return false;
   }
   return true;
@@ -624,6 +661,7 @@ async function tryAutoApproveRequest(agency, validated, reqObj) {
       firstName: validated.firstName,
       lastName: validated.lastName,
       radioCallsign: validated.radioCallsign,
+      phone: validated.phone,
       templateIndex: String(defaultTpl.name || "").trim(),
       permissions: "user",
     },
@@ -682,6 +720,7 @@ async function createRequest(input) {
     email: v.email,
     badgeNumber: v.badgeNumber,
     radioCallsign: v.radioCallsign || null,
+    phone: v.phone || null,
     agencySuffix: v.agencySuffix,
     agencyName: agency ? String(agency.name || "").trim() : null,
     otherAgency: v.agencySuffix === "__other__" ? v.otherAgency : null,
@@ -806,7 +845,7 @@ Review Request: ${reviewUrl}
 Name: ${reqObj.lastName}, ${reqObj.firstName}
 Email: ${reqObj.email}
 Badge: ${reqObj.badgeNumber}
-${reqObj.radioCallsign ? `Radio Callsign: ${reqObj.radioCallsign}\n` : ""}Agency: ${
+${reqObj.radioCallsign ? `Radio Callsign: ${reqObj.radioCallsign}\n` : ""}${reqObj.phone ? `Phone: ${reqObj.phone}\n` : ""}Agency: ${
             reqObj.agencyName ||
             reqObj.otherAgency ||
             reqObj.agencySuffix
@@ -822,6 +861,11 @@ ${otherAgencyDetailsText}${reasonLine}`,
   ${
     reqObj.radioCallsign
       ? `<strong>Radio Callsign:</strong> ${escapeHtml(reqObj.radioCallsign)}<br/>`
+      : ""
+  }
+  ${
+    reqObj.phone
+      ? `<strong>Phone:</strong> ${escapeHtml(reqObj.phone)}<br/>`
       : ""
   }
   <strong>Agency:</strong> ${

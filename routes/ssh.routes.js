@@ -2,6 +2,18 @@ const router = require("express").Router();
 const takSshSvc = require("../services/takSsh.service");
 const settingsSvc = require("../services/settings.service");
 const auditSvc = require("../services/auditLog.service");
+const takMartiSvc = require("../services/takMartiCerts.service");
+
+/** Marti admin-cert check (GET /api/util/isAdmin) shown with the SSH test; omitted when TAK is not set up. */
+async function takAdminCheck() {
+  try {
+    const r = await takMartiSvc.checkMartiAdminAccess();
+    if (!r || r.skipped) return undefined;
+    return { ok: !!r.ok, message: r.message };
+  } catch (_) {
+    return undefined;
+  }
+}
 
 router.get("/status", (req, res) => {
   try {
@@ -32,7 +44,7 @@ router.get("/status", (req, res) => {
 
 router.post("/generate-key", (req, res) => {
   try {
-    const keyStatus = takSshSvc.ensureLocalSshKeyPair();
+    const keyStatus = takSshSvc.ensureLocalSshKeyPair(req.body?.keyType);
     auditSvc.auditFromRequest(req, {
       action: "SSH_GENERATE_KEY",
       targetType: "ssh",
@@ -196,6 +208,7 @@ router.post("/test-connection", async (req, res) => {
       testPassed: true,
       loginOk: true,
       privilegedOk: true,
+      takAdmin: await takAdminCheck(),
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
@@ -220,13 +233,16 @@ router.post("/setup", async (req, res) => {
       });
     }
 
-    const keyStatus = takSshSvc.ensureLocalSshKeyPair();
+    // Blank means "keep the current key" (null); only a chosen type forces a new key.
+    const keyType = String(body.keyType || "").trim() ? takSshSvc.normalizeSshKeyType(body.keyType) : null;
+    const keyStatus = takSshSvc.ensureLocalSshKeyPair(keyType);
     const handshake = await takSshSvc.onboardTakSshWithPassword({
       host,
       port,
       username,
       password,
       privilegeCmd: body.privilegeCmd,
+      keyType,
     });
     if (!handshake?.ok) {
       return res.status(400).json({
@@ -273,6 +289,7 @@ router.post("/setup", async (req, res) => {
       testPassed: true,
       loginOk: true,
       privilegedOk: true,
+      takAdmin: await takAdminCheck(),
     });
   } catch (err) {
     return res.status(400).json({ ok: false, error: err?.message || String(err) });

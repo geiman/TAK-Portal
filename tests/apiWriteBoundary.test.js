@@ -19,6 +19,8 @@ const db = require("../services/db");
 
 (async () => {
   agenciesStore.load = () => [];
+  // No admin group yet, so the agency create goes on to createGroup.
+  directoryRepo.getGroupById = async () => null;
   let groupWrites = 0;
   groupsSvc.createGroup = async () => {
     groupWrites += 1;
@@ -157,7 +159,11 @@ const db = require("../services/db");
   const made = [];
   groupsSvc.createGroup = async (n) => { made.push(n); return { pk: n, name: n }; };
   let calls = 0;
-  const twoTitles = { agencyEnabled: true, agencyTitles: ["Main", "Ops"], countyEnabled: false, regionEnabled: false, stateEnabled: true, stateTitles: ["Interop"], countyTitles: [], regionTitles: [] };
+  const twoTitles = {
+    agencyEnabled: true, countyEnabled: false, regionEnabled: false, stateEnabled: true,
+    agencySlots: [{ title: "Main", behavior: "both", private: "no" }, { title: "Ops", behavior: "both", private: "no" }],
+    stateSlots: [{ title: "Interop", behavior: "both" }], countySlots: [], regionSlots: [],
+  };
   const gr = await autoGroups.ensureAutoCreateGroupsForAgency(dry.preview, null, {
     config: twoTitles, regionName: null, stillRunning: async () => ++calls <= 1,
   });

@@ -27,6 +27,42 @@ function normalizeSuffix(value) {
   return String(value || "").trim().toLowerCase();
 }
 
+/**
+ * TAK Server username rules (same as TAK Server's user create page).
+ * Final Authentik/TAK usernames must match or the account gets no groups/channels.
+ */
+const TAK_USERNAME_MIN_LEN = 4;
+const TAK_USERNAME_CHAR_RE = /^[A-Za-z0-9._-]+$/;
+const TAK_USERNAME_INVALID_MSG =
+  "Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens.";
+
+function isValidTakUsernameCharset(value) {
+  return TAK_USERNAME_CHAR_RE.test(String(value || ""));
+}
+
+/** Validate a full username (badge + agency token) the same way TAK Server does. */
+function validateTakUsername(username) {
+  const u = String(username || "").trim();
+  if (!u || u.length < TAK_USERNAME_MIN_LEN || !TAK_USERNAME_CHAR_RE.test(u)) {
+    return TAK_USERNAME_INVALID_MSG;
+  }
+  return null;
+}
+
+/**
+ * Validate a username part (badge base or agency suffix/prefix token).
+ * Charset only — min length is enforced on the constructed username.
+ */
+function validateTakUsernameToken(token, label) {
+  const t = String(token || "").trim();
+  const name = String(label || "").trim() || "Username identifier";
+  if (!t) return `${name} is required`;
+  if (!TAK_USERNAME_CHAR_RE.test(t)) {
+    return `${name} can only contain letters, numbers, dots, underscores and hyphens`;
+  }
+  return null;
+}
+
 function normalizeGroupList(raw) {
   if (!raw) return [];
   return String(raw)
@@ -344,13 +380,15 @@ async function ensureAllAgenciesAdminGroup() {
   const [existing] = await directoryRepo.getGroupsByNames([ALL_AGENCIES_ADMIN_GROUP_NAME]);
   if (existing) return existing;
   const groupsSvc = require("./groups.service");
+  const { markHiddenAttributes } = require("./portalHidden.util");
+  // Hidden like per-agency admin groups; GROUPS_HIDDEN_PREFIXES no longer covers it after migration.
   return groupsSvc.createGroup(ALL_AGENCIES_ADMIN_GROUP_NAME, {
-    attributes: {
+    attributes: markHiddenAttributes({
       created_at: new Date().toISOString(),
       created_type: "Portal",
       created_type_detail: "All Agencies",
       description: "Agency admin for all agencies, including agencies added later",
-    },
+    }),
   });
 }
 
@@ -1187,6 +1225,14 @@ async function syncPortalRoleGroups(userId, opts = {}) {
 
   const directoryRepo = require("./directoryRepo.service");
   const agenciesStore = require("./agencies.service");
+  const desiredRole = String(opts.role || "").trim().toLowerCase();
+  if (desiredRole === "agency_admin") {
+    const agencyAdminGroupSvc = require("./agencyAdminGroup.service");
+    await agencyAdminGroupSvc.ensureAgencyAdminGroupsForSuffixes(
+      opts.managedAgencySuffixes
+    );
+  }
+
   const names = [];
   const agencies = agenciesStore.load() || [];
   for (const a of agencies) {
@@ -1201,7 +1247,13 @@ async function syncPortalRoleGroups(userId, opts = {}) {
   }
   const wantsAllAgencies = opts.role === "agency_admin" && !!opts.allAgencies;
   if (wantsAllAgencies) await ensureAllAgenciesAdminGroup();
-  const allGroups = opts.allGroups || (await directoryRepo.getGroupsByNames(names));
+  // Re-fetch after ensure so newly created AgencyAdmin groups are visible.
+  const fetchedGroups = await directoryRepo.getGroupsByNames(names);
+  const byPk = new Map();
+  for (const g of [...(Array.isArray(opts.allGroups) ? opts.allGroups : []), ...fetchedGroups]) {
+    if (g && g.pk != null) byPk.set(String(g.pk), g);
+  }
+  const allGroups = Array.from(byPk.values());
   const currentGroupIds = Array.isArray(opts.currentGroupIds)
     ? opts.currentGroupIds
     : Array.isArray(target.groups)
@@ -1284,6 +1336,12 @@ module.exports = {
   userManagesAllAgencies,
   ensureAllAgenciesAdminGroup,
   normalizeSuffix,
+  TAK_USERNAME_MIN_LEN,
+  TAK_USERNAME_CHAR_RE,
+  TAK_USERNAME_INVALID_MSG,
+  isValidTakUsernameCharset,
+  validateTakUsername,
+  validateTakUsernameToken,
   normalizeGroupList,
   getAgencyAdminGroupName,
   getAllAgencyAdminGroupNames,

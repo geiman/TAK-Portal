@@ -1,6 +1,7 @@
 require("dotenv").config({ quiet: true });
 
 const db = require("./services/db");
+const { guardedAxios } = require("./services/outboundUrl");
 const settingsSvc = require("./services/settings.service");
 const jsonImport = require("./services/jsonImport.service");
 const directorySync = require("./services/directorySync.service");
@@ -20,9 +21,9 @@ function stripVersionPrefix(v) {
 
 async function writeAppUpdateMeta() {
   try {
-    const repo = process.env.GITHUB_REPO || "AdventureSeeker423/TAK-Portal";
+    const repo = process.env.GITHUB_REPO || "ValleyTacticalSolutions/TAK-Portal";
     const url = `https://api.github.com/repos/${repo}/releases/latest`;
-    const response = await axios.get(url, {
+    const response = await guardedAxios(axios).get(url, {
       timeout: 5000,
       headers: {
         Accept: "application/vnd.github+json",
@@ -138,6 +139,29 @@ async function main() {
   void directorySync.inboundSnapshot().catch((e) =>
     console.warn("[worker] initial snapshot:", e?.message || e)
   );
+
+  try {
+    const hiddenPrefixMigration = require("./services/hiddenPrefixMigration.service");
+    every(30 * 1000, () => hiddenPrefixMigration.runOnce());
+    // After first inbound has a chance to finish; re-entrant until complete.
+    setTimeout(() => {
+      void hiddenPrefixMigration.runOnce().catch((e) =>
+        console.warn("[worker] hidden-prefix migration:", e?.message || e)
+      );
+    }, 20 * 1000);
+  } catch (e) {
+    console.warn("[worker] hidden-prefix migration:", e?.message || e);
+  }
+
+  try {
+    const iconsetAutoImport = require("./services/iconsetAutoImport.service");
+    every(5 * 60 * 1000, () => iconsetAutoImport.runIfEnabled());
+    setTimeout(() => {
+      void iconsetAutoImport.runIfEnabled().catch(() => {});
+    }, 60 * 1000).unref?.();
+  } catch (e) {
+    console.warn("[worker] iconset auto-import:", e?.message || e);
+  }
 
   every(15 * 1000, writeTakDashboard);
   void writeTakDashboard();

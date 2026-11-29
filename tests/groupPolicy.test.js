@@ -67,6 +67,8 @@ assert.deepStrictEqual(
 );
 let c = policy.classifyProtectedGroup({ pk: "g2", name: "RCSO - Secret", ...owned(rcso, { attributes: { private: "yes" } }) });
 assert.deepStrictEqual(c.reasons, ["private"]);
+c = policy.classifyProtectedGroup({ pk: "g3", name: "RCSO - Quiet", ...owned(rcso, { attributes: { tak_portal_hidden: "true" } }) });
+assert.deepStrictEqual(c.reasons, ["hidden"]);
 c = policy.classifyProtectedGroup({ pk: "g-linked", name: "RCSO - Shared", ...owned(rcso) });
 assert.deepStrictEqual(c.reasons, ["mutual_aid"]);
 // MA record holding the local UUID while the group now reports its Authentik pk.

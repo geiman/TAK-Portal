@@ -95,6 +95,10 @@
   gap: 10px;
 }
 
+.approveEmailPwdRow.hasPhone{
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .approveFinalRow > label{
   margin: 0;
 }
@@ -168,6 +172,7 @@
     min-width: 0;
   }
   .approveEmailPwdRow,
+  .approveEmailPwdRow.hasPhone,
   .approveFinalRow{
     grid-template-columns: 1fr;
   }
@@ -202,6 +207,7 @@
   }
 
   .approveEmailPwdRow,
+  .approveEmailPwdRow.hasPhone,
   .approveFinalRow{
     grid-template-columns: 1fr;
   }
@@ -486,6 +492,8 @@ th.sortable:hover{
   <h1>Pending User Requests</h1>
   <%
     const usernamePrefixLabel = String((settings && settings.USERNAME_PREFIX_LABEL) || "").trim() || "Badge Number / Username";
+    const userPhoneFieldEnabled =
+      String((settings && settings.USER_PHONE_NUMBER_FIELD_ENABLED) || "").toLowerCase() === "true";
   %>
 
   <div class="card">
@@ -526,7 +534,18 @@ th.sortable:hover{
             <input type="hidden" name="requestId" />
 
             <label class="<%= (!isGlobalAdmin && isAgencyAdmin) ? 'agency-admin-badge-full' : '' %>"><%= usernamePrefixLabel %>
-              <input type="text" name="badge" placeholder="Enter <%= usernamePrefixLabel %>" required autocorrect="off" autocapitalize="off" spellcheck="false" autocomplete="off" />
+              <input
+                type="text"
+                name="badge"
+                placeholder="Enter <%= usernamePrefixLabel %>"
+                pattern="[A-Za-z0-9._\-]+"
+                title="Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens."
+                required
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                autocomplete="off"
+              />
             </label>
 
             <label style="<%= (!isGlobalAdmin && isAgencyAdmin) ? 'display:none;' : '' %>">Agency
@@ -541,7 +560,7 @@ th.sortable:hover{
               <input name="lastName" placeholder="Doe" required />
             </label>
 
-            <div class="approveEmailPwdRow">
+            <div class="approveEmailPwdRow<%= userPhoneFieldEnabled ? ' hasPhone' : '' %>">
               <label>Email (optional)
                 <input name="email" type="email" placeholder="example@agency.gov" />
               </label>
@@ -576,6 +595,12 @@ th.sortable:hover{
               <label>Radio Callsign (optional)
                 <input name="radioCallsign" type="text" placeholder="ex. T05 or C10 or B01G" autocomplete="off" />
               </label>
+
+              <% if (userPhoneFieldEnabled) { %>
+              <label>Phone (optional)
+                <input name="phone" type="tel" placeholder="ex. 555-555-0123" autocomplete="off" maxlength="40" />
+              </label>
+              <% } %>
             </div>
 
             <div class="approveFinalRow">
@@ -898,6 +923,10 @@ th.sortable:hover{
             : r.agencySuffix;
       const displayName = `${r.lastName || ''}, ${r.firstName || ''}`.replace(/^,\s*|,\s*$/g, '').trim();
       const submittedLabel = fmtDate(r.createdAt);
+      const email = String(r.email || '').trim();
+      const emailHtml = email
+        ? `<a href="mailto:${esc(email)}">${esc(email)}</a>`
+        : '—';
       return `
         <tr data-request-row="1" data-request-id="${esc(r.id)}">
           <td class="reqSubmittedCell" data-label="Submitted">${esc(submittedLabel)}</td>
@@ -906,7 +935,7 @@ th.sortable:hover{
             <div class="cardTitleText">${esc(displayName || '—')}</div>
             ${submittedLabel ? `<span class="cardMetaBadge">${esc(submittedLabel)}</span>` : ''}
           </td>
-          <td class="reqEmailCell" data-label="Email">${esc(r.email||'') || '—'}</td>
+          <td class="reqEmailCell" data-label="Email">${emailHtml}</td>
           <td class="reqAgencyCell" data-label="Agency">${esc(agencyLabel)}</td>
           <td class="reqActionsCell cardActionsCell">
             <div class="row cardActionsRow">
@@ -1023,6 +1052,8 @@ th.sortable:hover{
     form.email.value = reqObj.email || '';
     const radioCallsignInput = form.querySelector('[name="radioCallsign"]');
     if (radioCallsignInput) radioCallsignInput.value = String(reqObj.radioCallsign || '').trim();
+    const phoneInput = form.querySelector('[name="phone"]');
+    if (phoneInput) phoneInput.value = String(reqObj.phone || '').trim();
 
     const agencySelect = form.querySelector('select.agencySelect');
     const templateSelect = form.querySelector('select.templateSelect');
@@ -1243,6 +1274,36 @@ th.sortable:hover{
       const permVal = String(payload.permissions || "user").trim().toLowerCase();
       payload.permissions = permVal || "user";
 
+      const badgeVal = String(payload.badge || "").trim();
+      const agencySfx = String(payload.agencySuffix || "").trim().toLowerCase();
+      const agencyObj =
+        (Array.isArray(agenciesCache) ? agenciesCache : []).find(
+          (a) => String(a?.suffix || "").toLowerCase() === agencySfx
+        ) || { suffix: agencySfx };
+      const badgeNorm = badgeVal.toLowerCase().replace(/\s+/g, "");
+      const sfxNorm = String(agencyObj.suffix || agencySfx).trim().toLowerCase();
+      const isPrefix =
+        String(agencyObj.usernameTokenPlacement || "suffix").toLowerCase() === "prefix";
+      const previewUsername =
+        badgeNorm && sfxNorm
+          ? isPrefix
+            ? sfxNorm + badgeNorm
+            : badgeNorm + sfxNorm
+          : "";
+      if (
+        !/^[A-Za-z0-9._-]+$/.test(badgeVal) ||
+        !previewUsername ||
+        previewUsername.length < 4 ||
+        !/^[A-Za-z0-9._-]+$/.test(previewUsername)
+      ) {
+        setInlineMsg(
+          msg,
+          "Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens.",
+          false
+        );
+        return;
+      }
+
       const pwd = String(payload.password || '').trim();
       if (!isValidPassword(pwd)) {
         setInlineMsg(
@@ -1416,6 +1477,15 @@ th.sortable:hover{
       const payload = Object.fromEntries(fd.entries());
       payload.sourceUserRequestId = reqObj.id;
       const createdSuffix = String(payload.suffix || '').trim().toLowerCase();
+      if (!createdSuffix || !/^[a-z0-9._-]+$/.test(createdSuffix)) {
+        setInlineMsg(
+          msg,
+          'Username Agency Identifier can only contain letters, numbers, dots, underscores and hyphens',
+          false
+        );
+        return;
+      }
+      payload.suffix = createdSuffix;
 
       try {
         if (submitBtn) submitBtn.disabled = true;

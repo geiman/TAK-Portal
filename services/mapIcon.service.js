@@ -8,6 +8,7 @@ const fsp = fs.promises;
 const path = require("path");
 const mapIconResolve = require("./mapIcon.resolve");
 const mapMilSym = require("./mapMilSym.service");
+const customIconsets = require("./customIconsets.service");
 
 const DATA_ROOT = path.join(__dirname, "..", "assets", "map-icons");
 const SUPPLEMENT_ROOT = path.join(__dirname, "..", "data", "map-icon-supplement");
@@ -45,7 +46,7 @@ function decodeXmlAttr(tag, name) {
   return m ? m[1] : "";
 }
 
-function parseIconsetXml(xml, dirName) {
+function parseIconsetXml(xml, dirName, root = DATA_ROOT) {
   const header = xml.match(/<iconset[^>]*>/i);
   if (!header) return null;
 
@@ -57,7 +58,8 @@ function parseIconsetXml(xml, dirName) {
     uid,
     name: decodeXmlAttr(tag, "name") || dirName,
     dirName,
-    rootDir: path.join(DATA_ROOT, dirName),
+    rootDir: path.join(root, dirName),
+    custom: root !== DATA_ROOT,
     defaultGroup: decodeXmlAttr(tag, "defaultGroup") || "",
     defaultFriendly: decodeXmlAttr(tag, "defaultFriendly") || "",
     defaultHostile: decodeXmlAttr(tag, "defaultHostile") || "",
@@ -123,13 +125,24 @@ function resolveExplicitIcon({ type, affiliation, detail, usericon }) {
   );
 }
 
-/** Live map: custom usericon/path first; 2525D milsym only when CoT asks for it. */
+function milsymIconResult(iconId) {
+  if (!iconId) return null;
+  return {
+    iconId,
+    iconsetUid: null,
+    relPath: null,
+    source: "milsym",
+  };
+}
+
+/** Live map: custom usericon/path first; PNG type match; then 2525D milsym. */
 async function resolveIconAsync({ type, affiliation, detail, usericon }) {
   const explicit = resolveExplicitIcon({ type, affiliation, detail, usericon });
   if (explicit) return explicit;
 
   const ui = usericon || mapIconResolve.parseUserIcon(detail);
   const parsedPath = mapIconResolve.parseIconsetPath(ui.iconsetpath);
+  if (parsedPath?.mode === "spot") return null;
   let cotType = String(type || "").trim();
   if (
     parsedPath?.mode === "type" &&
@@ -147,26 +160,39 @@ async function resolveIconAsync({ type, affiliation, detail, usericon }) {
     return null;
   }
 
-  // Only invent 2525D when the CoT explicitly requests 2525 mapping (or prefer-list).
+  // CloudTAK milicon / numeric 2525D SIDC as type — never PNG-prefix guess.
+  if (/^1[0-9]\d{18}$/.test(cotType)) {
+    const sidcHit = milsymIconResult(await mapMilSym.cotTypeTo2525DIconId(cotType));
+    if (sidcHit) return sidcHit;
+  }
+
+  // Explicit 2525 mapping path / prefer-list → milsym of (possibly remapped) type.
   const wantMilsym =
     mapIconResolve.prefersMilSymIconPath(ui.iconsetpath) ||
     mapIconResolve.prefersMilSymCotType(cotType);
-  if (wantMilsym) {
+  // Sea / subsurface (AIS etc.): prefer filled 2525D like CloudTAK milicon
+  // over FalconView outline PNGs (A-N-S.png).
+  const seaDim = (() => {
+    const parts = String(cotType || "")
+      .trim()
+      .split("-");
+    return parts.length >= 3 && /^(S|U)$/i.test(parts[2]);
+  })();
+  if (wantMilsym || seaDim) {
     const milId = await mapMilSym.cotTypeTo2525DIconId(cotType);
-    if (milId) {
-      return {
-        iconId: milId,
-        iconsetUid: null,
-        relPath: null,
-        source: "milsym",
-      };
-    }
+    const hit = milsymIconResult(milId);
+    if (hit) return hit;
   }
 
-  return mapIconResolve.resolvePngIcon(
+  const png = mapIconResolve.resolvePngIcon(
     { type, affiliation, detail, usericon },
     registry()
   );
+  if (png) return png;
+
+  // Other 2525-convertable CoT without a bundled PNG → filled 2525D milsymbol.
+  const milId = await mapMilSym.cotTypeTo2525DIconId(cotType);
+  return milsymIconResult(milId);
 }
 
 function explainIconResolution({ type, affiliation, detail, usericon, origin }) {
@@ -267,14 +293,16 @@ function getDefaultIconIds() {
   return out;
 }
 
-async function loadIconsetDir(dirName) {
-  const rootDir = path.join(DATA_ROOT, dirName);
+async function loadIconsetDir(dirName, root = DATA_ROOT) {
+  const rootDir = path.join(root, dirName);
   const xmlPath = path.join(rootDir, "iconset.xml");
   if (!fs.existsSync(xmlPath)) return null;
 
   const xml = await fsp.readFile(xmlPath, "utf8");
-  const iconset = parseIconsetXml(xml, dirName);
+  const iconset = parseIconsetXml(xml, dirName, root);
   if (!iconset) return null;
+  // Bundled sets win: an admin-imported set can never replace one.
+  if (iconset.custom && iconsetsByUid.has(iconset.uid)) return null;
 
   for (const m of xml.matchAll(/<icon\s+([^>]+?)\/?>/gi)) {
     const attrs = m[1];
@@ -365,9 +393,35 @@ async function ensureIconsets() {
     }
 
     await mergeIconSupplements();
+
+    for (const dirName of customIconsets.listDirs()) {
+      try {
+        await loadIconsetDir(dirName, customIconsets.CUSTOM_ROOT);
+      } catch (err) {
+        console.warn("[map-icon] failed to load custom iconset", dirName, err?.message || err);
+      }
+    }
+
+    for (const iconset of iconsetsByUid.values()) {
+      if (!mapIconResolve.isIconsetUidToken(iconset.uid)) {
+        console.warn(
+          "[map-icon] iconset",
+          iconset.dirName,
+          "uid",
+          iconset.uid,
+          "will never match <usericon> paths"
+        );
+      }
+    }
   })();
 
   return initPromise.current;
+}
+
+/** Re-read bundled and admin-imported sets (after an import or removal). */
+async function reloadIconsets() {
+  initPromise.current = null;
+  return ensureIconsets();
 }
 
 function getStatus() {
@@ -403,11 +457,13 @@ function listIconsets() {
     dirName: set.dirName,
     iconCount: set.icons.length,
     pngCount: set.fileByBase.size,
+    custom: !!set.custom,
   }));
 }
 
 module.exports = {
   ensureIconsets,
+  reloadIconsets,
   resolveIcon,
   resolveExplicitIcon,
   resolveIconAsync,

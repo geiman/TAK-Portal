@@ -262,6 +262,9 @@ function request(server, method, path, body) {
     // Own group, but renamed to an admin-group name: refused.
     r = await request(serverG, "PATCH", "/api/groups/1", { name: "authentik-RBD-RCSO-AgencyAdmin" });
     assert.strictEqual(r.status, 403);
+    // Own group, but handed to another agency with a detail-only edit: refused.
+    r = await request(serverG, "PATCH", "/api/groups/1", { name: "RCSO Day Patrol", groupTypeDetail: "Other Town Police" });
+    assert.strictEqual(r.status, 403);
     assert.deepStrictEqual(gcalls, [], "nothing renamed or deleted");
     r = await request(serverG, "PATCH", "/api/groups/1", { name: "RCSO Day Patrol" });
     assert.strictEqual(r.status, 200, JSON.stringify(r.body));
