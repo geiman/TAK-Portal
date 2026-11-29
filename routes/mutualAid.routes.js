@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
 const multer = require("multer");
@@ -27,7 +28,7 @@ const uploadMaLogo = multer({
       const safeExt = [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)
         ? ext
         : ".png";
-      cb(null, `upload-${Date.now()}-${Math.random().toString(16).slice(2)}${safeExt}`);
+      cb(null, `upload-${Date.now()}-${crypto.randomBytes(8).toString("hex")}${safeExt}`);
     },
   }),
   limits: { fileSize: 2 * 1024 * 1024 },
@@ -56,6 +57,10 @@ function statusForError(err, fallback = 400) {
   const s = Number(err?.status);
   if (s === 403 || s === 404) return s;
   return fallback;
+}
+
+function fixedErrorText(status) {
+  return status === 404 ? "Not found." : status === 403 ? "Forbidden." : "Unable to download the QR code.";
 }
 
 router.get("/", async (req, res) => {
@@ -313,7 +318,9 @@ router.get("/:id/qr/download", async (req, res) => {
     res.setHeader("Content-Disposition", `attachment; filename="${out.filename}"`);
     res.send(out.pngBuffer);
   } catch (err) {
-    res.status(statusForError(err)).send(toErrorPayload(err));
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.type("text/plain");
+    res.status(statusForError(err)).send(fixedErrorText(statusForError(err)));
   }
 });
 

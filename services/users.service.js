@@ -11,21 +11,12 @@ const directoryRepo = require("./directoryRepo.service");
 const authentikOutbox = require("./authentikOutbox.service");
 const db = require("./db");
 const userLoginStatus = require("./userLoginStatus.service");
-
-function getHiddenUserPrefixes() {
-  return String(getString("USERS_HIDDEN_PREFIXES", ""))
-    .split(",")
-    .map(p => String(p || "").trim().toLowerCase())
-    .filter(Boolean);
-}
-
-function usernameMatchesHiddenPrefix(username) {
-  const u = String(username || "").trim().toLowerCase();
-  if (!u) return false;
-  const prefixes = getHiddenUserPrefixes();
-  if (!prefixes.length) return false;
-  return prefixes.some((p) => u.startsWith(p));
-}
+const cloudtakUserSync = require("./cloudtakUserSync.service");
+const {
+  isUserHidden,
+  isGroupHidden,
+  markHiddenAttributes,
+} = require("./portalHidden.util");
 
 // ---------------- Action-lock helpers ----------------
 // If a username starts with any prefix in USERS_ACTIONS_HIDDEN_PREFIXES,
@@ -102,6 +93,18 @@ function getUsernamePrefixLabel() {
   return String(settings.USERNAME_PREFIX_LABEL || "").trim() || DEFAULT_USERNAME_PREFIX_LABEL;
 }
 
+/** Strict: only exact "true" enables the optional user phone field (missing/empty/other = off). */
+function isUserPhoneNumberFieldEnabled() {
+  const settings = settingsSvc.getSettings ? settingsSvc.getSettings() || {} : {};
+  return String(settings.USER_PHONE_NUMBER_FIELD_ENABLED || "").toLowerCase() === "true";
+}
+
+// Phone is stored as typed (trimmed), so "555-555-0123", "(555) 555-0123" and
+// "+15555550123" all round-trip unchanged. Callers that dial strip to digits.
+function normalizePhone(phone) {
+  return String(phone ?? "").trim().slice(0, 40);
+}
+
 function normalizeCsvHeaderName(h) {
   return String(h || "")
     .trim()
@@ -115,7 +118,7 @@ function csvHeaderKey(h) {
 
 /** Minimal CSV line parser (supports quotes / escaped quotes). Used for import headers. */
 function parseCsvHeaderLine(line) {
-  const raw = String(line ?? "");
+  const raw = String(line ?? "").slice(0, 20000);
   const out = [];
   let cur = "";
   let inQuotes = false;
@@ -167,6 +170,7 @@ function csvEscapeIfNeeded(value) {
 }
 
 function buildUsersImportTemplateCsv() {
+  const phoneEnabled = isUserPhoneNumberFieldEnabled();
   const header = [
     getUsernamePrefixLabel(),
     "agency",
@@ -175,13 +179,19 @@ function buildUsersImportTemplateCsv() {
     "email",
     "password",
     "radioCallsign",
+    ...(phoneEnabled ? ["phone"] : []),
     "template",
     "role",
   ];
-  const rows = [
-    ["1001", "TEST", "John", "Doe", "john.doe@example.org", "Password!23456", "T05", "Patrol", ""],
-    ["1002", "test", "Jane", "Smith", "jane.smith@example.org", "", "", "Patrol", "Team Lead"],
-  ];
+  const rows = phoneEnabled
+    ? [
+        ["1001", "TEST", "John", "Doe", "john.doe@example.org", "Password!23456", "T05", "555-555-0123", "Patrol", ""],
+        ["1002", "test", "Jane", "Smith", "jane.smith@example.org", "", "", "", "Patrol", "Team Lead"],
+      ]
+    : [
+        ["1001", "TEST", "John", "Doe", "john.doe@example.org", "Password!23456", "T05", "Patrol", ""],
+        ["1002", "test", "Jane", "Smith", "jane.smith@example.org", "", "", "Patrol", "Team Lead"],
+      ];
   return (
     [header.map(csvEscapeIfNeeded).join(",")]
       .concat(rows.map((r) => r.map(csvEscapeIfNeeded).join(",")))
@@ -191,18 +201,58 @@ function buildUsersImportTemplateCsv() {
 
 function buildUsersImportCsvInstructions() {
   const label = getUsernamePrefixLabel();
+  const phoneEnabled = isUserPhoneNumberFieldEnabled();
+  const headerLine = phoneEnabled
+    ? `${label},agency,firstName,lastName,email,password,radioCallsign,phone,template,role`
+    : `${label},agency,firstName,lastName,email,password,radioCallsign,template,role`;
+  const phoneSection = phoneEnabled
+    ? `
+8) phone  (optional)
+   - Optional (can be blank or column omitted entirely).
+   - If set, stored on the Authentik user as attribute phone, exactly as typed
+     (for example 555-555-0123 or +15555550123).
+   - Place after radioCallsign and before template when included.
+
+9) template
+   - This is the user group template name to apply to the new user.
+   - Example from sample file: Patrol
+   - The template must already exist for that agency, or that row will fail.
+
+10) role  (optional – last column)`
+    : `
+8) template
+   - This is the user group template name to apply to the new user.
+   - Example from sample file: Patrol
+   - The template must already exist for that agency, or that row will fail.
+
+9) role  (optional – last column)`;
+  const optionalCols = phoneEnabled
+    ? "email, radioCallsign, phone, and/or role"
+    : "email, radioCallsign, and/or role";
+  const examples = phoneEnabled
+    ? `- Good row (role from template, with radio callsign and phone):
+  1001,TEST,John,Doe,john.doe@example.org,Password!23456,HCSO-1001,555-555-0123,Patrol,
+- Good row with blank password and explicit role (no radio callsign, no phone):
+  1002,test,Jane,Smith,jane.smith@example.org,,,,Patrol,Team Lead`
+    : `- Good row (role from template, with radio callsign):
+  1001,TEST,John,Doe,john.doe@example.org,Password!23456,HCSO-1001,Patrol,
+- Good row with blank password and explicit role (no radio callsign):
+  1002,test,Jane,Smith,jane.smith@example.org,,,Patrol,Team Lead`;
+
   return `CSV User Creation Instructions
 ====================================
 
 Use this with: users-import-template.csv
 
 CSV format (DO NOT change the header line except to optionally omit optional columns):
-${label},agency,firstName,lastName,email,password,radioCallsign,template,role
+${headerLine}
 
 What each column means:
 1) ${label}
-   - Username base (do not include the agency suffix).
-   - Letters and numbers only (no spaces or special characters).
+   - Username base (do not include the agency suffix/prefix).
+   - Letters, numbers, dots (.), underscores (_), and hyphens (-) only.
+   - Full username (${label} + agency identifier) must be at least 4 characters
+     (same rule as TAK Server).
    - Older templates may still use the column name "badge".
 
 2) agency
@@ -231,13 +281,7 @@ ${passwordPolicySvc.csvBulletList()}
    - Optional (can be blank or column omitted entirely).
    - If set, stored on the Authentik user as attribute radio_callsign.
    - Place before template when included in the header row.
-
-8) template
-   - This is the user group template name to apply to the new user.
-   - Example from sample file: Patrol
-   - The template must already exist for that agency, or that row will fail.
-
-9) role  (optional – last column)
+${phoneSection}
    - If this column is missing, left blank, or the value is empty, the new user's
      role is taken from the selected template (same as creating a user in the UI
      without overriding role).
@@ -247,17 +291,14 @@ ${passwordPolicySvc.csvBulletList()}
 
 Quick rules:
 - Keep the first row (header) as shown; you may omit optional columns
-  (email, radioCallsign, and/or role) for older spreadsheets.
+  (${optionalCols}) for older spreadsheets.
 - The first column header matches Username Descriptor Text in Settings.
 - One user per line.
 - Do not add other extra columns.
 - Save as .csv.
 
 Examples:
-- Good row (role from template, with radio callsign):
-  1001,TEST,John,Doe,john.doe@example.org,Password!23456,HCSO-1001,Patrol,
-- Good row with blank password and explicit role (no radio callsign):
-  1002,test,Jane,Smith,jane.smith@example.org,,,Patrol,Team Lead
+${examples}
 `;
 }
 
@@ -265,10 +306,9 @@ function validateBadgeNumber(badge, descriptorLabel) {
   const b = String(badge || "").trim();
   const name = String(descriptorLabel || "").trim() || "Badge / Username";
   if (!b) return `${name} is required.`;
-  // Allow letters, numbers, periods, dashes, and underscores only.
-  if (!/^[A-Za-z0-9._-]+$/.test(b)) {
-    return `${name} can only contain letters, numbers, periods, dashes, and underscores.`;
-  }
+  // Same charset as TAK Server usernames (letters, numbers, dots, underscores, hyphens).
+  const tokenErr = accessSvc.validateTakUsernameToken(b, name);
+  if (tokenErr) return tokenErr;
   return null;
 }
 
@@ -310,8 +350,8 @@ function shouldSkipRoleBackfillForUser(user) {
   if (type === "service_account" || type === "internal_service_account") return true;
   // Mutual aid deployment users are managed separately.
   if (isMutualAidUser(user)) return true;
-  // Never migrate users hidden by USERS_HIDDEN_PREFIXES.
-  if (usernameMatchesHiddenPrefix(user?.username)) return true;
+  // Never migrate portal-hidden users (attribute/column or legacy prefix).
+  if (isUserHidden(user)) return true;
   return false;
 }
 
@@ -505,7 +545,7 @@ function buildCallsign({
  * Get preference data for Setup My Device (Android Step 3): callsign, team (color), role.
  * Uses same logic as onboarding email (CALLSIGN_FORMAT_EXPRESSION, agency, template color override).
  * @param {object} user - Full Authentik user with attributes
- * @returns {{ callsign: string, teamLabel: string, roleLabel: string }}
+ * @returns {{ callsign: string, teamLabel: string, roleLabel: string, phone: string }}
  */
 function getPreferenceDataForUser(user) {
   const attrs = user?.attributes || {};
@@ -519,6 +559,7 @@ function getPreferenceDataForUser(user) {
 
   const badgeNumber = String(attrs.badge_number || "");
   const radioCallsign = String(attrs.radio_callsign || "");
+  const phone = normalizePhone(attrs.phone);
   const username = String(user?.username || "");
   const agencyAbbreviation = String(
     agency?.groupPrefix || attrs.agency_abbreviation || ""
@@ -577,6 +618,7 @@ function getPreferenceDataForUser(user) {
     callsign: String(callsign || "").trim(),
     teamLabel: String(agencyColorEffective || "").trim(),
     roleLabel,
+    phone,
   };
 }
 
@@ -592,6 +634,7 @@ async function buildPreferenceQrForUser(targetUser) {
     callsign: pref.callsign,
     teamLabel: pref.teamLabel,
     roleLabel: pref.roleLabel,
+    phone: pref.phone,
   });
   let qrCode = null;
   if (preferenceUrl) {
@@ -602,6 +645,7 @@ async function buildPreferenceQrForUser(targetUser) {
     callsign: pref.callsign,
     teamLabel: pref.teamLabel,
     roleLabel: pref.roleLabel,
+    phone: pref.phone,
     preferenceUrl: preferenceUrl || "",
     qrCode,
   };
@@ -870,6 +914,46 @@ async function emailUserReenabled(user) {
     text,
     html,
   });
+}
+
+/**
+ * Sent when an agency username token/placement change rebuilds a user's username
+ * and revokes their TAK certificates.
+ */
+/**
+ * @returns {Promise<boolean>} true when a message was sent; false when skipped (no email)
+ */
+async function emailAgencyUsernameChanged({ user, oldUsername, newUsername }) {
+  const built = await buildUserAccountWelcomeEmailVars(user, undefined);
+  if (!built) return false;
+
+  const takPortalPublicUrl = built.vars.takPortalPublicUrl;
+  const takPortalBlock = buildTakPortalBlock({
+    takPortalPublicUrl,
+    introHtml:
+      "Use the TAK Portal to access device setup instructions, reset your password, or generate a QR code for faster sign-in on your mobile device.",
+    buttonText: "Open TAK Portal",
+    elseHtml:
+      "If you forget your password or need help setting up TAK on your device, contact your TAK Portal Administrator.",
+  });
+
+  const html = renderTemplate("agency_username_changed.html", {
+    ...built.vars,
+    username: String(newUsername || built.vars.username || "").trim(),
+    oldUsername: String(oldUsername || "").trim(),
+    newUsername: String(newUsername || built.vars.username || "").trim(),
+    takPortalBlock,
+  });
+
+  const text = htmlToText(html);
+
+  await emailSvc.sendMail({
+    to: built.to,
+    subject: "Your TAK Username Has Changed",
+    text,
+    html,
+  });
+  return true;
 }
 
 async function emailPasswordChanged(user) {
@@ -1192,22 +1276,17 @@ async function getAllGroupsRaw(options = {}) {
 }
 
 /**
- * Filter out USERS_HIDDEN_PREFIXES unless includeHiddenPrefixes is true.
+ * Filter out portal-hidden users unless includeHiddenPrefixes is true.
  * Used by list endpoints and dashboard stats (single fetch + split in memory).
  */
 function applyHiddenPrefixFilter(users, includeHiddenPrefixes) {
   if (includeHiddenPrefixes) return users;
-  const hiddenPrefixes = getHiddenUserPrefixes();
-  if (!hiddenPrefixes.length) return users;
-  return users.filter((u) => {
-    const username = String(u?.username || "").trim().toLowerCase();
-    return !hiddenPrefixes.some((p) => username.startsWith(p));
-  });
+  return (Array.isArray(users) ? users : []).filter((u) => !isUserHidden(u));
 }
 
 // Fetch all users, then:
 // - page using Authentik's `pagination` object (no hard cap on total)
-// - hide service/system users by username prefix (USERS_HIDDEN_PREFIXES), unless includeHiddenPrefixes
+// - hide portal-hidden users (attribute/column + legacy prefix), unless includeHiddenPrefixes
 // - optionally filter by AUTHENTIK_USER_PATH if set
 async function getAllUsersRaw(options = {}) {
   const { includeHiddenPrefixes = false, includeGroups = true } = options;
@@ -1245,6 +1324,8 @@ async function createUser(
     lastName,
     password,
     radioCallsign,
+    /** Optional contact phone; stored on the Authentik user as attribute `phone` when feature enabled */
+    phone,
     templateIndex,
     manualGroupIds,
     role,
@@ -1295,6 +1376,8 @@ async function createUser(
   agenciesStore.assertAgencyActiveBySuffix(agency.suffix, agencies);
 
   const username = accessSvc.buildUsernameWithAgencyToken(normalizedBadge, agency);
+  const usernameErr = accessSvc.validateTakUsername(username);
+  if (usernameErr) throw new Error(usernameErr);
   if (!skipExistenceCheck && await userExists(username)) {
     throw new Error("Username already exists");
   }
@@ -1432,7 +1515,7 @@ async function createUser(
       if (!suffixes.includes(String(agency.suffix || "").trim().toLowerCase())) {
         suffixes = [...suffixes, String(agency.suffix || "").trim().toLowerCase()];
       }
-      const adminPkSet = accessSvc.resolveAgencyAdminGroupIdsForSuffixes(suffixes, allGroupsLocal);
+      let adminPkSet = accessSvc.resolveAgencyAdminGroupIdsForSuffixes(suffixes, allGroupsLocal);
       for (const g of allGroupsLocal) {
         if (adminPkSet.has(String(g.pk))) extra.push(g);
       }
@@ -1442,6 +1525,33 @@ async function createUser(
           throw new Error("Cannot assign all agencies: the all-agencies admin group was not found in Authentik.");
         }
         extra.push(allGroup);
+      }
+      if (!extra.length) {
+        // Agencies edit Save used to skip ensure; create the missing admin group(s) now.
+        const agencyAdminGroupSvc = require("./agencyAdminGroup.service");
+        await agencyAdminGroupSvc.ensureAgencyAdminGroupsForSuffixes(suffixes);
+        const ensuredNames = [];
+        for (const sfx of suffixes) {
+          const ag = agenciesStore.load().find(
+            (a) =>
+              String(a.suffix || "").trim().toLowerCase() ===
+              String(sfx).trim().toLowerCase()
+          );
+          if (!ag) continue;
+          for (const n of accessSvc.getAllAgencyAdminGroupNames(ag) || []) {
+            if (n) ensuredNames.push(n);
+          }
+        }
+        const ensuredGroups = await directoryRepo.getGroupsByNames(ensuredNames);
+        for (const g of ensuredGroups) {
+          allGroupsLocal.push(g);
+          byPk.set(String(g.pk), g);
+          byNameLower.set(String(g.name || "").trim().toLowerCase(), g);
+        }
+        adminPkSet = accessSvc.resolveAgencyAdminGroupIdsForSuffixes(suffixes, allGroupsLocal);
+        for (const g of allGroupsLocal) {
+          if (adminPkSet.has(String(g.pk))) extra.push(g);
+        }
       }
       if (!extra.length) {
         throw new Error("Cannot assign Agency Admin: agency admin group was not found in Authentik.");
@@ -1498,6 +1608,13 @@ async function createUser(
   const radioCall = String(radioCallsign || "").trim();
   if (radioCall) {
     attributes.radio_callsign = radioCall;
+  }
+
+  if (isUserPhoneNumberFieldEnabled()) {
+    const phoneValue = normalizePhone(phone);
+    if (phoneValue) {
+      attributes.phone = phoneValue;
+    }
   }
 
   const payload = {
@@ -1639,7 +1756,8 @@ async function createDirectoryUser(
   return { user, outboxId, syncPending };
 }
 
-const INTEGRATION_PREFIX = "nodered-";
+/** Legacy username prefix; kept only to recognize existing integrations. New ones omit it. */
+const LEGACY_INTEGRATION_USERNAME_PREFIX = "nodered-";
 
 function toSlug(s) {
   return String(s || "")
@@ -1647,6 +1765,24 @@ function toSlug(s) {
     .toLowerCase()
     .replace(/\s+/g, "-")
     .replace(/[^a-z0-9-]/g, "");
+}
+
+function integrationTypeOf(user) {
+  const fromCol = String(user?.integration_type || "").trim();
+  if (fromCol) return fromCol;
+  const attrs =
+    user && typeof user.attributes === "object" && user.attributes ? user.attributes : {};
+  return String(attrs.integration_type || "").trim();
+}
+
+/** True for portal integration users (attribute/column or legacy nodered- username). */
+function isIntegrationUser(user) {
+  if (!user) return false;
+  if (integrationTypeOf(user)) return true;
+  const username = String(user.username || "")
+    .trim()
+    .toLowerCase();
+  return username.startsWith(LEGACY_INTEGRATION_USERNAME_PREFIX);
 }
 
 /** Title slug: combine words to one, no dash (e.g. "Weather API" → "weatherapi"). */
@@ -1706,9 +1842,9 @@ function uniqueGroupIds(groupIds, groupId) {
 }
 
 /**
- * Create an integration user (username prefix "nodered-") with one or more groups.
+ * Create an integration user with one or more groups (hidden via tak_portal_hidden).
  * type: "global" | "state" | "county" | "agency". Scope values (state, county, agencySuffix) required when type matches.
- * Username is always lowercase, no spaces: e.g. nodered-state-ca-weather-api, nodered-agency-abc-myapi.
+ * Username is always lowercase, no spaces: e.g. state-ca-weatherapi, agency-abc-myapi (no nodered- prefix).
  */
 async function createIntegrationUser(
   { type, title, groupId, groupIds, state, county, agencySuffix },
@@ -1720,9 +1856,11 @@ async function createIntegrationUser(
   const titleSlug = toTitleSlug(title) || "integration";
 
   let scopeSlug = "";
+  let agencySuffixNorm = "";
   if (integrationType === "agency") {
     const raw = String(agencySuffix || "").trim();
     if (!raw) throw new Error("Agency is required for agency integrations.");
+    agencySuffixNorm = raw.toLowerCase();
     scopeSlug = toSlug(raw);
   } else if (integrationType === "county") {
     const raw = String(county || "").trim();
@@ -1736,8 +1874,8 @@ async function createIntegrationUser(
 
   const username =
     integrationType === "global"
-      ? `${INTEGRATION_PREFIX}global-${titleSlug}`
-      : `${INTEGRATION_PREFIX}${integrationType}-${scopeSlug}-${titleSlug}`;
+      ? `global-${titleSlug}`
+      : `${integrationType}-${scopeSlug}-${titleSlug}`;
 
   if (await userExists(username)) {
     throw new Error(`Integration user "${username}" already exists.`);
@@ -1756,7 +1894,7 @@ async function createIntegrationUser(
   }
 
   const name = username;
-  const attributes = {
+  const attributes = markHiddenAttributes({
     integration_type: "nodered",
     integration_scope: integrationType,
     integration_title: String(title || "").trim() || username,
@@ -1764,7 +1902,10 @@ async function createIntegrationUser(
       .map((g) => String(g.name || "").trim())
       .filter(Boolean)
       .join(","),
-  };
+  });
+  if (integrationType === "agency" && agencySuffixNorm) {
+    attributes.agency = agencySuffixNorm;
+  }
   if (createdBy && createdBy.username) {
     attributes.created_by_username = String(createdBy.username);
   }
@@ -1828,43 +1969,55 @@ async function createIntegrationUser(
   }
 
   invalidateUsersCache();
+  try {
+    require("./takMetrics.service").invalidateIntegrationUsernameCache();
+  } catch (_) {
+    /* optional */
+  }
   const user = await directoryRepo.getUserByUsername(username);
-  return { user, groups: selectedGroups };
+  const result = { user, groups: selectedGroups };
+  // Non-enumerable so it never ends up in a JSON response or log; used once to sign the
+  // integration cert through TAK Server 5.6+ (which only signs for the logged-in user).
+  Object.defineProperty(result, "initialPassword", { value: randomPassword, enumerable: false });
+  return result;
 }
 
 /**
- * Return users whose username starts with the integration prefix (e.g. "nodered-").
- * Bypasses USERS_HIDDEN_PREFIXES so integration users are visible on the Integrations page.
- * Uses the lightweight list endpoint (same as dashboard) — not full getAllUsersRaw.
+ * Return portal integration users (integration_type set, or legacy nodered- usernames).
+ * Includes portal-hidden accounts so they appear on the Integrations page.
  */
 async function findIntegrationUsers() {
-  const r = await directoryRepo.searchUsersPaged({
-    usernamePrefix: INTEGRATION_PREFIX,
-    includeHiddenPrefixes: true,
-    includeGroups: true,
-    page: 1,
-    pageSize: 200,
-  });
-  return r.users;
-}
-
-function agencyIntegrationUsernamePrefix(agencySuffix) {
-  const sfx = toSlug(agencySuffix);
-  if (!sfx) return "";
-  return `${INTEGRATION_PREFIX}agency-${sfx}-`.toLowerCase();
+  return directoryRepo.listIntegrationUsers({ includeGroups: true });
 }
 
 function isAgencyIntegrationUser(user, agencySuffix) {
-  const username = String(user?.username || "").trim().toLowerCase();
-  if (!username.startsWith(INTEGRATION_PREFIX.toLowerCase())) return false;
+  if (!isIntegrationUser(user)) return false;
 
-  const prefix = agencyIntegrationUsernamePrefix(agencySuffix);
-  if (!prefix || !username.startsWith(prefix)) return false;
-
-  const scope = String(user?.attributes?.integration_scope || "")
+  const sfx = String(agencySuffix || "")
     .trim()
     .toLowerCase();
-  return !scope || scope === "agency";
+  if (!sfx) return false;
+
+  const scope = String(user?.attributes?.integration_scope || user?.integration_scope || "")
+    .trim()
+    .toLowerCase();
+  if (scope && scope !== "agency") return false;
+
+  const agencyAttr = String(
+    user?.agency || user?.attributes?.agency || ""
+  )
+    .trim()
+    .toLowerCase();
+  if (agencyAttr && agencyAttr === sfx) return true;
+
+  const username = String(user?.username || "")
+    .trim()
+    .toLowerCase();
+  const slug = toSlug(sfx);
+  return (
+    username.startsWith(`agency-${slug}-`) ||
+    username.startsWith(`${LEGACY_INTEGRATION_USERNAME_PREFIX}agency-${slug}-`)
+  );
 }
 
 async function findAgencyIntegrationUsersForSuffix(agencySuffix) {
@@ -1882,7 +2035,7 @@ async function deleteIntegrationUser(userOrId) {
 
   const userId = String(user?.pk ?? user?.id ?? "").trim();
   const username = String(user?.username || "").trim().toLowerCase();
-  if (!userId || !username.startsWith(INTEGRATION_PREFIX.toLowerCase())) {
+  if (!userId || !isIntegrationUser(user)) {
     throw new Error("Not an integration user.");
   }
 
@@ -1907,6 +2060,11 @@ async function deleteIntegrationUser(userOrId) {
   }
 
   await deleteUser(userId, { ignoreLocks: true, skipTakCertRevoke: true });
+  try {
+    require("./takMetrics.service").invalidateIntegrationUsernameCache();
+  } catch (_) {
+    /* optional */
+  }
   return { userId, username };
 }
 
@@ -1917,11 +2075,9 @@ async function deleteIntegrationUser(userOrId) {
 async function fetchUsersForDashboardStats() {
   const all = await getAllUsersLightweightRaw({ includeHiddenPrefixes: true });
   const visibleUsers = applyHiddenPrefixFilter(all, false);
-  const integrationPrefix = INTEGRATION_PREFIX.toLowerCase();
   let integrationCount = 0;
   for (const u of all) {
-    const un = String(u?.username || "").toLowerCase();
-    if (un.startsWith(integrationPrefix)) integrationCount += 1;
+    if (isIntegrationUser(u)) integrationCount += 1;
   }
   return { visibleUsers, integrationCount };
 }
@@ -2022,6 +2178,17 @@ async function importUsersFromCsvBuffer(buffer, opts = {}) {
     return "";
   }
 
+  const phoneEnabled = isUserPhoneNumberFieldEnabled();
+
+  function getPhone(parts) {
+    if (!phoneEnabled) return "";
+    for (const key of ["phone", "phone_number", "phonenumber", "phone number", "mobile", "cell"]) {
+      const v = get(parts, key);
+      if (v) return v;
+    }
+    return "";
+  }
+
   const agencies = agenciesStore.load();
   const blockDuplicateEmails = isDuplicateEmailBlockEnabled();
   /** lowercased email -> first CSV line it appeared on */
@@ -2052,6 +2219,7 @@ async function importUsersFromCsvBuffer(buffer, opts = {}) {
     const email = get(parts, "email");
     const password = get(parts, "password");
     const radioCallsign = getRadioCallsign(parts);
+    const phone = getPhone(parts);
     const templateName = get(parts, "template");
 
     const rowErrors = [];
@@ -2101,6 +2269,13 @@ async function importUsersFromCsvBuffer(buffer, opts = {}) {
           if (!allowedAgencySuffixes.includes(sfxLower)) {
             rowErrors.push(`You do not have access to agency "${agencyRaw}"`);
           }
+        }
+
+        // Final username (badge + agency token) must match TAK Server rules.
+        if (!badgeErr) {
+          const previewUsername = accessSvc.buildUsernameWithAgencyToken(badge, agency);
+          const usernameErr = accessSvc.validateTakUsername(previewUsername);
+          if (usernameErr) rowErrors.push(usernameErr);
         }
       }
     }
@@ -2157,6 +2332,7 @@ async function importUsersFromCsvBuffer(buffer, opts = {}) {
       email,
       password,
       radioCallsign,
+      phone,
       templateName,
       /** Non-empty only when CSV specified a valid role; otherwise createUser uses template role */
       roleCsv: roleResolved.ok ? roleResolved.role : "",
@@ -2267,6 +2443,7 @@ async function importUsersFromCsvBuffer(buffer, opts = {}) {
             lastName: row.lastName,
             password: row.password || undefined, // <- per-row password / no-password
             radioCallsign: row.radioCallsign || undefined,
+            phone: row.phone || undefined,
             templateIndex,
             manualGroupIds: [],
             allGroups,
@@ -2769,6 +2946,11 @@ async function resetPassword(userId, password) {
   if (err) throw new Error(err);
   const user = await directoryRepo.getUserById(userId);
   if (!user) throw new Error("User not found");
+  if (user.authentik_pk == null || String(user.authentik_pk).trim() === "") {
+    throw new Error(
+      "User is still syncing to Authentik; wait for sync to finish before resetting the password."
+    );
+  }
   const outboxId = await authentikOutbox.enqueue({
     kind: "set_password",
     entityType: "user",
@@ -2819,6 +3001,11 @@ async function updateEmail(userId, email) {
   const mail = String(email || "").trim();
   const user = await directoryRepo.getUserById(userId);
   if (!user) throw new Error("User not found");
+  if (user.authentik_pk == null || String(user.authentik_pk).trim() === "") {
+    throw new Error(
+      "User is still syncing to Authentik; wait for sync to finish before editing the user."
+    );
+  }
   const outboxId = await db.withTransaction(async (c) => {
     await directoryRepo.updateLocalUser(user.uuid || user.id, { email: mail }, c);
     return authentikOutbox.enqueue(
@@ -3018,6 +3205,7 @@ async function toggleUserActive(userId, isActive, opts = {}) {
   });
   if (wait) await authentikOutbox.waitForOutbox(outboxId, 8000);
 
+
   invalidateUsersCache();
   try {
     await userLoginStatus.refreshStoredStatusForUserIds([userBefore.uuid || userBefore.id]);
@@ -3073,6 +3261,8 @@ async function deleteUser(userId, opts = {}) {
     );
   });
   if (wait) await authentikOutbox.waitForOutbox(outboxId, 8000);
+  // Erase the CloudTAK profile too (irreversible); failures are audited, never block the delete.
+  await cloudtakUserSync.erase(user.username);
   invalidateUsersCache();
   return true;
 }
@@ -3107,15 +3297,14 @@ async function getUserById(userId) {
   if (!user) return null;
   const pks = Array.isArray(user.groups) ? user.groups : [];
   if (!pks.length) {
-    user.groupDetails = [];
-    return user;
+    return { ...user, groupDetails: [] };
   }
   const named = await directoryRepo.getGroupsByPks(pks);
-  user.groupDetails = (Array.isArray(named) ? named : []).map((g) => ({
+  const groupDetails = (Array.isArray(named) ? named : []).map((g) => ({
     pk: g.pk,
     name: g.name,
   }));
-  return user;
+  return { ...user, groupDetails };
 }
 
 /**
@@ -3175,6 +3364,38 @@ async function updateRadioCallsign(userId, radioCallsign) {
     newAttrs.radio_callsign = v;
   } else {
     delete newAttrs.radio_callsign;
+  }
+  const outboxId = await db.withTransaction(async (c) => {
+    await directoryRepo.updateLocalUser(user.uuid || user.id, { attributes: newAttrs }, c);
+    return authentikOutbox.enqueue(
+      {
+        kind: "patch_user",
+        entityType: "user",
+        entityId: user.uuid || user.id,
+        authentikPk: user.authentik_pk,
+        username: user.username,
+        payload: { authentikPk: user.authentik_pk, patch: { attributes: newAttrs } },
+      },
+      c
+    );
+  });
+  await authentikOutbox.waitForOutbox(outboxId, 8000);
+  invalidateUsersCache();
+  return newAttrs;
+}
+
+async function updatePhone(userId, phone) {
+  if (!isUserPhoneNumberFieldEnabled()) {
+    throw new Error("User phone number field is disabled.");
+  }
+  await assertUserNotActionLocked(userId, { ignoreLocks: true });
+  const user = await getUserById(userId);
+  const newAttrs = { ...(user.attributes || {}) };
+  const v = normalizePhone(phone);
+  if (v) {
+    newAttrs.phone = v;
+  } else {
+    delete newAttrs.phone;
   }
   const outboxId = await db.withTransaction(async (c) => {
     await directoryRepo.updateLocalUser(user.uuid || user.id, { attributes: newAttrs }, c);
@@ -4593,41 +4814,27 @@ function stripTakPrefixForUserExport(name) {
   return n;
 }
 
-function getHiddenGroupPrefixes() {
-  return String(getString("GROUPS_HIDDEN_PREFIXES", "") || "")
-    .split(",")
-    .map((p) => String(p || "").trim().toLowerCase())
-    .filter(Boolean);
-}
-
-function isGroupNameHiddenByPrefix(groupName, hiddenPrefixes) {
-  const prefixes = Array.isArray(hiddenPrefixes) ? hiddenPrefixes : getHiddenGroupPrefixes();
-  if (!prefixes.length) return false;
-
-  const raw = String(groupName || "").trim().toLowerCase();
-  const withoutTak = raw.startsWith("tak_") ? raw.slice(4) : raw;
-
-  return prefixes.some(
-    (prefix) => raw.startsWith(prefix) || withoutTak.startsWith(prefix)
-  );
+function groupEntryName(entry) {
+  if (!entry) return "";
+  if (typeof entry === "object") return String(entry.name || "").trim();
+  return String(entry || "").trim();
 }
 
 function resolvePortalPermissionLabel(user, { groupNameByPk = new Map() } = {}) {
   const names = (Array.isArray(user?.groups) ? user.groups : [])
-    .map((gid) => String(groupNameByPk.get(String(gid)) || "").trim())
+    .map((gid) => groupEntryName(groupNameByPk.get(String(gid))))
     .filter(Boolean);
   return authzRoles.portalPermissionLabelFromGroupNames(names);
 }
 
-function formatUserGroupMemberships(user, groupNameByPk, hiddenGroupPrefixes) {
+function formatUserGroupMemberships(user, groupNameByPk) {
   const groups = Array.isArray(user?.groups) ? user.groups.map(String) : [];
-  const hiddenPrefixes =
-    hiddenGroupPrefixes === undefined ? getHiddenGroupPrefixes() : hiddenGroupPrefixes;
 
   return groups
     .map((gid) => {
-      const raw = groupNameByPk.get(String(gid));
-      if (!raw || isGroupNameHiddenByPrefix(raw, hiddenPrefixes)) return "";
+      const entry = groupNameByPk.get(String(gid));
+      const raw = groupEntryName(entry);
+      if (!raw || isGroupHidden(entry || raw)) return "";
       return stripTakPrefixForUserExport(raw);
     })
     .filter(Boolean)
@@ -4645,7 +4852,6 @@ function buildUsersExportCsv(users, options = {}) {
     groupNameByPk = new Map(),
     globalAdminGroupPks = [],
     agencyNameByAbbr = new Map(),
-    hiddenGroupPrefixes = getHiddenGroupPrefixes(),
   } = options;
 
   const header = [
@@ -4702,7 +4908,7 @@ function buildUsersExportCsv(users, options = {}) {
             user.permissionLabel ||
             resolvePortalPermissionLabel(user, { groupNameByPk }),
         }),
-      formatUserGroupMemberships(user, groupNameByPk, hiddenGroupPrefixes),
+      formatUserGroupMemberships(user, groupNameByPk),
     ];
 
     lines.push(row.map(csvEscapeCell).join(","));
@@ -4717,6 +4923,7 @@ module.exports = {
   buildTakPortalBlock,
   validatePassword,
   emailUserCreated,
+  emailAgencyUsernameChanged,
 
   // shared data
   getAllGroups,
@@ -4741,6 +4948,7 @@ module.exports = {
   normalizeStreamingDataFeedName,
   STREAMING_DATA_FEED_NAME_MAX_LEN,
   findIntegrationUsers,
+  isIntegrationUser,
   findAgencyIntegrationUsersForSuffix,
   deleteIntegrationUser,
   importUsersFromCsvBuffer,
@@ -4765,6 +4973,8 @@ module.exports = {
   setUserGroups,
   updateUserAttributes,
   updateRadioCallsign,
+  updatePhone,
+  isUserPhoneNumberFieldEnabled,
   backfillMissingUserRoles,
   getMissingUserRoleStats,
   getMissingUserRolePreviewRows,

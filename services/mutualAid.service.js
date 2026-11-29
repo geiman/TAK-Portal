@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const path = require("path");
+const { resolveInside } = require("./safePath");
 const fs = require("fs");
 const { getString } = require("./env");
 const groupsSvc = require("./groups.service");
@@ -223,6 +224,8 @@ function randomPassword(length = 18) {
 }
 
 function getTakHost() {
+  const enrollHost = require("./takServerMode.service").getEnrollHost();
+  if (enrollHost) return enrollHost;
   // Match QR Generator behavior: prefer TAK_URL from settings.json, fall back to env.
   try {
     const settings = settingsSvc.getSettings ? settingsSvc.getSettings() || {} : {};
@@ -372,7 +375,7 @@ async function applyDeploymentLogo({ id, file, removeLogo }) {
   const ext = path.extname(file.originalname || file.path || "").toLowerCase();
   if (!MA_LOGO_ALLOWED_EXT.has(ext)) {
     try {
-      fs.unlinkSync(file.path);
+      fs.unlinkSync(resolveInside(MA_LOGO_DIR, file.path));
     } catch {
       /* ignore */
     }
@@ -383,8 +386,9 @@ async function applyDeploymentLogo({ id, file, removeLogo }) {
   deleteLogoFilesForDeployment(owner.id);
 
   const destName = `${owner.id}${ext}`;
-  const destPath = path.join(MA_LOGO_DIR, destName);
-  fs.renameSync(file.path, destPath);
+  const destPath = resolveInside(MA_LOGO_DIR, destName);
+  const srcPath = resolveInside(MA_LOGO_DIR, file.path);
+  fs.renameSync(srcPath, destPath);
 
   const logoUrl = `/mutual-aid-logos/${destName}`;
   const nextOwner = {
@@ -1149,8 +1153,11 @@ async function create({
       }
     }
   } else {
-    // 1) Create group
-    group = await groupsSvc.createGroup(desiredGroupName);
+    // 1) Create group (hidden from normal portal lists via tak_portal_hidden)
+    const { markHiddenAttributes } = require("./portalHidden.util");
+    group = await groupsSvc.createGroup(desiredGroupName, {
+      attributes: markHiddenAttributes({}),
+    });
     groupWasCreated = true;
   }
 
@@ -1166,11 +1173,12 @@ async function create({
 
   // 2) Create user locally, then enqueue Authentik create_user (password + groups).
   const userPassword = requestedPassword || randomPassword(18);
-  const attributes = {
+  const { markHiddenAttributes } = require("./portalHidden.util");
+  const attributes = markHiddenAttributes({
     mutual_aid: true,
     mutual_aid_type: t,
     mutual_aid_group: groupName,
-  };
+  });
   const { user } = await usersSvc.createDirectoryUser(
     {
       username,

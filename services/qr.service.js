@@ -2,7 +2,7 @@ const QRCode = require("qrcode");
 const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
-const Jimp = require("jimp"); // Jimp 0.22.x
+const Jimp = require("./jimpCompat");
 const settingsSvc = require("./settings.service");
 const { addLogoToQrPng, logoCacheIdentity } = require("./qrLogoOverlay.service");
 
@@ -32,6 +32,9 @@ function getTakUrl() {
 }
 
 function getTakHost() {
+  // Docker/NAT setups: devices need the external host, not the internal API hostname (#27).
+  const enrollHost = require("./takServerMode.service").getEnrollHost();
+  if (enrollHost) return enrollHost;
   const takUrl = getTakUrl();
   if (!takUrl) return null;
   try {
@@ -108,19 +111,27 @@ function buildItakEnrollPayload({ host, username, token, registrationId }) {
 }
 
 /**
- * Build ATAK device preference URL for callsign, team (color), role, and
- * Plugin Update Server settings when TAK host is known.
+ * Build ATAK device preference URL for callsign, team (color), role,
+ * optional phone (saHasPhoneNumber), and Plugin Update Server settings when TAK host is known.
  * Format: tak://com.atakmap.app/preference?key1=...&type1=...&value1=...&key2=...
  */
-function buildPreferenceUrl({ callsign, teamLabel, roleLabel }) {
+function buildPreferenceUrl({ callsign, teamLabel, roleLabel, phone }) {
   const c = String(callsign || "").trim();
   const t = String(teamLabel || "").trim();
   const r = String(roleLabel || "Team Member").trim();
+  // ATAK saHasPhoneNumber expects E.164-style with leading + (e.g. +12345678900).
+  // Users often omit the US country code; prepend 1 when we only have 10 digits.
+  let phoneDigits = String(phone || "").replace(/\D/g, "").slice(0, 40);
+  if (phoneDigits.length === 10) phoneDigits = `1${phoneDigits}`;
+  const phoneValue = phoneDigits ? `+${phoneDigits}` : "";
 
   const entries = [];
   if (c) entries.push({ key: "locationCallsign", type: "string", value: c });
   if (t) entries.push({ key: "locationTeam", type: "string", value: t });
   if (r) entries.push({ key: "atakRoleType", type: "string", value: r });
+  if (phoneValue) {
+    entries.push({ key: "saHasPhoneNumber", type: "string", value: phoneValue });
+  }
 
   const host = getTakHost();
   if (host) {
@@ -150,6 +161,7 @@ function buildPreferenceUrl({ callsign, teamLabel, roleLabel }) {
 }
 
 const QR_PNG_CACHE_MAX = 250;
+const QR_CACHE_SALT = crypto.randomBytes(16);
 /** @type {Map<string, Buffer>} */
 const qrPngCache = new Map();
 let _sans64BlackFont = null;
@@ -172,12 +184,17 @@ function qrPngCacheKey(content, options = {}) {
   const username = String(options.usernameLabel || "")
     .trim()
     .toUpperCase();
+  // QR content carries enrollment secrets, so derive the key with scrypt (a password hash)
+  // under a per-process random salt. The cache is in memory only: nothing persisted needs
+  // upgrading, and a restart simply starts with an empty cache.
   return crypto
-    .createHash("sha256")
-    .update(
-      [String(content || ""), width, margin, logoId, logoRatio, username].join("\0")
+    .scryptSync(
+      [String(content || ""), width, margin, logoId, logoRatio, username].join("\0"),
+      QR_CACHE_SALT,
+      32,
+      { N: 1024, r: 8, p: 1 }
     )
-    .digest("hex");
+    .toString("hex");
 }
 
 function displayQrCacheKey(content) {

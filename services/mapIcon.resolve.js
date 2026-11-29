@@ -81,8 +81,14 @@ const COT_TYPE_ICON_OVERRIDES = {
   "b-m-p-s-p-loc": { iconsetUid: GENERIC_ICONS_UID, relPath: "Shapes/camera.png" },
 };
 
-/** Exact CoT types that must use filled 2525D milsym (not type2525b PNG outlines/flags). */
-const COT_TYPES_PREFER_MILSYM = new Set(["a-u-g"]);
+/**
+ * Exact CoT types that must use filled 2525D milsym (not type2525b PNG outlines/flags).
+ * Bare affiliation+ground types are placeholders in many iconsets (Default stamps a-u-G on
+ * hunting art; FEMA/GeoOps/Incident Management stamp a-n-G on every icon), so exact
+ * type2525b matches would pick an arbitrary PNG (e.g. Animal Issue.png) instead of the
+ * neutral/unknown ground milsymbol ATAK and CloudTAK draw for RadioTAK APRS etc.
+ */
+const COT_TYPES_PREFER_MILSYM = new Set(["a-u-g", "a-n-g"]);
 
 function cotTypeSegments(cotType) {
   return String(cotType || "")
@@ -360,9 +366,11 @@ function resolveAliasedIcon(alias, iconsetsByUid) {
 
 function isIconsetUidToken(uid) {
   const s = String(uid || "").trim();
+  if (!s) return false;
   if (/^[0-9a-f]{64}$/i.test(s)) return true;
+  // RFC 4122 UUID plus ATAK Default iconset (last group is 13 hex, not 12).
   if (
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12,13}$/i.test(s)
   ) {
     return true;
   }
@@ -392,6 +400,9 @@ function parseIconsetPath(iconsetpath) {
 
   if (/^COT_MAPPING_SPOTMAP\//i.test(raw)) {
     const parts = raw.split("/").filter(Boolean);
+    if (parts.length >= 3) {
+      return { mode: "spot", cotType: parts[1], color: parts[2] };
+    }
     const cotType = parts.length > 1 ? parts.slice(1).join("-") : "";
     return { mode: "type", cotType };
   }
@@ -465,6 +476,9 @@ function resolvePngIcon(
 
   const originalIsGroundEud = isStandardGroundEudType(cotType);
   const parsedPath = parseIconsetPath(ui.iconsetpath);
+  if (parsedPath?.mode === "spot") {
+    return null;
+  }
   if (parsedPath?.mode === "type") {
     // COT_MAPPING_2525B remaps must not turn a ground EUD into air/2525 art.
     if (!originalIsGroundEud && !isStandardGroundEudType(parsedPath.cotType)) {

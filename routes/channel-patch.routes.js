@@ -7,7 +7,28 @@ const store = require("../services/channelPatch.store");
 const engine = require("../services/channelPatch.engine");
 const auditSvc = require("../services/auditLog.service");
 const channelPatchAccess = require("../services/channelPatchAccess.service");
+const channelPatchDataSync = require("../services/channelPatchDataSync.service");
 const { toSafeApiError } = require("../services/apiErrorPayload.service");
+
+function patchGroupsSignature(patch) {
+  const mode = store.normalizeMode(patch || {});
+  const parts = [mode, patch && patch.enabled !== false ? "1" : "0"];
+  if (mode === "unidirectional") {
+    parts.push(
+      (Array.isArray(patch?.leftGroups) ? patch.leftGroups : []).join("\0"),
+      (Array.isArray(patch?.rightGroups) ? patch.rightGroups : []).join("\0"),
+      store.normalizeDirection(patch)
+    );
+  } else {
+    parts.push((Array.isArray(patch?.groups) ? patch.groups : []).join("\0"));
+  }
+  return parts.join("|");
+}
+
+function shouldSyncDataSyncs(before, after) {
+  if (!before || !after) return true;
+  return patchGroupsSignature(before) !== patchGroupsSignature(after);
+}
 
 function toErrorPayload(err) {
   return toSafeApiError(err);
@@ -24,17 +45,21 @@ function actorLabel(authUser) {
 }
 
 /**
- * Global admins: all map channels plus mutual-aid-created groups.
- * Agency admins: Groups-page access only (agency-owned + allowedAdminGroupIds),
- * not personal map membership. MA-created groups stay hidden from agency admins.
+ * Authentik is the source of truth for picker labels/scope (same as Data Sync).
+ * Live-map catalog is optional and used only to enrich channel counts.
  */
 async function loadScopedChannels(authUser) {
   cotStream.ensureBridgeStarted();
-  const catalog = await mapMeta.getTakGroupCatalog(cotStream.getMarkerList(), {
-    scopeMemberGroups: false,
-    userGroupNames: [],
-  });
-  const groups = Array.isArray(catalog.groups) ? catalog.groups : [];
+  let groups = [];
+  try {
+    const catalog = await mapMeta.getTakGroupCatalog(cotStream.getMarkerList(), {
+      scopeMemberGroups: false,
+      userGroupNames: [],
+    });
+    groups = Array.isArray(catalog.groups) ? catalog.groups : [];
+  } catch (_) {
+    groups = [];
+  }
   return channelPatchAccess.buildScopedChannelPicker(authUser, groups);
 }
 
@@ -53,6 +78,18 @@ function enrichPatch(patch) {
 
 function hideOutOfScopePatch(res) {
   return res.status(404).json({ error: "Patch not found" });
+}
+
+/** Collect all channel names involved in a create/update body (bi or uni). */
+function groupsFromBody(body, fallbackGroups) {
+  const mode = store.normalizeMode(body || {});
+  if (mode === "unidirectional") {
+    const left = Array.isArray(body?.leftGroups) ? body.leftGroups : [];
+    const right = Array.isArray(body?.rightGroups) ? body.rightGroups : [];
+    return [...left, ...right];
+  }
+  if (body && Array.isArray(body.groups)) return body.groups;
+  return Array.isArray(fallbackGroups) ? fallbackGroups : [];
 }
 
 // GET /api/channel-patch/meta
@@ -104,33 +141,53 @@ router.post("/", async (req, res) => {
     const scoped = await loadScopedChannels(authUser);
     const allowed = channelPatchAccess.allowedKeySetFromPicker(scoped);
 
-    const groups = Array.isArray(body.groups) ? body.groups : [];
+    const mode = store.normalizeMode(body);
+    const groups = groupsFromBody(body);
     channelPatchAccess.assertGroupsInScope(access, groups, allowed);
 
-    const patch = store.create(
-      {
-        name: body.name,
-        enabled: body.enabled !== false,
-        groups,
-        agencyScope: access.isGlobalAdmin
-          ? body.agencyScope || []
-          : access.allowedAgencySuffixes || [],
-      },
-      actorLabel(authUser)
-    );
+    const createInput = {
+      name: body.name,
+      enabled: body.enabled !== false,
+      mode,
+      agencyScope: access.isGlobalAdmin
+        ? body.agencyScope || []
+        : access.allowedAgencySuffixes || [],
+    };
+    if (mode === "unidirectional") {
+      createInput.leftGroups = Array.isArray(body.leftGroups)
+        ? body.leftGroups
+        : [];
+      createInput.rightGroups = Array.isArray(body.rightGroups)
+        ? body.rightGroups
+        : [];
+      createInput.direction = body.direction;
+    } else {
+      createInput.groups = Array.isArray(body.groups) ? body.groups : [];
+    }
+
+    const patch = store.create(createInput, actorLabel(authUser));
+    await channelPatchDataSync.syncDataSyncsForPatchChange({
+      before: null,
+      after: patch,
+    });
+    const synced = store.getById(patch.id) || patch;
 
     auditSvc.auditFromRequest(req, {
       action: "CHANNEL_PATCH_CREATED",
       targetType: "channel_patch",
-      targetId: patch.id,
+      targetId: synced.id,
       details: {
-        name: patch.name,
-        groups: patch.groups,
-        summary: `Created channel patch ${patch.name}.`,
+        name: synced.name,
+        mode: synced.mode,
+        direction: synced.direction || null,
+        groups: synced.groups,
+        leftGroups: synced.leftGroups || null,
+        rightGroups: synced.rightGroups || null,
+        summary: `Created channel patch ${synced.name}.`,
       },
     });
 
-    res.status(201).json(enrichPatch(patch));
+    res.status(201).json(enrichPatch(synced));
   } catch (err) {
     const status = err.status || 500;
     res.status(status).json({ error: toErrorPayload(err) });
@@ -158,32 +215,77 @@ router.patch("/:id", async (req, res) => {
     }
 
     const body = req.body || {};
-    const nextGroups = body.groups != null ? body.groups : existing.groups;
-    channelPatchAccess.assertGroupsInScope(access, nextGroups, allowed);
+    const nextMode =
+      body.mode != null ? store.normalizeMode(body) : store.normalizeMode(existing);
+    const scopeGroups =
+      body.mode != null ||
+      body.groups != null ||
+      body.leftGroups != null ||
+      body.rightGroups != null
+        ? groupsFromBody(
+            {
+              mode: nextMode,
+              groups: body.groups != null ? body.groups : existing.groups,
+              leftGroups:
+                body.leftGroups != null ? body.leftGroups : existing.leftGroups,
+              rightGroups:
+                body.rightGroups != null
+                  ? body.rightGroups
+                  : existing.rightGroups,
+            },
+            existing.groups
+          )
+        : existing.groups;
+    channelPatchAccess.assertGroupsInScope(access, scopeGroups, allowed);
 
     const fields = {};
     if (body.name != null) fields.name = body.name;
     if (body.enabled != null) fields.enabled = body.enabled;
-    if (body.groups != null) fields.groups = body.groups;
+    if (body.mode != null) fields.mode = nextMode;
     if (body.agencyScope != null && access.isGlobalAdmin) {
       fields.agencyScope = body.agencyScope;
     }
 
+    if (nextMode === "unidirectional") {
+      if (body.leftGroups != null) fields.leftGroups = body.leftGroups;
+      else if (body.mode != null && existing.leftGroups)
+        fields.leftGroups = existing.leftGroups;
+      if (body.rightGroups != null) fields.rightGroups = body.rightGroups;
+      else if (body.mode != null && existing.rightGroups)
+        fields.rightGroups = existing.rightGroups;
+      if (body.direction != null) fields.direction = body.direction;
+      else if (body.mode != null) fields.direction = existing.direction || "ltr";
+    } else {
+      if (body.groups != null) fields.groups = body.groups;
+      else if (body.mode != null) fields.groups = existing.groups;
+    }
+
     const patch = store.update(req.params.id, fields);
+    if (shouldSyncDataSyncs(existing, patch)) {
+      await channelPatchDataSync.syncDataSyncsForPatchChange({
+        before: existing,
+        after: patch,
+      });
+    }
+    const synced = store.getById(patch.id) || patch;
 
     auditSvc.auditFromRequest(req, {
       action: "CHANNEL_PATCH_UPDATED",
       targetType: "channel_patch",
-      targetId: patch.id,
+      targetId: synced.id,
       details: {
-        name: patch.name,
-        enabled: patch.enabled,
-        groups: patch.groups,
-        summary: `Updated channel patch ${patch.name}.`,
+        name: synced.name,
+        enabled: synced.enabled,
+        mode: synced.mode,
+        direction: synced.direction || null,
+        groups: synced.groups,
+        leftGroups: synced.leftGroups || null,
+        rightGroups: synced.rightGroups || null,
+        summary: `Updated channel patch ${synced.name}.`,
       },
     });
 
-    res.json(enrichPatch(patch));
+    res.json(enrichPatch(synced));
   } catch (err) {
     const status = err.status || 500;
     res.status(status).json({ error: toErrorPayload(err) });
@@ -210,6 +312,10 @@ router.delete("/:id", async (req, res) => {
       return hideOutOfScopePatch(res);
     }
 
+    await channelPatchDataSync.syncDataSyncsForPatchChange({
+      before: existing,
+      after: null,
+    });
     store.remove(req.params.id);
 
     auditSvc.auditFromRequest(req, {

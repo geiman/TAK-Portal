@@ -7,6 +7,10 @@ const { extractUserColumns, extractGroupColumns, membershipHash } = require("./u
 const agenciesStore = require("./agencies.service");
 const accessSvc = require("./access.service");
 const { parseAuthentikLastLogin } = require("./userLoginStatus.service");
+const {
+  usernameMatchesHiddenPrefix,
+  markHiddenAttributes,
+} = require("./portalHidden.util");
 
 let _snapshotRunning = false;
 let _backupPause = 0;
@@ -111,6 +115,99 @@ function formatOutboxError(err) {
   return detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}: ${base}`;
 }
 
+function responseDetailText(err) {
+  try {
+    const data = err?.response?.data;
+    return typeof data === "string" ? data : JSON.stringify(data || "");
+  } catch (_) {
+    return "";
+  }
+}
+
+/**
+ * Map outbox group tokens to Authentik group pks that are safe to PATCH.
+ * Local group UUIDs without authentik_pk must never be sent (Authentik 2024+ also uses UUIDs,
+ * so isAuthentikPkToken alone cannot distinguish them).
+ */
+async function resolveSyncedAuthentikGroupPks(tokens) {
+  const list = [
+    ...new Set((Array.isArray(tokens) ? tokens : []).map((x) => String(x).trim()).filter(Boolean)),
+  ];
+  if (!list.length) return [];
+  const groups = await repo.getGroupsByPks(list);
+  const pks = [];
+  const matchedLocal = new Set();
+  for (const g of groups) {
+    const ak = g.authentik_pk != null ? String(g.authentik_pk).trim() : "";
+    if (!ak) continue;
+    pks.push(ak);
+    matchedLocal.add(ak);
+    if (g.uuid || g.id) matchedLocal.add(String(g.uuid || g.id).trim());
+    if (g.pk != null) matchedLocal.add(String(g.pk).trim());
+  }
+  // Legacy integer Authentik pks may not be in the local directory yet.
+  for (const t of list) {
+    if (/^\d+$/.test(t) && !matchedLocal.has(t)) pks.push(t);
+  }
+  return [...new Set(pks)];
+}
+
+async function persistUserAuthentikPk(entityId, pk) {
+  if (!entityId || pk == null || pk === "") return;
+  await db.query(
+    `UPDATE users SET authentik_pk = $2, sync_status = 'ok', updated_at = now() WHERE id = $1`,
+    [entityId, pk]
+  );
+}
+
+async function findAuthentikUserByUsername(username) {
+  const uname = String(username || "").trim();
+  if (!uname) return null;
+  try {
+    const res = await api.get("/core/users/", {
+      params: { username: uname, include_groups: true, page_size: 20 },
+    });
+    const results = Array.isArray(res.data?.results) ? res.data.results : [];
+    const exact = results.find(
+      (u) => String(u.username || "").toLowerCase() === uname.toLowerCase()
+    );
+    if (exact) return exact;
+  } catch (_) {}
+  try {
+    const res = await api.get("/core/users/", {
+      params: { search: uname, include_groups: true, page_size: 50 },
+    });
+    const results = Array.isArray(res.data?.results) ? res.data.results : [];
+    return (
+      results.find((u) => String(u.username || "").toLowerCase() === uname.toLowerCase()) || null
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+async function findAuthentikGroupByName(name) {
+  const n = String(name || "").trim();
+  if (!n) return null;
+  try {
+    const res = await api.get("/core/groups/", {
+      params: { name: n, include_users: false, page_size: 20 },
+    });
+    const results = Array.isArray(res.data?.results) ? res.data.results : [];
+    const exact = results.find((g) => String(g.name || "").toLowerCase() === n.toLowerCase());
+    if (exact) return exact;
+  } catch (_) {}
+  try {
+    const res = await api.get("/core/groups/", {
+      params: { search: n, include_users: false, page_size: 50 },
+    });
+    const results = Array.isArray(res.data?.results) ? res.data.results : [];
+    return results.find((g) => String(g.name || "").toLowerCase() === n.toLowerCase()) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function handleOutboxRow(row) {
   const payload = outbox.decryptPayload(row.payload || {});
   const kind = String(row.kind || "");
@@ -124,21 +221,52 @@ async function handleOutboxRow(row) {
       attributes: payload.attributes || {},
     };
     if (payload.path) body.path = payload.path;
-    const res = await api.post("/core/users/", body);
-    const created = res.data;
-    const pk = created.pk;
+
+    let created = null;
+    let pk = row.authentik_pk || payload.authentikPk || null;
+    // Outbox row may still have null pk after an earlier attempt that created the Authentik user.
+    if (!pk && row.entity_id) {
+      try {
+        const r = await db.query(`SELECT authentik_pk FROM users WHERE id = $1`, [row.entity_id]);
+        const existingPk = r.rows[0]?.authentik_pk;
+        if (existingPk != null && String(existingPk).trim() !== "") pk = existingPk;
+      } catch (_) {}
+    }
+    if (!pk) {
+      try {
+        const res = await api.post("/core/users/", body);
+        created = res.data;
+        pk = created.pk;
+      } catch (err) {
+        const status = Number(err?.response?.status || 0);
+        const detail = responseDetailText(err);
+        if (status === 400 && /unique|already exists|username/i.test(detail)) {
+          const existing = await findAuthentikUserByUsername(payload.username);
+          if (!existing?.pk) throw err;
+          pk = existing.pk;
+          created = existing;
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      try {
+        const fresh = await api.get(`/core/users/${pk}/`);
+        created = fresh.data;
+      } catch (_) {
+        created = { pk, username: payload.username, email: payload.email, name: payload.name };
+      }
+    }
+
+    // Persist pk immediately so retries / later jobs (set_password) do not re-POST create.
+    await persistUserAuthentikPk(row.entity_id, pk);
+
     if (payload.password) {
       await api.post(`/core/users/${pk}/set_password/`, { password: payload.password });
     }
-    const groupPks = (payload.groupPks || []).map(String).filter((x) => repo.isAuthentikPkToken(x));
+    const groupPks = await resolveSyncedAuthentikGroupPks(payload.groupPks);
     if (groupPks.length) {
       await api.patch(`/core/users/${pk}/`, { groups: groupPks });
-    }
-    if (row.entity_id) {
-      await db.query(
-        `UPDATE users SET authentik_pk = $2, sync_status = 'ok', updated_at = now() WHERE id = $1`,
-        [row.entity_id, pk]
-      );
     }
     if (payload.sendOnboardingEmail) {
       let user = created;
@@ -178,7 +306,13 @@ async function handleOutboxRow(row) {
   if (kind === "set_groups") {
     const pk = row.authentik_pk || payload.authentikPk;
     if (!pk) throw new Error("No authentik pk for set_groups");
-    const groupPks = (payload.groupPks || []).map(String).filter((x) => repo.isAuthentikPkToken(x));
+    const requested = (payload.groupPks || []).map(String).filter(Boolean);
+    const groupPks = await resolveSyncedAuthentikGroupPks(requested);
+    if (requested.length && !groupPks.length) {
+      throw new Error(
+        "No synced Authentik group pks for set_groups (groups may still be pending create_group)"
+      );
+    }
     await api.patch(`/core/users/${pk}/`, { groups: groupPks });
     if (row.entity_id) {
       await db.query(`UPDATE users SET sync_status = 'ok', updated_at = now() WHERE id = $1`, [row.entity_id]);
@@ -188,20 +322,71 @@ async function handleOutboxRow(row) {
 
   if (kind === "delete_user") {
     const pk = row.authentik_pk || payload.authentikPk;
-    if (pk) await api.delete(`/core/users/${pk}/`);
+    if (pk) {
+      try {
+        await api.delete(`/core/users/${pk}/`);
+      } catch (err) {
+        // Already gone in Authentik (e.g. deleted outside the portal).
+        if (Number(err?.response?.status || 0) !== 404) throw err;
+      }
+    }
     if (row.entity_id) await repo.deleteLocalUser(row.entity_id);
     return;
   }
 
   if (kind === "create_group") {
     const body = { name: payload.name, attributes: payload.attributes || {} };
-    const res = await api.post("/core/groups/", body);
-    const pk = res.data.pk;
+    let pk = row.authentik_pk || payload.authentikPk || null;
+    if (!pk && row.entity_id) {
+      try {
+        const r = await db.query(`SELECT authentik_pk FROM groups WHERE id = $1`, [row.entity_id]);
+        const existingPk = r.rows[0]?.authentik_pk;
+        if (existingPk != null && String(existingPk).trim() !== "") pk = existingPk;
+      } catch (_) {}
+    }
+    if (!pk) {
+      try {
+        const res = await api.post("/core/groups/", body);
+        pk = res.data.pk;
+      } catch (err) {
+        const status = Number(err?.response?.status || 0);
+        const detail = responseDetailText(err);
+        if (status === 400 && /already exists|unique|name/i.test(detail)) {
+          const existing = await findAuthentikGroupByName(payload.name);
+          if (!existing?.pk) throw err;
+          pk = existing.pk;
+        } else {
+          throw err;
+        }
+      }
+    }
     if (row.entity_id) {
-      await db.query(
-        `UPDATE groups SET authentik_pk = $2, sync_status = 'ok', updated_at = now() WHERE id = $1`,
-        [row.entity_id, pk]
-      );
+      // Duplicate local row for a name already synced under another groups row:
+      // adopting the pk hits groups_authentik_pk_key and retried for ~1h (#141).
+      // Drop this orphan and finish the outbox job successfully.
+      try {
+        const owner = await db.query(
+          `SELECT id FROM groups
+           WHERE authentik_pk = $1 AND id <> $2::uuid
+           LIMIT 1`,
+          [String(pk), row.entity_id]
+        );
+        if (owner.rows[0]) {
+          await repo.deleteLocalGroup(row.entity_id);
+          return;
+        }
+        await db.query(
+          `UPDATE groups SET authentik_pk = $2, sync_status = 'ok', updated_at = now() WHERE id = $1`,
+          [row.entity_id, pk]
+        );
+      } catch (err) {
+        const msg = String(err?.message || err || "");
+        if (/groups_authentik_pk_key|unique/i.test(msg)) {
+          await repo.deleteLocalGroup(row.entity_id);
+          return;
+        }
+        throw err;
+      }
     }
     return;
   }
@@ -218,7 +403,14 @@ async function handleOutboxRow(row) {
 
   if (kind === "delete_group") {
     const pk = row.authentik_pk || payload.authentikPk;
-    if (pk) await api.delete(`/core/groups/${pk}/`);
+    if (pk) {
+      try {
+        await api.delete(`/core/groups/${pk}/`);
+      } catch (err) {
+        // Already gone in Authentik (e.g. deleted outside the portal).
+        if (Number(err?.response?.status || 0) !== 404) throw err;
+      }
+    }
     if (row.entity_id) await repo.deleteLocalGroup(row.entity_id);
     return;
   }
@@ -281,7 +473,15 @@ async function upsertAuthentikUser(akUser, pending, groupUuidByPk) {
   if (pending.byPk.has(String(pk)) || pending.byUsername.has(username.toLowerCase())) {
     return;
   }
-  const attrs = akUser.attributes || {};
+  // Keep built-in hide prefixes (e.g. ak-outpost*) stamped locally so inbound
+  // sync cannot resurface them after USERS_HIDDEN_PREFIXES was cleared.
+  let attrs =
+    akUser.attributes && typeof akUser.attributes === "object"
+      ? { ...akUser.attributes }
+      : {};
+  if (usernameMatchesHiddenPrefix(username)) {
+    attrs = markHiddenAttributes(attrs);
+  }
   const cols = extractUserColumns(attrs, akUser);
   const hasGroupsField = Array.isArray(akUser.groups);
   const groupPks = hasGroupsField ? akUser.groups.map(String) : [];
@@ -298,11 +498,11 @@ async function upsertAuthentikUser(akUser, pending, groupUuidByPk) {
       radio_callsign, current_template, created_template, created_at_attr, created_method,
       created_by_username, created_by_display_name, mutual_aid, mutual_aid_type, mutual_aid_group,
       integration_type, integration_scope, integration_title, tak_integration_group, state, county,
-      last_login, groups_hash, sync_status, pending_delete, updated_at
+      tak_portal_hidden, last_login, groups_hash, sync_status, pending_delete, updated_at
     ) VALUES (
       $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,
       $10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,
-      $32::timestamptz, $33,'ok', false, now()
+      $32, $33::timestamptz, $34,'ok', false, now()
     )
     ON CONFLICT (username) DO UPDATE SET
       authentik_pk = EXCLUDED.authentik_pk,
@@ -336,6 +536,7 @@ async function upsertAuthentikUser(akUser, pending, groupUuidByPk) {
       tak_integration_group = EXCLUDED.tak_integration_group,
       state = EXCLUDED.state,
       county = EXCLUDED.county,
+      tak_portal_hidden = EXCLUDED.tak_portal_hidden,
       sync_status = 'ok',
       pending_delete = false,
       updated_at = now()`,
@@ -346,6 +547,7 @@ async function upsertAuthentikUser(akUser, pending, groupUuidByPk) {
       cols.radio_callsign, cols.current_template, cols.created_template, cols.created_at_attr, cols.created_method,
       cols.created_by_username, cols.created_by_display_name, cols.mutual_aid, cols.mutual_aid_type, cols.mutual_aid_group,
       cols.integration_type, cols.integration_scope, cols.integration_title, cols.tak_integration_group, cols.state, cols.county,
+      !!cols.tak_portal_hidden,
       parseAuthentikLastLogin(akUser.last_login),
       hash || priorHash || null,
     ]
@@ -380,10 +582,10 @@ async function upsertAuthentikGroup(akGroup, pending) {
     `INSERT INTO groups (
       authentik_pk, name, cn, description, is_superuser, parent_pk, num_pk, attributes,
       created_type, created_type_detail, created_at_attr, created_by_username, created_by_display_name,
-      is_private,
+      is_private, tak_portal_hidden,
       sync_status, pending_delete, updated_at
     ) VALUES (
-      $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,'ok', false, now()
+      $1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,$15,'ok', false, now()
     )
     ON CONFLICT (authentik_pk) DO UPDATE SET
       name = EXCLUDED.name,
@@ -399,6 +601,7 @@ async function upsertAuthentikGroup(akGroup, pending) {
       created_by_username = EXCLUDED.created_by_username,
       created_by_display_name = EXCLUDED.created_by_display_name,
       is_private = EXCLUDED.is_private,
+      tak_portal_hidden = EXCLUDED.tak_portal_hidden,
       sync_status = 'ok',
       pending_delete = false,
       updated_at = now()`,
@@ -407,42 +610,43 @@ async function upsertAuthentikGroup(akGroup, pending) {
       !!akGroup.is_superuser, akGroup.parent || null, akGroup.num_pk || null, JSON.stringify(attrs),
       cols.created_type, cols.created_type_detail, cols.created_at_attr, cols.created_by_username, cols.created_by_display_name,
       cols.is_private,
+      !!cols.tak_portal_hidden,
     ]
   );
 }
 
 async function writeDashboardStats() {
   const agencies = agenciesStore.load() || [];
-  const hidden = repo.hiddenUserPrefixes();
-  const hiddenSql =
-    hidden.length
-      ? `AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS p WHERE lower(u.username) LIKE p || '%')`
-      : "";
-  const params = hidden.length ? [hidden] : [];
+  const visParams = [];
+  const visHide = repo.hiddenUserClause(visParams, false, "u");
   const vis = await db.query(
-    `SELECT COUNT(*)::int AS n FROM users u WHERE pending_delete = false ${hiddenSql}`,
-    params
+    `SELECT COUNT(*)::int AS n FROM users u WHERE pending_delete = false ${visHide}`,
+    visParams
   );
   const integ = await db.query(
-    `SELECT COUNT(*)::int AS n FROM users WHERE pending_delete = false AND lower(username) LIKE 'nodered-%'`
+    `SELECT COUNT(*)::int AS n FROM users
+     WHERE pending_delete = false
+       AND ${repo.integrationUserMatchSql()}`
   );
-  const grp = await db.query(
-    `SELECT COUNT(*)::int AS n FROM groups
-     WHERE pending_delete = false AND lower(left(name, 4)) = 'tak_'`
-  );
+  // Match Groups page visibility: tak_ only, excluding portal-hidden / prefix groups.
+  const totalGroups = await repo.countGroupsMatching({ prefix: "tak_" });
+  const byAgencyParams = [];
+  const byAgencyHide = repo.hiddenUserClause(byAgencyParams, false);
   const byAgency = await db.query(
     `SELECT COALESCE(NULLIF(agency_name,''), '(unknown)') AS k, COUNT(*)::int AS n
-     FROM users WHERE pending_delete = false ${hidden.length ? "AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS p WHERE lower(username) LIKE p || '%')" : ""}
+     FROM users WHERE pending_delete = false ${byAgencyHide}
      GROUP BY 1`,
-    params
+    byAgencyParams
   );
+  const byTypeParams = [];
+  const byTypeHide = repo.hiddenUserClause(byTypeParams, false, "u");
   const byType = await db.query(
     `SELECT COALESCE(NULLIF(a.type,''), 'Unknown') AS k, COUNT(*)::int AS n
      FROM users u
      LEFT JOIN agencies a ON lower(a.suffix) = lower(u.agency)
-     WHERE u.pending_delete = false ${hidden.length ? "AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS p WHERE lower(u.username) LIKE p || '%')" : ""}
+     WHERE u.pending_delete = false ${byTypeHide}
      GROUP BY 1`,
-    params
+    byTypeParams
   );
   const usersByAgency = {};
   let unknownAgency = 0;
@@ -459,7 +663,7 @@ async function writeDashboardStats() {
   const payload = {
     stats: {
       totalUsers: vis.rows[0]?.n || 0,
-      totalGroups: grp.rows[0]?.n || 0,
+      totalGroups: Number(totalGroups) || 0,
       totalAgencies: agencies.length,
       totalIntegrations: integ.rows[0]?.n || 0,
     },
@@ -478,6 +682,10 @@ async function inboundSnapshot() {
   _snapshotRunning = true;
   await db.query(`UPDATE directory_sync SET last_started_at = now() WHERE id = 1`);
   try {
+    // DB clock before anything is read: rows touched at/after this were made or linked while
+    // the snapshot ran, so the cleanups below must not delete them (#137).
+    const startedRow = await db.query(`SELECT now() AS t`);
+    const snapshotStartedAt = startedRow?.rows?.[0]?.t ?? null;
     const pending = await outbox.pendingEntityKeys();
     let users;
     let groups;
@@ -496,6 +704,27 @@ async function inboundSnapshot() {
       seenGroupPks.add(String(g.pk));
       await upsertAuthentikGroup(g, pending);
     }
+
+    // Remove local groups Authentik no longer has (including orphans left by
+    // earlier syncs that only soft-handled users). Skipped when the group list
+    // is empty so a failed/empty Authentik response cannot wipe the directory.
+    if (groups.length > 0) {
+      const pendingGroupIds = pending.rows
+        .filter((r) => String(r.entity_type || "") === "group")
+        .map((r) => r.entity_id)
+        .filter(Boolean);
+      await db.query(
+        `DELETE FROM groups
+         WHERE authentik_pk IS NOT NULL
+           AND pending_delete = false
+           AND NOT (authentik_pk = ANY($1::text[]))
+           AND id <> ALL($2::uuid[])
+           AND NOT (authentik_pk = ANY($3::text[]))
+           AND ($4::timestamptz IS NULL OR updated_at < $4::timestamptz)`,
+        [Array.from(seenGroupPks), pendingGroupIds, Array.from(pending.byPk || []), snapshotStartedAt]
+      );
+    }
+
     const localGroups = await db.query(
       `SELECT id, authentik_pk FROM groups WHERE pending_delete = false`
     );
@@ -509,18 +738,27 @@ async function inboundSnapshot() {
       await upsertAuthentikUser(u, pending, groupUuidByPk);
     }
 
+    // Hard-delete local users missing from Authentik (same empty-list guard).
+    // Previously only set is_active=false, which left zombie rows forever.
     if (users.length > 0) {
       const pendingCreate = new Set(
         pending.rows.filter((r) => r.kind === "create_user").map((r) => String(r.username || "").toLowerCase())
       );
+      const pendingUserIds = pending.rows
+        .filter((r) => String(r.entity_type || "") === "user")
+        .map((r) => r.entity_id)
+        .filter(Boolean);
       const seenArr = Array.from(seenUserPks);
       await db.query(
-        `UPDATE users SET is_active = false, updated_at = now()
+        `DELETE FROM users
          WHERE authentik_pk IS NOT NULL
            AND pending_delete = false
            AND NOT (authentik_pk = ANY($1::text[]))
-           AND lower(username) <> ALL($2::text[])`,
-        [seenArr, Array.from(pendingCreate)]
+           AND lower(username) <> ALL($2::text[])
+           AND id <> ALL($3::uuid[])
+           AND NOT (authentik_pk = ANY($4::text[]))
+           AND ($5::timestamptz IS NULL OR updated_at < $5::timestamptz)`,
+        [seenArr, Array.from(pendingCreate), pendingUserIds, Array.from(pending.byPk || []), snapshotStartedAt]
       );
     }
 

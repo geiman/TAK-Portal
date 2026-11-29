@@ -6,8 +6,202 @@ All notable changes to this project will be documented in this file.  Minor qual
 <!-- ✨ `Enhancement` - -->
 <!-- 🐛 `Bug Fix` - Fixes issue with -->
 <!-- ⬆️ `Dependency Update` - -->
+<!-- 🔌 `Plugin Update` - -->
+
 
 ## Version History
+
+### v2.0.44 - IN PROGRESS
+🎉 `New Feature` - Backend Change - The CloudTAK marketplace helper (now version 7) has a new `cloudtak-api` command that prints the infra-TAK CloudTAK URL and token from `/etc/infratak/cloudtak-api.json`, so admins won't have to paste the token by hand once TAK Portal reads it. It takes no arguments, makes no network call, and refuses unless the file is a regular, root-owned file with mode 0600 or tighter in a root-owned directory chain (#201)<br>
+✨ `Enhancement` - On TAK Server 5.6 or newer, TAK Portal now uses TAK's own APIs instead of SSH for several certificate jobs, and falls back to SSH when the API path can't be used. New integration certs are signed through the API: the private key is made in the portal and never stored on the TAK host. The integration then signs in as itself, because TAK only signs for the signed-in user. Those certs are also revoked through the API. Enrollment packages and the integration cert zip build their truststores from the TAK CA chain, checked against the configured TAK CA, instead of reading `.p12` files over SSH. The restart health check now uses the lighter `/api/version`. The SSH test also checks that the portal's TAK admin certificate works. Older servers, servers with signing turned off, and certs made earlier with `makeCert.sh` keep using SSH. Set `TAK_USE_MARTI_CERT_APIS=false` to always use SSH (#195)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace Uninstall now stops and removes the plugin container and image for plugins whose compose file has no top-level `services:` line (like Print). Before, `cloudtak-print` kept running and came back after a reboot (#197)<br>
+✨ `Enhancement` - Data Sync and Data Package Manager now fit phone screens: bulk actions, group search and Select All / Clear All buttons stack instead of overflowing, and the mission/package cards wrap long dates and sizes (#193)<br>
+⬆️ `Dependency Update` - TAK Portal container now runs on Node.js 26 (was 22): Docker base image moved to `node:26-alpine` (pinned by digest) and the minimum Node version is now 26 (#166)<br>
+🎉 `New Feature` - Live Map can use your own ATAK-style icon sets. Settings → Live Map → Custom Icon Sets lets an admin import an iconset ZIP (PNG icons plus `iconset.xml`) and remove it again. Markers whose `usericon` path points at the imported set show its icons, other markers keep the generic fallback, and imported sets are stored on the data volume so they survive restarts and updates. Uploads are admin-only and checked for safe paths, PNG-only files and size limits. An optional Auto-Import Icon Sets switch also imports iconset ZIPs found in data packages and Data Sync missions (#143)<br>
+⬆️ `Dependency Update` - Backend Change - Upgraded `archiver` from 7 to 8 (ESM-only). Enrollment, preference, data, backup and plugin packages are built through one small wrapper, so the generated zips are unchanged. Node 22.12 or newer is now required (#175)<br>
+🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace API connection URL check no longer uses a slow-to-evaluate pattern on a very long run of trailing slashes (CodeQL js/polynomial-redos).<br>
+🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace no longer mails root a sudo security notice several times per update on hosts with narrow grants (like infra-TAK). It used to try a passwordless `cp` over the marketplace helper before every elevated step, which those grants always refuse. It now skips the refresh when the installed helper already matches, tries at most once per run, and updates the helper through its own new `self-install` verb (the helper is now version 6). An older helper without that verb is left in place with a log message: update it through infra-TAK, or re-run the TAK Portal SSH handshake on Portal-managed hosts. The remaining `true` checks before using a stored sudo password are also gone, and a stored password that sudo rejects is now tried once per run with a clear log message instead of on every elevated step (each wrong attempt also mails root) (#178)<br>
+✨ `Enhancement` - CloudTAK Marketplace now respects each plugin's minimum CloudTAK version. If your CloudTAK is older than a plugin needs, the update is no longer offered (not in Update All or update emails), a fresh install is refused before anything on the host changes, and the plugin card says "Update needs CloudTAK vX" (#189)<br>
+🎉 `New Feature` - CloudTAK API connection: in Settings → CloudTAK Plugin Marketplace → API connection (above SSH), paste the CloudTAK URL and an admin API token (stored encrypted) so TAK Portal can talk to CloudTAK directly instead of only over SSH. The CloudTAK Marketplace page shows a red banner when the connection is not set up or is failing (#132)<br>
+🎉 `New Feature` - CloudTAK Marketplace now installs, updates, and removes plugins that ship a phone bundle (CloudTAK 14.2+) entirely over the CloudTAK API, with no SSH, no source patching and no rebuild. The bundle is checked (sha256) and enabled automatically so it shows up under Settings → Plugins in the iOS and Android apps. Plugins that also need server routes or sidecars keep installing over SSH and get their phone bundle published too (#190)<br>
+✨ `Enhancement` - Plugins installed over SSH show an Update when a phone-capable release exists. Updating publishes the bundle first, then removes the old SSH-installed files and moves the plugin to the API. If publishing fails nothing is removed (#190)<br>
+✨ `Enhancement` - Check for Updates is faster for plugins that run through the CloudTAK API. It asks CloudTAK what is installed (one call) and compares it with the latest release bundle, with no commit lookups, and skips the SSH host scan when every installed plugin runs through the API<br>
+✨ `Enhancement` - CloudTAK Marketplace now puts CloudTAK's `package.json` back to its committed version when a job ends, fails or is cancelled. The build-only edits it makes (lint and type-check scripts, a temporary PDF.js dependency) no longer stay on the host. Git checkouts only<br>
+✨ `Enhancement` - CloudTAK Marketplace has a Clean Up Existing button. It lists old SSH-installed files (plugin folders, route files, persisted runtime, compose overlays, source clones) still on the CloudTAK host for plugins that now run through the API, and removes them as one queued job followed by a single rebuild. It also removes the duplicate compiled-in web copy of plugins that still use server routes but have a published phone bundle (the plugin showed twice in CloudTAK: sidebar and Settings → Plugins). Other SSH-installed plugins and plugins found on the host are never touched<br>
+✨ `Enhancement` - When an SSH-installed plugin with server routes publishes its phone bundle, the old compiled-in web copy is removed in the same job, so the plugin no longer appears twice in CloudTAK. Server routes and sidecars stay<br>
+✨ `Enhancement` - CloudTAK Marketplace cards show a green "v14 Enabled" pill on plugins that ship a phone bundle (CloudTAK 14.2+ architecture). Legacy web-only plugins get no pill (#190)<br>
+✨ `Enhancement` - When a TAK Portal user is removed, their CloudTAK profile is erased through the CloudTAK API (disabling a user leaves their CloudTAK profile alone) (needs the CloudTAK API token; switch off with `CLOUDTAK_USER_SYNC`). A missing profile counts as done, and a CloudTAK error is audited but never blocks the change (#132)<br>
+
+### v2.0.43 - 11/25/26
+✨ `Enhancement` - Settings → SMS now has an SMS Consent Notice toggle. When on, you type your own notice and Request Access shows it under the optional Phone Number field with a checkbox the user must tick to agree before submitting a phone number (#142)<br>
+✨ `Enhancement` - TAK Server SSH setup and CloudTAK Marketplace SSH setup now have a Key Type choice: RSA 4096 (default), ECDSA P-256, P-384 or P-521, so FIPS-mode hosts that block other key types can be used. Picking a different type replaces the saved key and installs the new one on the host (#60)<br>
+✨ `Enhancement` - Settings → Supported TAK Clients lets you add your own TAK client app with a name, platform (iOS, Android, Web or PC), download link (or the address to open for Web), which enrollment QR it reads (Standard / ATAK or iTAK), whether it reads the preference QR, an optional URL scheme for "Open In App" (use `{host}`, `{username}` and `{token}`), and short instructions. Each custom client appears in its platform block with the handle, star, toggle, Edit and Remove like the built-in clients, and shows as a card on Setup My Device with the usual steps, reusing the existing enrollment QR, token lifetime and audit log (#147)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace page no longer keeps polling in the background after your login expires. It now stops, shows "Session expired, please reload this page to sign in again.", and also stops after repeated failed requests, so a forgotten tab no longer loads the sign-in server about once a second (#183)<br>
+🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace host scan no longer times out on hosts running many CloudTAK containers. It used to run one `docker exec` for each plugin folder in every CloudTAK container (49 calls on a typical host, over the 60-second limit). It now runs one per container and only checks the API service container, falling back to all CloudTAK containers when no API container is found (#165)<br>
+🐛 `Bug Fix` - Backend Change - A failed CloudTAK Marketplace install (for example the Print image pull timing out during the rebuild) no longer leaves a half-installed plugin folder behind. The failed job now removes the partial folder, so a folder check cannot report the plugin as installed and it can be installed again cleanly (#181)<br>
+
+### v2.0.42 - 11/24/26
+🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace no longer runs a `<priv> -n true` probe before elevating on the host. Hosts with narrow grants refused it, which mailed a refusal notice to root on every run and skipped commands that were actually granted. The real command is now tried directly, and only a refusal moves on to the stored password (#178)<br>
+🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace no longer keeps showing an old installed plugin version (e.g. Incident Manager stuck at v0.1.4-ccso) after a reinstall or update. Install now removes older copies of the plugin from every other CloudTAK plugin folder (the host scan listed the first copy it found), the cached version is only reused for the same installed commit, and the host scan keeps the plugin version (#177)<br>
+
+### v2.0.41 - 11/23/26
+🔒 `Security` - Group names can no longer contain `;`, `|` or `,` when a group is created or renamed (manual, auto-create, Mutual Aid and agency admin groups). Portal login reads the Authentik groups header by splitting on those characters, so a group named like `tak_x|<admin group>` could be read as membership in the admin group and let an agency admin act as a global admin. Existing groups keep working and can still be edited without renaming them<br>
+🐛 `Bug Fix` - CloudTAK Marketplace rebuilds no longer fail with `Cannot find module './safeRegex'` while aligning plugins (the align script is copied alone to the host, so it now carries its own helper)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace install/update/uninstall, host scan and Caddy deploy no longer fail with `FAILED CHECKOUT_OK path=...` on hosts whose `~/.bash_logout` returns an error: the scripts now trust their own result line when SSH reports a non-zero exit after they finished<br>
+🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace host scan now waits its 5-minute interval after a failed scan instead of retrying every 15-30 seconds, which kept an idle host's CPU busy with SSH logins and docker work (#165)<br>
+🔒 `Security` - Backend Change - Security hardening from CodeQL review: all outbound HTTP requests go through a URL guard (http/https only, known hosts only, no link-local/metadata ranges); file paths for uploads, backups, plugins and templates are confined to their data folders; slow regular expressions run in linear time; remote SSH commands share one quoting helper; error responses and HTML output are escaped or fixed-text (MOU, Mutual Aid, Settings, Data Packages, Setup My Device, map video player); mission passwords move from the URL to a header; CDN scripts carry SRI hashes; IDs use crypto randomness<br>
+🐛 `Bug Fix` - Backend Change - Docker image hardening: base image pinned by digest, Alpine packages upgraded at build, npm/corepack removed from the runtime image, and Dependabot now watches Docker and GitHub Actions<br>
+✨ `Enhancement` - Backend Change - package.json now contains a cloudtak-marketplace-version so that changes to cloudtak marketplace logic and plugins can be tracked more accurately<br>
+
+### v2.0.40 - 11/22/26
+🐛 `Bug Fix` - CloudTAK Marketplace no longer lets an out-of-range installed plugin (e.g. Replay past its supported CloudTAK) poison every other Marketplace install/rebuild: those plugins' API files stay out of OXLint, align snapshots/restores the lint tree on failure, API lint is preflighted before a no-cache rebuild (abort naming the file/plugin), batch CSP updates defer `api` recreate until the shared rebuild, and rebuild failures attribute the culprit plugin instead of failing every job with the same text (#146)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace no longer re-adds host `pdfjs-dist` after Rubber Sheet's install.sh removes it when PDF.js is vendored under `lib/vendor/pdfjs`; leftover host entries are dropped, and only legacy installs without the vendor still get `pdfjs-dist` seeded (#146)<br>
+🐛 `Bug Fix` - Fixes mobile view on CloudTAK Marketplace
+
+### v2.0.39 - 11/21/26
+🐛 `Bug Fix` - CloudTAK Marketplace strips leftover `// @ts-nocheck` from plugin API routes during align (so OXLint `ban-ts-comment` no longer blocks every install/update/uninstall after 2.0.38), and uninstall removes every `server/*.ts` route a plugin copied (e.g. `d4h-sync.ts`), not only `plugin-$id.ts` (#144)<br>
+🔒 `Security` - Added per-client rate limiting (default 1200 requests/minute, `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_MS` to tune) to all portal routes, resolving CodeQL `js/missing-rate-limiting` (ops #67). `X-Forwarded-For` is only trusted when the peer is loopback/private (or `TRUSTED_PROXIES`)<br>
+✨ `Enhancement` - Docker TAK Server support: Settings → Connection & Certificates has a TAK Server type switch (Standard server by default, or Docker server) with a container name and an external enrollment host. In Docker mode, integration certs, CoreConfig edits and TAK Server restart go through the container over SSH, and QR/enrollment links use the external host instead of the internal TAK URL (#61, #27)<br>
+✨ `Enhancement` - Agencies page now requires a domain to be entered before enabling auto-approve access requests<br>
+✨ `Enhancement` - Email is now clickable in the pending user request table<br>
+🐛 `Bug Fix` - Fixes integration delete failing with `unknown user tak` on Docker TAK Server hosts: the stored-password cert repair and plugin update uploads now go through the container in Docker mode, and the error now says to switch TAK Server mode to Docker<br>
+🐛 `Bug Fix` - CloudTAK Marketplace only installs into a verified checkout (`api/package.json` + compose): prefers the running compose project's working dir, self-heals a stale saved path (e.g. leftover `/root/CloudTAK` after infra-TAK re-home), never fabricates a tree via reclaim, and reclaim-as-root uses the checkout owner so takwerx-owned trees stay writable<br>
+🐛 `Bug Fix` - CloudTAK Marketplace writes a Portal-marked `Dockerfile.dockerignore` when upstream excludes `app/plugins/*` (CloudTAK 13.122.8+), so native `./cloudtak.sh update` / marketplace rebuilds keep installed plugins in the api image; leaves infra-TAK and operator dockerignore files untouched<br>
+
+### v2.0.38 - 11/20/26
+✨ `Enhancement` - TAK Beacon added to Supported TAK Clients within Settings / Setup My Device<br>
+✨ `Enhancement` - Locate API exposes `GET/POST /api/locate/user-agreement` so CloudTAK Locator can show and accept the portal user agreement over the existing bridge<br>
+🔌 `Plugin Update` - Adds Cam Depot (dfndr13) to the CloudTAK Marketplace catalog: public traffic cameras from the TAKWERX Cam Depot catalog on the CloudTAK map<br>
+🔌 `Plugin Update` - Adds Terrain Data Downloader to the CloudTAK Marketplace catalog: download US state elevation and OSM snapping layers into CloudTAK (admin only)<br>
+🔌 `Plugin Update` - Adds Air Aware to the CloudTAK Marketplace catalog: TFRs, NOTAMs, airspace, UAS layers, METARs, and a UAS flight planner<br>
+🐛 `Bug Fix` - CloudTAK Marketplace no longer opts plugin API routes out of CloudTAK 13.124+ OXLint (`@ts-nocheck` / ignorePatterns); plugins must ship clean routes with `Auth.security` where needed (#133)<br>
+🐛 `Bug Fix` - Agency Admin assign and agency Save no longer insert a duplicate AgencyAdmin group row that failed Authentik sync on `groups_authentik_pk_key` for about an hour (#141)
+
+### v2.0.37 - 11/18/26
+🔌 `Plugin Update` - Adds CrossTAK (takwerx) to the CloudTAK Marketplace catalog: see other agencies' TAK Servers on your CloudTAK map with your own account on each (#135)<br>
+🐛 `Bug Fix` - Fixes CloudTAK Marketplace Deploy failing at the API lint step on CloudTAK 13.124.0, where the API lints with OXLint instead of ESLint (#133)<br>
+🐛 `Bug Fix` - Fixes issue with groups and users made while the Authentik sync runs vanishing from the portal for about 30 seconds because the sync cleanup deleted them (#137)<br>
+🐛 `Bug Fix` - Data Sync upload ignores a non-array `req.files` value instead of indexing into it (CodeQL type-confusion alerts, ops #50)<br>
+⬆️ `Dependency Update` - sanitize-html 2.18.1 → 2.18.2 (#126)<br>
+⬆️ `Dependency Update` - proj4 2.22.0 → 2.23.0 (#127)<br>
+⬆️ `Dependency Update` - maplibre-gl 6.16.0 → 6.18.0 (#128)<br>
+⬆️ `Dependency Update` - ejs 3.1.10 → 7.0.2 (#129)<br>
+⬆️ `Dependency Update` - undici 7.30.1 → 8.12.4 (#125)
+
+### v2.0.36 - 11/15/26
+✨ `Enhancement` - CloudTAK Marketplace shows a version bubble on plugins that publish a version (latest version for available plugins, installed version, or installed → latest when an update exists); plugins without a version show no bubble (#113)<br>
+✨ `Enhancement` - Mutual Aid - Enrollment QR modal has a "Show Details" button that shows the host, username, and password in plain text (#121)<br>
+🐛 `Bug Fix` - Fixes issue with CloudTAK marketplace installs (Replay, Rubber Sheet) hanging at "Aligning marketplace plugins" on infra-TAK hosts because docker commands waited on the open SSH stdin
+
+### v2.0.35 - 11/12/26
+✨ `Enhancement` - Faster `./takportal update` image rebuilds: multi-stage Dockerfile caches the map client build and prod `node_modules` so server/view-only changes skip the ~70s map/prune step; add `.dockerignore` to shrink build context<br>
+🐛 `Bug Fix` - Fixes issue with console sessions failing due to a pseudo-terminal
+
+### v2.0.34 - 11/12/26
+✨ `Enhancement` - Agencies - Modifying an agency's prefix/suffix is now allowed via the edit modal<br>
+✨ `Enhancement` - Data Sync - Allows for multiple groups/channels to be selected for a DS Mission<br>
+✨ `Enhancement` - Data Package - Allows for groups/channels to be selected for Data Packages<br>
+✨ `Enhancement` - Channel Patching - Data Syncs are now included in the patch when channel patches are active<br>
+🐛 `Bug Fix` - CloudTAK Marketplace drifted patch applicator picks one `atlas-database.ts` layout variant (main, then `.v*`) instead of applying every Replay v1.5.0 variant to the same file<br>
+🐛 `Bug Fix` - CloudTAK Marketplace install and uninstall continue when the server refuses a pseudo-terminal (#109)<br>
+⬆️ `Dependency Update` - Security overrides for glob, minimatch, and brace-expansion; node-forge 1.4.3; nodemailer ^10.4.1 (lockfile 10.5.0); within-range refreshes for @tak-ps/node-cot, @tak-ps/node-tak, axios, dotenv, marked, and sanitize-html (#108)
+
+### v2.0.33 - 11/10/26
+✨ `Enhancement` - Improves handling for icon matching<br>
+🐛 `Bug Fix` - Directory sync deletes local users and groups removed from Authentik (including previously orphaned rows), and treats Authentik 404 on delete as already gone (#99)<br>
+✨ `Enhancement` - New integration data feeds default Authentication Type to Anonymous instead of X.509 (#98)<br>
+✨ `Enhancement` - When the user phone setting is on, Request Access and the pending-request approve form show an optional phone field after radio callsign. The label is "Phone Number (optional)". A phone entered on the request is kept through approval and stored as attribute phone. It stays hidden, and is not saved, when the setting is off (#96)<br>
+🐛 `Bug Fix` - Fixes issue with CloudTAK Marketplace Docker pulls treat "received unexpected HTTP status" as a transient failure and retry<br>
+⬆️ `Dependency Update` - #101 @tmcw/togeojson 7.1.2 → 7.1.3, #102 jimp 0.22.12 → 1.6.1, #103 axios 1.20.0 → 1.21.0, #104 express 5.2.1 → 5.3.0, #105 proj4 2.21.0 → 2.22.0
+
+
+### v2.0.32 - 11/6/26
+🐛 `Bug Fix` - Fixes further issues with channel patching to resolve duplicates
+
+### v2.0.31 - 11/5/26
+✨ `Enhancement` - Optional phone number field added to users page - Must be enabled in Settings, Branding & Appearance<br>
+✨ `Enhancement` - Channel Patching - Adds support for uni-directional patches<br>
+🐛 `Bug Fix` - CloudTAK Marketplace refuses a plugin install when the checkout is outside the range declared in install.sh (Replay on 13.114.2), reports that instead of a permissions error, and does not partially apply a core patch such as atlas-database.ts (#75)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace Deploy To Caddy ignores Caddy info/warn lines when `caddy validate` fails only with permission denied on `/var/log/caddy` or `/var/lib/caddy`. Syntax errors and permission errors on other paths still stop the deploy (#76)<br>
+🐛 `Bug Fix` - Fixes issue with channel patching failing due to duplicated keys<br>
+⬆️ `Dependency Update` - #91 - Bump pg from 8.16.3 to 8.23.1, #90 - Bump milsymbol from 3.0.4 to 3.0.5, #89 - Bump geotiff-geokeys-to-proj4 from 2024.4.13 to 2026.10.9, #88 - Bump esbuild from 0.28.1 to 0.28.2, #87 - Bump dotenv from 17.4.2 to 18.0.9
+
+### v2.0.30 - 1/1/26
+✨ `Enhancement` - Restrict allowed special characters for usernames based off TAK Server testing<br>
+🐛 `Bug Fix` - Fixes issue with adm users<br>
+
+### v2.0.29 - 10/30/26
+🐛 `Bug Fix` - Live Map markers no longer strobe under MapLibre 6: disable symbol fade, stop camera view pushes on every CoT batch, and only rewrite GeoJSON features when geometry/properties actually change<br>
+🐛 `Bug Fix` - CloudTAK Marketplace `apply-caddyfile` runs `caddy validate` as the `caddy` user (not root) so Deploy To Caddy cannot read root-only files or create root-owned logs via crafted Caddyfile directives (#81)
+
+### v2.0.28 - 10/30/26
+🐛 `Bug Fix` - Fixes issue with live map failing to load
+
+### v2.0.27 - 10/30/26
+🐛 `Bug Fix` - Fixes issue with filtered groups appearing in the user edit modal
+
+### v2.0.26 - 10/29/26
+🐛 `Bug Fix` - Data Sync create mission no longer reassigns an existing mission (case-insensitive name) into the creator's agency group (#80)<br>
+🐛 `Bug Fix` - Directory outbox: create_user persists Authentik pk before follow-up steps, recovers from username/group name conflicts, and skips unsynced local group UUIDs; password/email edits refuse users still syncing (#79)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace Deploy To Caddy treats `caddy validate` permission-denied on log/data paths as inconclusive and continues (#76)<br>
+🐛 `Bug Fix` - Groups edit now updates type metadata for all agency/county/region/state/global conversions (clears ownership detail + agency-only private flag); multi-agency admins can reassign among managed agencies<br>
+⬆️ `Dependency Update` - nodemailer 10.x, sanitize-html 2.18.x, maplibre-gl 6.16.0 (ESM vendor + worker), node-forge 1.4.2, plus overrides for proxy-addr, follow-redirects, fast-uri, brace-expansion, source-map-js (#77)
+
+### v2.0.25 - 10/28/26
+✨ `Enhancement` - Mutual Aid delegated agency admins can now access data syncs linked to the mutual aid channel from the Data Sync page and the Live Map<br>
+✨ `Enhancement` - Agency edit modal now includes a toggle to hide individual agencies from the request access page<br>
+🐛 `Bug Fix` - Fixes issue with Agencies edit modal not allowing multiple email domains to be entered due to auto-save logic conflicts
+
+### v2.0.24 - 10/27/26
+(Finally a release not related to CloudTAK plugins... I know!!)
+✨ `Enhancement` - Auto Create Group / Channel now supports BOTH/READ/WRITE formats and agency specific groups have the option to hide from agency admins
+
+### v2.0.23 - 10/27/26
+✨ `Enhancement` - CloudTAK Marketplace Save .txt appends TAK Portal version and host/SSH/instance details for troubleshooting<br>
+🐛 `Bug Fix` - CloudTAK Marketplace: when leftover `cots.ts` still passes `replay` but `SubmitCotsRequest` lacks it, healers add the type field so API image `tsc` no longer fails with TS2353<br>
+🐛 `Bug Fix` - CloudTAK Marketplace page was blank after Save .txt diagnostics: EJS escaped the portal version as `&quot;…&quot;`, which broke the page script<br>
+🐛 `Bug Fix` - CloudTAK Marketplace Deploy To Caddy on takwerx/infra-TAK no longer fails with `sudo: a password is required` backing up `/etc/caddy/Caddyfile`; uses marketplace-helper `apply-caddyfile`<br>
+✨ `Enhancement` - CloudTAK Marketplace shows Redeploy To Caddy when routes are already present (rewrites the Caddyfile entry and reloads)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace: when Rubber Sheet is installed, rebuilds (e.g. LiveWX update) no longer fail vite resolve of `pdfjs-dist` — host `app/package.json` is re-seeded before image build
+
+### v2.0.22 - 10/26/26
+🐛 `Bug Fix` - CloudTAK Marketplace: Replay drift repair no longer warns `Cannot find module './cloudtakMarketplace.patch'` when align runs from `/tmp` (#73)<br>
+🐛 `Bug Fix` - CloudTAK Marketplace: leftover queued/running jobs are marked failed on worker startup after a portal restart, so installs are not locked until Cancel (#74)<br>
+⬆️ `Dependency Update` - sharp 0.35.5, multer 2.5.0, undici 7.30.1, axios 1.20.0, @xmldom/xmldom 0.9.12 (#72)
+
+### v2.0.21 - 10/26/26
+✨ `Enhancement` - Button added to CloudTAK Marketplace to request URLs to be added for new plugins<br>
+🔌 `Plugin Update` - Added Search Containment, Measure, Skydio from clptak (Skydio remains untested)
+
+### v2.0.20 - 10/25/26
+🐛 `Bug Fix` - CloudTAK Marketplace: for host/systemd Caddy, publish Print on `127.0.0.1:5010` and Deploy To Caddy uses loopback upstreams (existing `(cloudtak_print)` blocks still not overwritten) (#69)
+
+### v2.0.19 - 10/25/26
+✨ `Enhancement` - CloudTAK Marketplace no longer installs a host `NOPASSWD: ALL` sudoers drop-in; uses a fixed-verb `/usr/local/libexec/tak-portal/marketplace-helper`, removes leftover `tak-portal-marketplace` sudoers on update/handshake, and stops mounting `/etc/sudoers.d` into elevate containers (#68)<br>
+✨ `Enhancement` - CloudTAK Marketplace: when SSH user is `takwerx` (infra-TAK), auto-deploy `marketplace-helper` before stripping leftover broad sudoers, and prefer `/opt/infratak/.shims` on PATH so docker works without a Portal SSH handshake<br>
+🐛 `Bug Fix` - Fixes issue with CloudTAK Plugin Marketplace causing errors with package-lock.json<br>
+🐛 `Bug Fix` - CloudTAK Marketplace: hide HelloWorld/uDash while their GitHub repos 404; unhide Replay; rewrite Print `API_INTERNAL_URL`/`TILES_INTERNAL_URL` to stock compose service names; clearer "plugin repository not found" on clone failure (#69)<br>
+
+⬆️ `Dependency Update` - Body-Parser 2.4.0
+
+### v2.0.18 - 10/22/26
+✨ `Enhancement` - Adds a TXT file button to CloudTAK Plugin Marketplace to assist with troubleshooting failed installs<br>
+✨ `Enhancement` - CloudTAK Plugin Marketplace: Replay temporarily hidden from the catalog UI (install/detect code retained) until upstream patches support current CloudTAK
+
+### v2.0.17 - 10/22/26
+✨ `Enhancement` - New Integrations no longer carry the "nodered-" prefix<br>
+✨ `Enhancement` - Hidden Prefixes are now automatically migrated to user/group attributes and manual settings cleared after the full background migration (this is a backend change, no visual indications)<br>
+✨ `Enhancement` - Users Page - Global admins and Multi-Agency Admins now will have the create user - agency dropdown defaulted to their own agency<br>
+🐛 `Bug Fix` - Fixes issue with legacy CloudTAK plugins failing to install/uninstall
+
+### v2.0.16 - 10/22/26
+🎉 `New Feature` - CloudTAK Plugin Marketplace now implemented.  Visit Server Settings page to enable the addon and configure an ssh connection.<br>
+🐛 `Bug Fix` - Fixes issue with improper dashboard group count
+
+### v2.0.15 - 10/21/26
+✨ `Enhancement` - Mutual Aid packet QR code for ATAK now serves the locally uploaded apk rather than Google Play store if one exists<br>
+✨ `Enhancement` - Users - Status of a user will now indicate "Web Only" if the user has only logged into web and has never generated a client cert by enrolling a client application<br>
+🐛 `Bug Fix` - Fixes issue with admin sided password reset button failing to apply
 
 ### v2.0.14 - 10/19/26
 🐛 `Bug Fix` - Fixes issue with Integration Data Feed creation failing

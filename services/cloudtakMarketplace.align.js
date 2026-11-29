@@ -1,7 +1,15 @@
 "use strict";
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
+
+// This file is staged ALONE to the CloudTAK host (/tmp/ctak-marketplace-align.cjs, /align.cjs in
+// docker), so it may only require Node built-ins — a relative require (e.g. ./safeRegex) throws
+// MODULE_NOT_FOUND on the host and fails every rebuild. Keep in sync with services/safeRegex.js.
+function escapeRegExp(value) {
+  return String(value == null ? "" : value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 const SOURCE_EXT = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".vue"]);
 const RESOLVE_EXT = [".ts", ".tsx", ".js", ".mjs", ".vue", ".d.ts"];
@@ -148,7 +156,7 @@ function readSubscriptionLoadKeys(source) {
   const named = head.match(/\bopts\??\s*:\s*([A-Za-z_$][\w$]*)/);
   if (!named) return null;
   const typeName = named[1];
-  const aliasRe = new RegExp("(?:type|interface)\\s+" + typeName + "\\b[^\\{]*\\{");
+  const aliasRe = new RegExp("(?:type|interface)\\s+" + escapeRegExp(typeName) + "\\b[^\\{]*\\{");
   const alias = aliasRe.exec(text);
   if (!alias) return null;
   const brace = text.indexOf("{", alias.index);
@@ -160,7 +168,7 @@ function readSubscriptionLoadKeys(source) {
 function hostHasMethod(source, name) {
   const re = new RegExp(
     "(?:^|\\n)[ \\t]*(?:(?:public|private|protected|async|static|readonly|override)\\s+)*" +
-      name +
+      escapeRegExp(name) +
       "\\s*\\(",
     "m"
   );
@@ -526,7 +534,7 @@ function rewriteConnReconnect(filePath, source, ctx) {
 }
 
 function countIdent(source, name) {
-  const re = new RegExp("\\b" + name + "\\b", "g");
+  const re = new RegExp("\\b" + escapeRegExp(name) + "\\b", "g");
   const m = source.match(re);
   return m ? m.length : 0;
 }
@@ -542,7 +550,7 @@ function identifiersIn(text) {
 }
 
 function removeFunctionDeclaration(source, name) {
-  const re = new RegExp("(?:^|\\n)[ \\t]*(?:async\\s+)?function\\s+" + name + "\\s*\\(");
+  const re = new RegExp("(?:^|\\n)[ \\t]*(?:async\\s+)?function\\s+" + escapeRegExp(name) + "\\s*\\(");
   const m = re.exec(source);
   if (!m) return null;
   const lineStart = source.lastIndexOf("\n", m.index) + 1;
@@ -733,7 +741,7 @@ function transformCode(filePath, source, ctx) {
 function transformFile(filePath, source, ctx) {
   if (!filePath.endsWith(".vue")) return transformCode(filePath, source, ctx);
   const changes = [];
-  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script[^>]*>/gi;
   let code = "";
   let last = 0;
   let m;
@@ -839,15 +847,6 @@ function relaxHostPluginCheck(webDir) {
   return changes;
 }
 
-function fileHasTsNoCheck(text) {
-  return /@ts-nocheck\b/.test(String(text || "").slice(0, 4000));
-}
-
-function routeIgnoreBlock(patterns) {
-  const list = patterns.map((p) => "'" + String(p).replace(/'/g, "") + "'").join(", ");
-  return "    /* cloudtak-marketplace-routes */\n    { ignores: [" + list + "] },";
-}
-
 function pluginIgnoreBlock(pluginNames) {
   const patterns = (pluginNames || []).map((n) => "plugins/" + n + "/**");
   const list = patterns.map((p) => "'" + String(p).replace(/'/g, "") + "'").join(", ");
@@ -888,10 +887,23 @@ function parseJsonc(text) {
 }
 
 function insertEslintIgnoreBlock(config, block) {
-  const needleTseslint = "export default tseslint.config(";
-  const atTs = config.indexOf(needleTseslint);
-  if (atTs >= 0) {
-    return config.slice(0, atTs + needleTseslint.length) + "\n" + block + config.slice(atTs + needleTseslint.length);
+  // CloudTAK 13.x app uses `export default ts.config(`; older/docs use tseslint.config(
+  // or a bare array. Match any of those so marketplace plugin ignores actually apply.
+  const needles = [
+    "export default tseslint.config(",
+    "export default ts.config(",
+    "export default defineConfig(",
+  ];
+  for (const needle of needles) {
+    const at = config.indexOf(needle);
+    if (at >= 0) {
+      return config.slice(0, at + needle.length) + "\n" + block + config.slice(at + needle.length);
+    }
+  }
+  const generic = config.match(/export\s+default\s+[A-Za-z_$][\w$]*\.config\s*\(/);
+  if (generic && typeof generic.index === "number") {
+    const at = generic.index + generic[0].length;
+    return config.slice(0, at) + "\n" + block + config.slice(at);
   }
   const needleArr = "export default [";
   const atArr = config.indexOf(needleArr);
@@ -964,26 +976,25 @@ function shieldAppPluginTsconfig(webDir, pluginNames) {
   return ["app/tsconfig.json: typecheck excludes marketplace plugin dirs"];
 }
 
-function marketplaceOwnedTs(apiDir) {
-  const listPath = path.join(apiDir, ".marketplace-owned-ts");
-  let text = "";
-  try {
-    if (fs.existsSync(listPath)) text = fs.readFileSync(listPath, "utf8");
-  } catch (_) {}
-  try {
-    fs.unlinkSync(listPath);
-  } catch (_) {}
-  const out = [];
-  for (const line of String(text || "").split(/\r?\n/)) {
-    let rel = line.trim().replace(/\\/g, "/");
-    if (rel.startsWith("api/")) rel = rel.slice(4);
-    if (!rel || rel.split("/").includes("..") || !rel.endsWith(".ts")) continue;
-    if (!/^[A-Za-z0-9._/-]+$/.test(rel)) continue;
-    if (!/^(?:stateful|stateless|common|test)\//.test(rel) && rel !== "index.ts") continue;
-    out.push(rel);
-  }
-  return out;
-}
+/**
+ * Patterns older marketplace builds injected into API lint configs.
+ * Cleared for in-range plugins (#133/#144). Re-added only while quarantining
+ * an installed plugin whose declared CloudTAK range does not include this host (#146).
+ */
+const LEGACY_MARKETPLACE_API_LINT_IGNORES = [
+  "stateless/routes/plugin-*.ts",
+  "stateless/routes/replay.ts",
+  "stateless/lib/replay*.ts",
+  "stateless/lib/retention/replay.ts",
+  "stateful/lib/replay*.ts",
+  "test/replay*.ts",
+];
+
+const MARKETPLACE_ROUTES_ESLINT_BLOCK_RE =
+  /[ \t]*\/\* cloudtak-marketplace-routes \*\/\r?\n[ \t]*\{ ignores: \[[^\]]*\] \},?\r?\n?/;
+
+/** Full-line // @ts-nocheck (optional trailing text). OXLint ban-ts-comment fails the image build. */
+const TS_NOCHECK_LINE_RE = /^[ \t]*\/\/[ \t]*@ts-nocheck\b[^\n]*\r?\n?/gm;
 
 function walkTsFiles(dir, relBase, out) {
   if (!dir || !fs.existsSync(dir)) return;
@@ -1002,69 +1013,267 @@ function walkTsFiles(dir, relBase, out) {
   }
 }
 
-function relaxMarketplaceServerRoutes(apiDir) {
-  const changes = [];
-  const routesDir = path.join(apiDir, "stateless", "routes");
-  const nocheckExtras = [];
-  const owned = new Set(marketplaceOwnedTs(apiDir));
-  for (const rel of owned) {
-    const file = path.join(apiDir, rel);
-    if (!file.startsWith(apiDir + path.sep) && file !== path.join(apiDir, rel)) continue;
+function stripTsNoCheckText(text) {
+  return String(text || "").replace(TS_NOCHECK_LINE_RE, "");
+}
+
+function compareCloudtakVersions(a, b) {
+  const parts = (v) =>
+    String(v || "")
+      .trim()
+      .replace(/^v/i, "")
+      .split(/[-+]/)[0]
+      .split(".")
+      .map((p) => {
+        const n = parseInt(String(p).replace(/[^0-9].*$/, ""), 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+  const aa = parts(a);
+  const bb = parts(b);
+  const n = Math.max(aa.length, bb.length);
+  for (let i = 0; i < n; i += 1) {
+    const da = aa[i] || 0;
+    const db = bb[i] || 0;
+    if (da < db) return -1;
+    if (da > db) return 1;
+  }
+  return 0;
+}
+
+/** "above" | "below" when version is outside range; "" when in range or unknown. */
+function cloudtakRangeMismatch(version, range) {
+  if (!version || !range || !range.min) return "";
+  if (compareCloudtakVersions(version, range.min) < 0) return "below";
+  if (range.max && compareCloudtakVersions(version, range.max) > 0) return "above";
+  return "";
+}
+
+function parsePluginCloudtakRange(text) {
+  const s = String(text || "");
+  const patterns = [
+    /supported CloudTAK:\s*v?(\d+(?:\.\d+)*)\s+through\s+v?(\d+(?:\.\d+)*)/i,
+    /supports CloudTAK\s+v?(\d+(?:\.\d+)*)\s*-\s*v?(\d+(?:\.\d+)*)/i,
+  ];
+  for (const re of patterns) {
+    const m = s.match(re);
+    if (m) return { min: m[1], max: m[2] };
+  }
+  const minOnly =
+    s.match(/Minimum CloudTAK:?\**:?\s*v?(\d+(?:\.\d+)*)/i) ||
+    s.match(/^\s*(?:export\s+)?MIN_CLOUDTAK\s*=\s*["']?v?(\d+(?:\.\d+)*)/im);
+  return minOnly ? { min: minOnly[1], max: null } : null;
+}
+
+function readCloudtakCheckoutVersion(ctRoot) {
+  const root = String(ctRoot || "").trim();
+  if (!root) return "";
+  let found = "";
+  for (const rel of ["package.json", "app/package.json", "api/package.json"]) {
+    const f = path.join(root, rel);
+    if (!fs.existsSync(f)) continue;
+    try {
+      const data = JSON.parse(fs.readFileSync(f, "utf8"));
+      const v = data && typeof data.version === "string" ? data.version.trim() : "";
+      if (!v) continue;
+      if (!found) found = v;
+      else if (found !== v) return "";
+    } catch (_) {}
+  }
+  return found;
+}
+
+/** OXLint ignorePatterns for one installed plugin's copied API files. */
+function pluginApiLintIgnorePatterns(pluginName) {
+  const name = safePluginDirName(pluginName);
+  if (!name) return [];
+  const patterns = [
+    `stateless/routes/${name}.ts`,
+    `stateless/routes/plugin-${name}.ts`,
+    `stateless/lib/${name}*.ts`,
+    `stateless/lib/retention/${name}.ts`,
+    `stateful/lib/${name}*.ts`,
+    `test/${name}*.ts`,
+  ];
+  // Replay also ships retention helpers under the historical LEGACY list.
+  // Do not re-add the blanket plugin-*.ts ignore — that would hide in-range plugins.
+  if (name === "replay") {
+    for (const p of LEGACY_MARKETPLACE_API_LINT_IGNORES) {
+      if (p.includes("plugin-*")) continue;
+      if (!patterns.includes(p)) patterns.push(p);
+    }
+  }
+  return patterns;
+}
+
+function findPluginInstallScript(ctRoot, pluginName) {
+  const name = safePluginDirName(pluginName);
+  if (!name) return "";
+  const home = typeof os.homedir === "function" ? os.homedir() : "";
+  const candidates = [
+    home ? path.join(home, ".cache", "cloudtak-marketplace", name, "install.sh") : "",
+    path.join(ctRoot, "cloudtak-marketplace-plugins", name, "install.sh"),
+    path.join(ctRoot, "app", "plugins", name, "install.sh"),
+    path.join(ctRoot, "api", "web", "plugins", name, "install.sh"),
+  ].filter(Boolean);
+  for (const f of candidates) {
+    if (fs.existsSync(f)) return f;
+  }
+  return "";
+}
+
+/**
+ * Installed plugin dirs whose install.sh CloudTAK range does not include this checkout.
+ * Those plugins must not poison a shared API image rebuild (#146).
+ */
+function listOutOfRangeInstalledPlugins(ctRoot, pluginNames) {
+  const host = readCloudtakCheckoutVersion(ctRoot);
+  if (!host) return [];
+  const names = Array.isArray(pluginNames) ? pluginNames : [];
+  const out = [];
+  for (const name of names) {
+    const sh = findPluginInstallScript(ctRoot, name);
+    if (!sh) continue;
     let text = "";
     try {
-      if (!fs.existsSync(file)) continue;
-      text = fs.readFileSync(file, "utf8");
+      text = fs.readFileSync(sh, "utf8");
     } catch (_) {
       continue;
     }
-    if (fileHasTsNoCheck(text)) continue;
-    fs.writeFileSync(file, "// @ts-nocheck\n" + text);
-    changes.push("api/" + rel + ": marketplace file skips image typecheck");
+    const range = parsePluginCloudtakRange(text);
+    if (!range) continue;
+    const mismatch = cloudtakRangeMismatch(host, range);
+    if (!mismatch) continue;
+    out.push({
+      name: safePluginDirName(name),
+      host,
+      range,
+      mismatch,
+      installSh: sh,
+      patterns: pluginApiLintIgnorePatterns(name),
+    });
   }
-  if (fs.existsSync(routesDir)) {
-    let names = [];
-    try {
-      names = fs.readdirSync(routesDir);
-    } catch (_) {
-      names = [];
+  return out.filter((row) => row.name);
+}
+
+function relMatchesQuarantine(rel, pluginNames) {
+  const names = (pluginNames || []).map((n) => String(n || "").toLowerCase()).filter(Boolean);
+  if (!names.length) return false;
+  const base = path.basename(String(rel || ""), ".ts").toLowerCase();
+  const full = String(rel || "").replace(/\\/g, "/").toLowerCase();
+  for (const name of names) {
+    if (base === name || base === `plugin-${name}` || base.startsWith(`${name}-`) || base.startsWith(`${name}.`)) {
+      return true;
     }
-    for (const name of names) {
-      if (!/^[A-Za-z0-9._-]+\.ts$/.test(name)) continue;
-      const file = path.join(routesDir, name);
-      let text = "";
-      try {
-        text = fs.readFileSync(file, "utf8");
-      } catch (_) {
-        continue;
-      }
-      const pluginRoute = name.startsWith("plugin-");
-      if (pluginRoute && !fileHasTsNoCheck(text)) {
-        fs.writeFileSync(file, "// @ts-nocheck\n" + text);
-        changes.push("api/stateless/routes/" + name + ": marketplace server route skips image typecheck");
-      } else if (!pluginRoute && fileHasTsNoCheck(text)) {
-        nocheckExtras.push("stateless/routes/" + name);
-      }
+    if (
+      full === `${name}.ts` ||
+      full.endsWith(`/${name}.ts`) ||
+      full.includes(`/${name}/`) ||
+      full.includes(`/${name}-`) ||
+      full.includes(`/plugin-${name}.`)
+    ) {
+      return true;
     }
+    if (name === "replay" && /(^|\/)replay/.test(full)) return true;
   }
-  const typedDirs = ["stateless/lib", "stateful/lib", "common", "test"];
-  const seenIgnore = new Set(nocheckExtras);
-  for (const dirRel of typedDirs) {
-    const found = [];
+  return false;
+}
+
+/**
+ * Drop leftover // @ts-nocheck from marketplace-copied API TS.
+ * Pre-2.0.38 injected the pragma; some plugins (e.g. d4h) still ship it. Either form
+ * trips CloudTAK 13.124+ OXLint ban-ts-comment and blocks every later marketplace job.
+ * Skip files owned by out-of-range quarantined plugins (#146).
+ */
+function stripMarketplaceTsNoCheck(apiDir, opts = {}) {
+  const changes = [];
+  if (!apiDir || !fs.existsSync(apiDir)) return changes;
+  const skipPlugins = Array.isArray(opts.quarantinePluginNames) ? opts.quarantinePluginNames : [];
+  const found = [];
+  for (const dirRel of ["stateless/routes", "stateless/lib", "stateful/lib", "common", "test"]) {
     walkTsFiles(path.join(apiDir, dirRel), dirRel, found);
-    for (const row of found) {
-      if (seenIgnore.has(row.rel)) continue;
-      let text = "";
-      try {
-        text = fs.readFileSync(row.abs, "utf8");
-      } catch (_) {
-        continue;
-      }
-      if (!fileHasTsNoCheck(text)) continue;
-      seenIgnore.add(row.rel);
-      nocheckExtras.push(row.rel);
-    }
   }
-  nocheckExtras.sort();
+  for (const row of found) {
+    if (relMatchesQuarantine(row.rel, skipPlugins)) continue;
+    let text = "";
+    try {
+      text = fs.readFileSync(row.abs, "utf8");
+    } catch (_) {
+      continue;
+    }
+    if (!/@ts-nocheck\b/.test(text.slice(0, 4000))) continue;
+    const next = stripTsNoCheckText(text);
+    if (next === text) continue;
+    try {
+      fs.writeFileSync(row.abs, next);
+    } catch (_) {
+      continue;
+    }
+    changes.push("api/" + row.rel + ": stripped @ts-nocheck for CloudTAK OXLint");
+  }
+  return changes;
+}
+
+/** Ensure OXLint ignorePatterns include quarantine entries (idempotent). */
+function ensureOxlintIgnorePatterns(apiDir, patterns) {
+  const changes = [];
+  const want = (patterns || []).filter(Boolean);
+  if (!apiDir || !want.length) return changes;
+  const configPath = path.join(apiDir, ".oxlintrc.json");
+  if (!fs.existsSync(configPath)) return changes;
+  let config = null;
+  try {
+    config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  } catch (_) {
+    return changes;
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) return changes;
+  const have = Array.isArray(config.ignorePatterns) ? config.ignorePatterns.slice() : [];
+  let changed = false;
+  for (const p of want) {
+    if (have.includes(p)) continue;
+    have.push(p);
+    changed = true;
+  }
+  if (!changed) return changes;
+  config.ignorePatterns = have;
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 4) + "\n");
+  changes.push(
+    "api/.oxlintrc.json: left out-of-range plugin API files out of image lint (" + want.join(", ") + ")"
+  );
+  return changes;
+}
+
+/**
+ * CloudTAK 13.124+ API routes must pass OXLint as first-class API code.
+ * Marketplace must not inject // @ts-nocheck, eslint-disable, or lint ignorePatterns for
+ * in-range plugins. Clear leftovers from older marketplace deploys, strip remaining
+ * @ts-nocheck so ban-ts-comment cannot fail the image build, then re-ignore only the
+ * API files of installed plugins whose CloudTAK range does not include this host (#146).
+ */
+function clearMarketplaceServerLintSkips(apiDir, opts = {}) {
+  const changes = [];
+  const ownedList = path.join(apiDir, ".marketplace-owned-ts");
+  try {
+    if (fs.existsSync(ownedList)) {
+      fs.unlinkSync(ownedList);
+      changes.push("api/.marketplace-owned-ts: removed (marketplace no longer marks API TS for lint skip)");
+    }
+  } catch (_) {}
+  changes.push(...stripMarketplaceTsNoCheck(apiDir, opts));
+  changes.push(...clearApiEslintRouteIgnores(apiDir));
+  changes.push(...clearApiOxlintRouteIgnores(apiDir, opts));
+  const quarantinePatterns = Array.isArray(opts.quarantinePatterns) ? opts.quarantinePatterns : [];
+  changes.push(...ensureOxlintIgnorePatterns(apiDir, quarantinePatterns));
+  return changes;
+}
+
+/** @deprecated name kept for callers; clears legacy skips instead of relaxing lint. */
+function relaxMarketplaceServerRoutes(apiDir, opts) {
+  return clearMarketplaceServerLintSkips(apiDir, opts);
+}
+
+function clearApiEslintRouteIgnores(apiDir) {
+  const changes = [];
   const configPath = path.join(apiDir, "eslint.config.js");
   if (!fs.existsSync(configPath)) return changes;
   let config = "";
@@ -1073,20 +1282,34 @@ function relaxMarketplaceServerRoutes(apiDir) {
   } catch (_) {
     return changes;
   }
-  const patterns = ["stateless/routes/plugin-*.ts"].concat(nocheckExtras);
-  const block = routeIgnoreBlock(patterns);
-  const blockRe = /[ \t]*\/\* cloudtak-marketplace-routes \*\/\r?\n[ \t]*\{ ignores: \[[^\]]*\] \},/;
-  let next = config;
-  if (blockRe.test(config)) next = config.replace(blockRe, block);
-  else {
-    const needle = "export default tseslint.config(";
-    const at = config.indexOf(needle);
-    if (at < 0) return changes;
-    next = config.slice(0, at + needle.length) + "\n" + block + config.slice(at + needle.length);
-  }
+  if (!MARKETPLACE_ROUTES_ESLINT_BLOCK_RE.test(config)) return changes;
+  const next = config.replace(MARKETPLACE_ROUTES_ESLINT_BLOCK_RE, "");
   if (next === config) return changes;
   fs.writeFileSync(configPath, next);
-  changes.push("api/eslint.config.js: image lint no longer includes marketplace server routes");
+  changes.push("api/eslint.config.js: removed marketplace server-route lint ignores");
+  return changes;
+}
+
+function clearApiOxlintRouteIgnores(apiDir, opts = {}) {
+  const changes = [];
+  const configPath = path.join(apiDir, ".oxlintrc.json");
+  if (!fs.existsSync(configPath)) return changes;
+  let config = null;
+  try {
+    config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  } catch (_) {
+    return changes;
+  }
+  if (!config || typeof config !== "object" || Array.isArray(config)) return changes;
+  const have = Array.isArray(config.ignorePatterns) ? config.ignorePatterns : [];
+  if (!have.length) return changes;
+  const keep = new Set(Array.isArray(opts.quarantinePatterns) ? opts.quarantinePatterns : []);
+  const drop = new Set(LEGACY_MARKETPLACE_API_LINT_IGNORES.filter((p) => !keep.has(p)));
+  const next = have.filter((p) => !drop.has(p));
+  if (next.length === have.length) return changes;
+  config.ignorePatterns = next;
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 4) + "\n");
+  changes.push("api/.oxlintrc.json: removed marketplace server-route lint ignores");
   return changes;
 }
 
@@ -1122,12 +1345,24 @@ function resolveDepName(name, known, project) {
   const raw = String(name || "").replace(/^['"]|['"]$/g, "");
   if (!raw) return "";
   if (known.has(raw)) return raw;
-  const prefix = project ? String(project).replace(/\/+$/, "").split(/[\\/]/).pop().toLowerCase() + "-" : "";
-  if (prefix && raw.toLowerCase().startsWith(prefix)) {
+  const matchTail = (prefix) => {
+    if (!prefix || !raw.toLowerCase().startsWith(prefix)) return "";
     const tail = raw.slice(prefix.length);
+    if (!tail) return "";
     for (const svc of known) {
       if (svc.toLowerCase() === tail.toLowerCase()) return svc;
     }
+    return "";
+  };
+  const projectPrefix = project
+    ? String(project).replace(/\/+$/, "").split(/[\\/]/).pop().toLowerCase() + "-"
+    : "";
+  const viaProject = matchTail(projectPrefix);
+  if (viaProject) return viaProject;
+  // Plugin overlays always use cloudtak-* names; stack folders are often not "CloudTAK".
+  if (projectPrefix !== "cloudtak-") {
+    const viaCloudtak = matchTail("cloudtak-");
+    if (viaCloudtak) return viaCloudtak;
   }
   return "";
 }
@@ -1187,6 +1422,16 @@ function filterDependsEntries(block, known, project, notes) {
     i += 1;
   }
   return kept;
+}
+
+function rewriteComposeServiceUrls(text, known, project, notes) {
+  // Print-style overlays set API_INTERNAL_URL=http://cloudtak-api:5000; stock stacks use api/tiles.
+  return String(text || "").replace(/(https?:\/\/)([A-Za-z0-9._-]+)(?=:\d+)/g, (match, proto, host) => {
+    const resolved = resolveDepName(host, known, project);
+    if (!resolved || resolved === host) return match;
+    notes.push(host + " -> " + resolved + " (url)");
+    return proto + resolved;
+  });
 }
 
 function rewriteComposeDepends(text, externalNames, project) {
@@ -1249,10 +1494,231 @@ function rewriteComposeDepends(text, externalNames, project) {
   }
   let joined = out.join("\n");
   if (trailingNl) joined += "\n";
+  const withUrls = rewriteComposeServiceUrls(joined, known, project, notes);
+  return { text: withUrls, notes };
+}
+
+/**
+ * Parse a compose ports/expose list entry into host/container parts.
+ * Supports 5010, "5010:5010", "127.0.0.1:5010:5010", '5010'.
+ */
+function parseComposePortEntry(raw) {
+  const value = String(raw == null ? "" : raw)
+    .replace(/^['"]|['"]$/g, "")
+    .trim();
+  if (!value) return null;
+  const parts = value.split(":");
+  if (parts.length === 1 && /^\d+$/.test(parts[0])) {
+    return { hostIp: "", hostPort: parts[0], containerPort: parts[0], raw: value };
+  }
+  if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
+    return { hostIp: "", hostPort: parts[0], containerPort: parts[1], raw: value };
+  }
+  if (parts.length === 3 && /^\d+$/.test(parts[1]) && /^\d+$/.test(parts[2])) {
+    return { hostIp: parts[0], hostPort: parts[1], containerPort: parts[2], raw: value };
+  }
+  return null;
+}
+
+function collectYamlScalarList(lines, keyIndex, keyIndent) {
+  const items = [];
+  const keyLine = lines[keyIndex] || "";
+  const inline = keyLine.match(/^([ \t]*[A-Za-z0-9._-]+:)[ \t]*(.*)$/);
+  const rest = inline ? String(inline[2] || "").replace(/\s+#.*$/, "").trim() : "";
+  if (rest && rest !== "|" && rest !== ">") {
+    if (rest.startsWith("[") && rest.endsWith("]")) {
+      rest
+        .slice(1, -1)
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .forEach((value, idx) => items.push({ index: keyIndex, inline: true, pos: idx, value }));
+    }
+    return items;
+  }
+  for (let i = keyIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    if (indentOf(line) <= keyIndent) break;
+    const item = line.match(/^([ \t]*)-\s+(.*)$/);
+    if (!item || item[1].length <= keyIndent) break;
+    items.push({
+      index: i,
+      inline: false,
+      value: String(item[2] || "").replace(/\s+#.*$/, "").trim(),
+      indent: item[1],
+    });
+  }
+  return items;
+}
+
+/**
+ * Host/systemd Caddy cannot resolve compose DNS names. Publish each exposed
+ * (or unbound-published) container port on 127.0.0.1 so reverse_proxy can use it.
+ */
+function ensureLoopbackPublish(text) {
+  const raw = String(text == null ? "" : text);
+  const trailingNl = raw.endsWith("\n");
+  const lines = raw.split(/\r?\n/);
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  const notes = [];
+
+  let servicesAt = -1;
+  let servicesIndent = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(/^([ \t]*)services:\s*(?:#.*)?$/);
+    if (m) {
+      servicesAt = i;
+      servicesIndent = m[1].length;
+      break;
+    }
+  }
+  if (servicesAt < 0) return { text: raw, notes };
+
+  let serviceIndent = null;
+  for (let i = servicesAt + 1; i < lines.length; i += 1) {
+    if (!lines[i].trim() || lines[i].trim().startsWith("#")) continue;
+    if (indentOf(lines[i]) <= servicesIndent) break;
+    const m = lines[i].match(/^([ \t]+)([A-Za-z0-9._-]+):\s*(?:#.*)?$/);
+    if (m) {
+      serviceIndent = m[1].length;
+      break;
+    }
+  }
+  if (serviceIndent == null) return { text: raw, notes };
+
+  const out = lines.slice(0, servicesAt + 1);
+  let i = servicesAt + 1;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    if (indentOf(line) <= servicesIndent && !line.trim().startsWith("#")) {
+      while (i < lines.length) {
+        out.push(lines[i]);
+        i += 1;
+      }
+      break;
+    }
+    const hdr = line.match(/^([ \t]+)([A-Za-z0-9._-]+):\s*(.*)$/);
+    if (!hdr || hdr[1].length !== serviceIndent) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    const svcName = hdr[2];
+    const svcLines = [line];
+    let j = i + 1;
+    while (j < lines.length) {
+      const nxt = lines[j];
+      if (!nxt.trim()) {
+        svcLines.push(nxt);
+        j += 1;
+        continue;
+      }
+      if (indentOf(nxt) <= serviceIndent) break;
+      svcLines.push(nxt);
+      j += 1;
+    }
+    out.push(...patchServiceLoopbackPublish(svcLines, serviceIndent, svcName, notes));
+    i = j;
+  }
+
+  let joined = out.join("\n");
+  if (trailingNl) joined += "\n";
   return { text: joined, notes };
 }
 
-function fixComposeDependsFile(overlayPath, basePaths, project) {
+function patchServiceLoopbackPublish(svcLines, serviceIndent, svcName, notes) {
+  let bodyIndent = null;
+  for (let i = 1; i < svcLines.length; i += 1) {
+    if (!svcLines[i].trim() || svcLines[i].trim().startsWith("#")) continue;
+    const m = svcLines[i].match(/^([ \t]+)([A-Za-z0-9._-]+):\s*(.*)$/);
+    if (m && m[1].length > serviceIndent) {
+      bodyIndent = m[1].length;
+      break;
+    }
+  }
+  if (bodyIndent == null) bodyIndent = serviceIndent + 2;
+  const listIndent = " ".repeat(bodyIndent + 2);
+
+  let exposeAt = -1;
+  let portsAt = -1;
+  for (let i = 1; i < svcLines.length; i += 1) {
+    const m = svcLines[i].match(/^([ \t]+)([A-Za-z0-9._-]+):\s*(.*)$/);
+    if (!m || m[1].length !== bodyIndent) continue;
+    if (m[2] === "expose") exposeAt = i;
+    if (m[2] === "ports") portsAt = i;
+  }
+
+  const containerPorts = new Set();
+  if (exposeAt >= 0) {
+    for (const item of collectYamlScalarList(svcLines, exposeAt, bodyIndent)) {
+      const parsed = parseComposePortEntry(item.value);
+      if (parsed && parsed.containerPort) containerPorts.add(parsed.containerPort);
+    }
+  }
+
+  const portItems = portsAt >= 0 ? collectYamlScalarList(svcLines, portsAt, bodyIndent) : [];
+  const loopbackFor = new Set();
+  const rewritten = new Map();
+  for (const item of portItems) {
+    const parsed = parseComposePortEntry(item.value);
+    if (!parsed || !parsed.containerPort) continue;
+    containerPorts.add(parsed.containerPort);
+    if (parsed.hostIp === "127.0.0.1") {
+      loopbackFor.add(parsed.containerPort);
+      continue;
+    }
+    if (!parsed.hostIp || parsed.hostIp === "0.0.0.0") {
+      rewritten.set(item.index, {
+        indent: item.indent || listIndent,
+        value: `127.0.0.1:${parsed.hostPort || parsed.containerPort}:${parsed.containerPort}`,
+        containerPort: parsed.containerPort,
+      });
+    }
+  }
+
+  const out = svcLines.slice();
+  for (const [index, next] of rewritten.entries()) {
+    out[index] = `${next.indent}- "${next.value}"`;
+    loopbackFor.add(next.containerPort);
+    notes.push(`${svcName}: ports ${next.containerPort} -> 127.0.0.1 (loopback)`);
+  }
+
+  const missing = [...containerPorts].filter((p) => !loopbackFor.has(p)).sort((a, b) => Number(a) - Number(b));
+  if (!missing.length) return out;
+
+  if (portsAt < 0) {
+    const insertAt = exposeAt >= 0 ? exposeAt : 1;
+    const block = [`${" ".repeat(bodyIndent)}ports:`].concat(
+      missing.map((port) => `${listIndent}- "127.0.0.1:${port}:${port}"`)
+    );
+    out.splice(insertAt, 0, ...block);
+    missing.forEach((port) => notes.push(`${svcName}: publish 127.0.0.1:${port}:${port}`));
+    return out;
+  }
+
+  let insertAt = portsAt + 1;
+  while (insertAt < out.length) {
+    const line = out[insertAt];
+    if (!line.trim()) break;
+    if (indentOf(line) <= bodyIndent) break;
+    insertAt += 1;
+  }
+  out.splice(
+    insertAt,
+    0,
+    ...missing.map((port) => `${listIndent}- "127.0.0.1:${port}:${port}"`)
+  );
+  missing.forEach((port) => notes.push(`${svcName}: publish 127.0.0.1:${port}:${port}`));
+  return out;
+}
+
+function fixComposeDependsFile(overlayPath, basePaths, project, options = {}) {
   const overlay = fs.readFileSync(overlayPath, "utf8");
   const known = [];
   for (const p of basePaths || []) {
@@ -1260,9 +1726,20 @@ function fixComposeDependsFile(overlayPath, basePaths, project) {
       if (p && fs.existsSync(p)) known.push(...composeServiceNames(fs.readFileSync(p, "utf8")));
     } catch (_) {}
   }
-  const result = rewriteComposeDepends(overlay, known, project);
+  let result = rewriteComposeDepends(overlay, known, project);
+  if (options && options.loopbackPublish) {
+    const loop = ensureLoopbackPublish(result.text);
+    result = { text: loop.text, notes: (result.notes || []).concat(loop.notes || []) };
+  }
   if (result.text === overlay) return result;
   fs.writeFileSync(overlayPath, result.text);
+  return result;
+}
+
+function ensureLoopbackPublishFile(overlayPath) {
+  const overlay = fs.readFileSync(overlayPath, "utf8");
+  const result = ensureLoopbackPublish(overlay);
+  if (result.text !== overlay) fs.writeFileSync(overlayPath, result.text);
   return result;
 }
 
@@ -1294,6 +1771,97 @@ function detectWebLayout(ctRoot) {
 
 function resolveWebDir(ctRoot) {
   return detectWebLayout(ctRoot).webDir;
+}
+
+/** Marker for Portal-managed Dockerfile.dockerignore (native CloudTAK app/plugins ignore). */
+const PORTAL_DOCKERIGNORE_MARK =
+  "# TAK Portal marketplace: generated from .dockerignore; re-includes installed CloudTAK plugins.";
+const INFRATAK_DOCKERIGNORE_MARK =
+  "# infra-TAK (ops #299): generated from .dockerignore; re-includes the installed CloudTAK plugins.";
+const DISPATCHER_DOCKERIGNORE_MARK = "# managed by cloudtak-dispatcher-plugin install.sh";
+
+/**
+ * Upstream CloudTAK 13.122.8+ .dockerignore excludes app/plugins/*. Without a
+ * Dockerfile.dockerignore re-include, marketplace copies never enter the api image.
+ * Mirror infra-TAK's pattern with a Portal marker; never overwrite infra-TAK/operator files.
+ */
+function ensurePluginsInBuildContext(ctRoot) {
+  const root = String(ctRoot || "").trim();
+  const changes = [];
+  if (!root || !fs.existsSync(root)) return changes;
+  const layout = detectWebLayout(root);
+  const pluginsDir = layout.pluginsDir;
+  if (!pluginsDir) return changes;
+  const rel = toPosix(path.relative(root, pluginsDir));
+  if (!rel || rel.startsWith("..")) return changes;
+  const baseIgnore = path.join(root, ".dockerignore");
+  const outPath = path.join(root, "Dockerfile.dockerignore");
+  let baseText = "";
+  if (fs.existsSync(baseIgnore)) {
+    try {
+      baseText = fs.readFileSync(baseIgnore, "utf8");
+    } catch (_) {
+      return changes;
+    }
+  }
+  const excluded = new Set([rel, rel + "/", rel + "/*", rel + "/**"]);
+  const leavesOut = baseText
+    .split(/\r?\n/)
+    .some((ln) => excluded.has(String(ln || "").trim()));
+  let firstLine = "";
+  let haveText = null;
+  if (fs.existsSync(outPath)) {
+    try {
+      haveText = fs.readFileSync(outPath, "utf8");
+      firstLine = String(haveText.split(/\r?\n/)[0] || "").trim();
+    } catch (_) {
+      return changes;
+    }
+  }
+  const isPortal = firstLine === PORTAL_DOCKERIGNORE_MARK.trim();
+  const isForeign =
+    !!haveText &&
+    !isPortal &&
+    (firstLine === INFRATAK_DOCKERIGNORE_MARK.trim() ||
+      firstLine === DISPATCHER_DOCKERIGNORE_MARK.trim() ||
+      firstLine.length > 0);
+  if (!leavesOut) {
+    if (isPortal) {
+      try {
+        fs.unlinkSync(outPath);
+        changes.push("Dockerfile.dockerignore: removed (CloudTAK no longer leaves plugins out of the build)");
+      } catch (_) {}
+    }
+    return changes;
+  }
+  if (isForeign) {
+    return changes;
+  }
+  const names = listInstalledPluginDirs(pluginsDir);
+  const lines = [
+    PORTAL_DOCKERIGNORE_MARK,
+    baseText.replace(/\s+$/, ""),
+    "",
+    `!${rel}/*`,
+    `${rel}/*/**/node_modules/`,
+  ];
+  for (const n of names) {
+    lines.push(`!${rel}/${n}`, `${rel}/${n}/**/node_modules/`);
+  }
+  const want = lines.join("\n") + "\n";
+  if (haveText === want) return changes;
+  try {
+    fs.writeFileSync(outPath, want);
+    changes.push(
+      `Dockerfile.dockerignore: keep ${rel}/ in the api image build` +
+        (names.length ? ` (${names.join(", ")})` : "")
+    );
+  } catch (err) {
+    changes.push(
+      "WARNING: could not write Dockerfile.dockerignore: " + String((err && err.message) || err || "unknown")
+    );
+  }
+  return changes;
 }
 
 function alignInstalledPlugins(ctRoot) {
@@ -1335,23 +1903,221 @@ function alignInstalledPlugins(ctRoot) {
   if (layout.kind === "app") {
     changes.push(...shieldAppPluginEslint(web, pluginNames));
     changes.push(...shieldAppPluginTsconfig(web, pluginNames));
+    // Belt-and-suspenders: CloudTAK's lint script explicitly passes ./plugins/.
+    // If ignore-block injection misses a config shape, drop that CLI path so a
+    // marketplace plugin cannot fail the image rebuild (livewx unused-vars, etc.).
+    changes.push(...relaxHostPluginLint(web));
+    changes.push(...relaxHostPluginCheck(web));
   } else {
     changes.push(...relaxHostPluginLint(web));
     changes.push(...relaxHostPluginCheck(web));
   }
-  changes.push(...relaxMarketplaceServerRoutes(path.join(root, "api")));
+  // #146: out-of-range installed plugins (e.g. Replay through v13.122.8 on a
+  // 13.125 host) must not lose their API lint ignore and then fail every other
+  // marketplace rebuild. Leave their API files out of OXLint; keep stripping
+  // @ts-nocheck / legacy ignores for everything else.
+  const outOfRange = listOutOfRangeInstalledPlugins(root, pluginNames);
+  const quarantinePatterns = [];
+  const quarantinePluginNames = [];
+  for (const row of outOfRange) {
+    quarantinePluginNames.push(row.name);
+    for (const p of row.patterns || []) {
+      if (!quarantinePatterns.includes(p)) quarantinePatterns.push(p);
+    }
+    changes.push(
+      `WARNING: ${row.name} supports CloudTAK v${row.range.min} - v${row.range.max}; this checkout is v${row.host} (${row.mismatch} range). Leaving its API files out of image lint so they cannot block other marketplace jobs. Uninstall ${row.name} or install a release that supports v${row.host}.`
+    );
+  }
+  changes.push(
+    ...relaxMarketplaceServerRoutes(path.join(root, "api"), {
+      quarantinePatterns,
+      quarantinePluginNames,
+    })
+  );
+  changes.push(...ensurePluginsInBuildContext(root));
+  // Heal Replay hub/index.ts if a prior drifted patch left `replay?: boolean` outside
+  // SubmitCotsRequest (breaks API image eslint with Parsing error: Expression expected).
+  // Keep these healers inlined (do not require cloudtakMarketplace.patch): this file is
+  // staged alone as /tmp/ctak-marketplace-align.cjs (and /align.cjs in docker), so a
+  // relative require can never resolve there.
+  try {
+    for (const note of repairReplayDriftArtifacts(root) || []) {
+      changes.push(note);
+    }
+    for (const note of wireCotsReplayFlag(root) || []) {
+      if (!changes.includes(note)) changes.push(note);
+    }
+  } catch (err) {
+    changes.push(
+      "WARNING: Replay drift repair failed: " + String((err && err.message) || err || "unknown")
+    );
+  }
   return { ok: true, changes };
 }
 
+/**
+ * Keep in sync with services/cloudtakMarketplace.patch.js — same healers, inlined so the
+ * align script stays self-contained when written to /tmp on the CloudTAK host.
+ */
+function repairOrphanedHubReplay(ctRoot) {
+  const typeFile = path.join(ctRoot, "api/common/hub/index.ts");
+  if (!fs.existsSync(typeFile)) return [];
+  let text = fs.readFileSync(typeFile, "utf8");
+  const notes = [];
+  let changed = false;
+
+  const orphanRe =
+    /(\n\};\r?\n)(?:\r?\n)?((?:[ \t]*\/\/[^\r\n]*\r?\n)*[ \t]*replay\?: boolean;\r?\n)(export interface HubClient\b)/;
+  if (orphanRe.test(text)) {
+    text = text.replace(orphanRe, "$1\n$3");
+    notes.push("api/common/hub/index.ts (removed orphaned replay field)");
+    changed = true;
+  }
+
+  const match = text.match(/export type SubmitCotsRequest = \{[\s\S]*?\n\};/);
+  // Also treat leftover cots.ts usage as wantsReplay — otherwise TS2353:
+  // 'replay' does not exist in type 'SubmitCotsRequest'.
+  const cotsFile = path.join(ctRoot, "api/stateful/routes/cots.ts");
+  let cotsUsesReplay = false;
+  try {
+    if (fs.existsSync(cotsFile)) {
+      const cotsText = fs.readFileSync(cotsFile, "utf8");
+      cotsUsesReplay =
+        /replay:\s*req\.body\.replay/.test(cotsText) ||
+        /replay:\s*Type\.Optional\(Type\.Boolean\(\)\)/.test(cotsText);
+    }
+  } catch (_) {}
+  const wantsReplay =
+    fs.existsSync(path.join(ctRoot, "api/stateful/lib/replay-recorder.ts")) ||
+    fs.existsSync(path.join(ctRoot, "app/plugins/replay")) ||
+    fs.existsSync(path.join(ctRoot, "api/web/plugins/replay")) ||
+    notes.some((n) => /orphaned/.test(n)) ||
+    cotsUsesReplay;
+  if (match && wantsReplay && !/replay\?: boolean/.test(match[0])) {
+    const block = match[0].replace(/\n\};$/, "\n    replay?: boolean;\n};");
+    text = text.replace(match[0], block);
+    notes.push("api/common/hub/index.ts (replay field inside SubmitCotsRequest)");
+    changed = true;
+  }
+
+  if (changed) fs.writeFileSync(typeFile, text);
+  return notes;
+}
+
+function repairOrphanedCotsReplay(ctRoot) {
+  const file = path.join(ctRoot, "api/stateful/routes/cots.ts");
+  if (!fs.existsSync(file)) return [];
+  let text = fs.readFileSync(file, "utf8");
+  const notes = [];
+  let changed = false;
+
+  const orphanOpt =
+    /(ifPooled: Type\.Optional\(Type\.Boolean\(\)\),\r?\n)([ \t]*\}\),\r?\n)([ \t]*replay: Type\.Optional\(Type\.Boolean\(\)\),\r?\n)/;
+  if (orphanOpt.test(text)) {
+    text = text.replace(orphanOpt, "$1$3$2");
+    notes.push("api/stateful/routes/cots.ts (moved replay body field before closing })");
+    changed = true;
+  }
+
+  const wantsReplay =
+    fs.existsSync(path.join(ctRoot, "api/stateful/lib/replay-recorder.ts")) ||
+    fs.existsSync(path.join(ctRoot, "app/plugins/replay")) ||
+    fs.existsSync(path.join(ctRoot, "api/web/plugins/replay")) ||
+    notes.length > 0;
+
+  if (
+    wantsReplay &&
+    /ifPooled: Type\.Optional\(Type\.Boolean\(\)\)/.test(text) &&
+    !/replay: Type\.Optional\(Type\.Boolean\(\)\)/.test(text)
+  ) {
+    text = text.replace(
+      /^([ \t]*)ifPooled: Type\.Optional\(Type\.Boolean\(\)\),\r?\n([ \t]*\}\),)/m,
+      "$1ifPooled: Type.Optional(Type.Boolean()),\n$1replay: Type.Optional(Type.Boolean()),\n$2"
+    );
+    notes.push("api/stateful/routes/cots.ts (added replay body field)");
+    changed = true;
+  }
+
+  if (
+    wantsReplay &&
+    /ifPooled: req\.body\.ifPooled/.test(text) &&
+    !/replay: req\.body\.replay/.test(text)
+  ) {
+    text = text.replace(
+      /^([ \t]*)ifPooled: req\.body\.ifPooled,\r?\n/m,
+      "$1ifPooled: req.body.ifPooled,\n$1replay: req.body.replay,\n"
+    );
+    notes.push("api/stateful/routes/cots.ts (added replay submitCots field)");
+    changed = true;
+  }
+
+  if (changed) fs.writeFileSync(file, text);
+  return notes;
+}
+
+function repairReplayDriftArtifacts(ctRoot) {
+  return repairOrphanedHubReplay(ctRoot).concat(repairOrphanedCotsReplay(ctRoot));
+}
+
+function wireCotsReplayFlag(ctRoot) {
+  const notes = repairReplayDriftArtifacts(ctRoot);
+  const pool = path.join(ctRoot, "api/stateful/lib/connection-pool.ts");
+  if (!fs.existsSync(pool)) return notes;
+  const poolText = fs.readFileSync(pool, "utf8");
+  if (!/opts\s*:\s*\{\s*replay\?: boolean\s*\}/.test(poolText) && !/opts\.replay/.test(poolText)) {
+    return notes;
+  }
+  const typeFile = path.join(ctRoot, "api/common/hub/index.ts");
+  if (fs.existsSync(typeFile)) {
+    let text = fs.readFileSync(typeFile, "utf8");
+    const match = text.match(/export type SubmitCotsRequest = \{[\s\S]*?\n\};/);
+    if (match && !/replay\?: boolean/.test(match[0])) {
+      const block = match[0].replace(/\n\};$/, "\n    replay?: boolean;\n};");
+      text = text.replace(match[0], block);
+      fs.writeFileSync(typeFile, text);
+      notes.push("api/common/hub/index.ts");
+    }
+  }
+  const localFile = path.join(ctRoot, "api/stateful/lib/hub/local.ts");
+  if (fs.existsSync(localFile)) {
+    const text = fs.readFileSync(localFile, "utf8");
+    const from = ".cots(client.config, req.cots)";
+    const to = ".cots(client.config, req.cots, { replay: req.replay === true })";
+    if (text.includes(from) && !text.includes("{ replay: req.replay === true }")) {
+      fs.writeFileSync(localFile, text.replace(from, to));
+      notes.push("api/stateful/lib/hub/local.ts");
+    }
+  }
+  return notes;
+}
+
 function main() {
+  if (process.argv[2] === "--ensure-loopback-publish") {
+    const overlayPath = process.argv[3];
+    if (!overlayPath) {
+      console.error("overlay path required");
+      process.exit(1);
+    }
+    const result = ensureLoopbackPublishFile(overlayPath);
+    if (result.notes && result.notes.length) {
+      console.log("Published plugin ports on 127.0.0.1 for host Caddy");
+      result.notes.forEach((line) => console.log("  " + line));
+    }
+    return;
+  }
   if (process.argv[2] === "--fix-compose-depends") {
     const args = process.argv.slice(3);
     const paths = [];
     let project = "";
+    let loopbackPublish = false;
     for (let i = 0; i < args.length; i += 1) {
       if (args[i] === "--project") {
         project = args[i + 1] || "";
         i += 1;
+        continue;
+      }
+      if (args[i] === "--loopback-publish") {
+        loopbackPublish = true;
         continue;
       }
       paths.push(args[i]);
@@ -1361,9 +2127,13 @@ function main() {
       console.error("overlay path required");
       process.exit(1);
     }
-    const result = fixComposeDependsFile(overlayPath, paths.slice(1), project);
+    const result = fixComposeDependsFile(overlayPath, paths.slice(1), project, { loopbackPublish });
     if (result.text && result.notes && result.notes.length) {
-      console.log("Adjusted plugin depends_on to services in this CloudTAK stack");
+      console.log(
+        loopbackPublish
+          ? "Adjusted plugin compose service refs / host-Caddy loopback publish"
+          : "Adjusted plugin compose service refs to this CloudTAK stack"
+      );
       result.notes.forEach((line) => console.log("  " + line));
     }
     return;
@@ -1393,6 +2163,10 @@ module.exports = {
   alignInstalledPlugins,
   detectWebLayout,
   listInstalledPluginDirs,
+  ensurePluginsInBuildContext,
+  PORTAL_DOCKERIGNORE_MARK,
+  INFRATAK_DOCKERIGNORE_MARK,
+  DISPATCHER_DOCKERIGNORE_MARK,
   shieldAppPluginEslint,
   shieldAppPluginTsconfig,
   readSubscriptionLoadKeys,
@@ -1401,8 +2175,27 @@ module.exports = {
   rewriteLoadObject,
   relaxHostPluginLint,
   relaxHostPluginCheck,
+  clearMarketplaceServerLintSkips,
+  stripMarketplaceTsNoCheck,
+  stripTsNoCheckText,
   relaxMarketplaceServerRoutes,
+  LEGACY_MARKETPLACE_API_LINT_IGNORES,
+  pluginApiLintIgnorePatterns,
+  listOutOfRangeInstalledPlugins,
+  findPluginInstallScript,
+  readCloudtakCheckoutVersion,
+  parsePluginCloudtakRange,
+  compareCloudtakVersions,
+  cloudtakRangeMismatch,
+  ensureOxlintIgnorePatterns,
+  relMatchesQuarantine,
   composeServiceNames,
   rewriteComposeDepends,
+  ensureLoopbackPublish,
+  ensureLoopbackPublishFile,
   fixComposeDependsFile,
+  repairReplayDriftArtifacts,
+  wireCotsReplayFlag,
+  repairOrphanedHubReplay,
+  repairOrphanedCotsReplay,
 };

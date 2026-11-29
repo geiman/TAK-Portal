@@ -611,6 +611,24 @@ body.stack-health-locked {
     padding: 26px;
 }
 
+/* ======================
+   SITE FOOTER
+   ====================== */
+
+.site-footer {
+    margin-top: 12px;
+    padding-top: 4px;
+    padding-bottom: 2px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--muted);
+    text-align: center;
+}
+
+.site-footer p {
+    margin: 0;
+}
+
 h1 {
     margin: 0 0 14px 0;
 }
@@ -1107,7 +1125,7 @@ label.btn {
 
 .modal {
     width: min(1100px, 96vw);
-    max-height: 92vh;
+    max-height: min(92vh, 100dvh - 24px);
     overflow: auto;
     position: relative;
     isolation: isolate;
@@ -1140,6 +1158,24 @@ label.btn {
     padding: 14px;
     display: flex;
     justify-content: space-between;
+}
+
+/* Sticky modal action bar — solid edge like .modalHeader.
+   Never use a soft upward box-shadow here; it washes a fake gradient over the last field. */
+.modalStickyFooter {
+    position: sticky;
+    bottom: 0;
+    z-index: 4;
+    background: var(--raised);
+    box-shadow: none;
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+}
+
+@media (max-width: 990px) {
+    .modalStickyFooter {
+        padding-bottom: max(12px, env(safe-area-inset-bottom));
+    }
 }
 
 .modalBody {
@@ -2738,7 +2774,7 @@ a.settings-hub-card:visited {
 
 .settings-modal {
     width: min(960px, 96vw);
-    max-height: 92vh;
+    max-height: min(92vh, 100dvh - 24px);
     display: flex;
     flex-direction: column;
     overflow: visible;
@@ -2746,11 +2782,11 @@ a.settings-hub-card:visited {
 
 #settingsModal-email-templates .settings-modal {
     width: min(1500px, 98vw);
-    max-height: 96vh;
+    max-height: min(96vh, 100dvh - 16px);
 }
 
 #settingsModal-email-templates .modalBody {
-    max-height: calc(96vh - 72px);
+    max-height: calc(min(96vh, 100dvh - 16px) - 72px);
 }
 
 .settings-modal-backup {
@@ -2989,6 +3025,83 @@ a.settings-hub-card:visited {
     color: var(--bad-text, #f87171);
 }
 
+.cloudtak-host-status {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    padding: 12px 14px;
+    margin: 1rem 0 0;
+    border: 1px solid var(--line, #374151);
+    border-radius: 8px;
+    background: var(--raised, var(--panel, #111827));
+}
+
+.cloudtak-host-status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    margin-top: 5px;
+    background: var(--muted, #9a9a9a);
+    flex: 0 0 auto;
+}
+
+.cloudtak-host-status-body {
+    min-width: 0;
+    flex: 1 1 auto;
+}
+
+.cloudtak-host-status-title {
+    display: block;
+    font-size: 0.95rem;
+    font-weight: 700;
+    line-height: 1.3;
+    color: var(--text, #f2f2f2);
+}
+
+.cloudtak-host-status-detail {
+    display: block;
+    margin-top: 4px;
+    font-size: 0.85rem;
+    line-height: 1.35;
+    color: var(--muted, #9a9a9a);
+}
+
+.cloudtak-host-status.is-ok {
+    border-color: color-mix(in srgb, var(--ok-text, #4ade80) 55%, var(--line, #374151));
+}
+
+.cloudtak-host-status.is-ok .cloudtak-host-status-dot {
+    background: var(--ok-text, #4ade80);
+}
+
+.cloudtak-host-status.is-ok .cloudtak-host-status-title {
+    color: var(--ok-text, #4ade80);
+}
+
+.cloudtak-host-status.is-warn {
+    border-color: color-mix(in srgb, var(--warning, #ff6600) 55%, var(--line, #374151));
+}
+
+.cloudtak-host-status.is-warn .cloudtak-host-status-dot {
+    background: var(--warning, #ff6600);
+}
+
+.cloudtak-host-status.is-warn .cloudtak-host-status-title {
+    color: var(--warning, #ff6600);
+}
+
+.cloudtak-host-status.is-bad {
+    border-color: color-mix(in srgb, var(--bad-text, #f87171) 55%, var(--line, #374151));
+}
+
+.cloudtak-host-status.is-bad .cloudtak-host-status-dot {
+    background: var(--bad-text, #f87171);
+}
+
+.cloudtak-host-status.is-bad .cloudtak-host-status-title {
+    color: var(--bad-text, #f87171);
+}
+
 .settings-modal .modalHeader {
     flex-shrink: 0;
     position: relative;
@@ -3008,8 +3121,10 @@ a.settings-hub-card:visited {
 .settings-modal .settings-body {
     flex: 1 1 auto;
     min-height: 0;
-    max-height: calc(92vh - 72px);
+    max-height: calc(min(92vh, 100dvh - 24px) - 72px);
     overflow: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
     padding: 14px 16px 20px;
 }
 
@@ -3032,6 +3147,24 @@ a.settings-hub-card:visited {
 
     .settings-hub-card.span-2 {
         grid-column: auto;
+    }
+}
+
+/* Short desktop windows: keep the dialog inside the screen (same approach as the Users edit modal).
+   The overlay never scrolls; only the modal body does. */
+@media (max-height: 900px) and (min-width: 991px) {
+    .settings-modal-overlay {
+        overflow: hidden;
+        box-sizing: border-box;
+    }
+
+    .settings-modal {
+        max-height: 100%;
+    }
+
+    .settings-modal .modalBody,
+    .settings-modal .settings-body {
+        max-height: none;
     }
 }
 
@@ -3782,11 +3915,18 @@ a.settings-hub-card:visited {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  flex-wrap: wrap;
 }
 
 .settings-auto-create-row input[type="text"] {
-  flex: 1;
+  flex: 1 1 10rem;
   min-width: 0;
+}
+
+.settings-auto-create-row select {
+  flex: 0 1 auto;
+  min-width: 10rem;
+  max-width: 100%;
 }
 
 .settings-auto-create-actions {
@@ -4060,3 +4200,96 @@ body.theme-light #connectedClientsStatCard[role="button"]:hover {
     border-color: color-mix(in srgb, var(--btn) 42%, var(--line));
 }
 
+
+/* Custom TAK clients (Settings > Supported TAK Clients) */
+.settings-custom-client-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-left: auto;
+}
+
+.customClientsGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.customClientsField {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.customClientsField input[type="text"],
+.customClientsField select,
+.customClientsField textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.customClientsFileRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.customClientsFileName {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.customClientsCheck {
+  flex-direction: row;
+  align-items: center;
+}
+
+.customClientsWide {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 640px) {
+  .customClientsGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-custom-client-actions .btn {
+    min-height: 2.25rem;
+  }
+  .customClientsFileRow .btn,
+  .customClientsEditor .row .btn {
+    flex: 1 1 auto;
+    min-height: 2.5rem;
+  }
+}
+
+/* Custom client cards on Setup My Device */
+.customClientInstructions {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+}
+
+.settings-allowed-client-item[data-custom-client-id] .settings-allowed-client-row {
+  flex-wrap: wrap;
+}
+
+/* Group filter row: stack search and buttons on phones */
+@media (max-width: 640px) {
+    .groupFilterRow {
+        flex-wrap: wrap;
+    }
+    .groupFilterRow > input {
+        flex: 1 1 100%;
+    }
+    .groupFilterActions {
+        flex: 1 1 100%;
+        margin-left: 0;
+    }
+    .groupFilterActions .btn {
+        flex: 1 1 0;
+        min-width: 0;
+    }
+}

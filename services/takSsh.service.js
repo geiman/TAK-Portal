@@ -2,7 +2,7 @@
  * services/takSsh.service.js
  *
  * Run makeCert.sh on the TAK server via SSH when creating an integration user.
- * Used so that nodered-* integration users get a client cert on the TAK server.
+ * Used so that portal integration users get a client cert on the TAK server.
  *
  * Settings (all optional; if not set, cert creation is skipped):
  *   TAK_SSH_HOST       SSH host (default: hostname from TAK_URL)
@@ -22,6 +22,8 @@ const crypto = require("crypto");
 const { Client, utils: sshUtils } = require("ssh2");
 const { getString, getInt, getBool } = require("./env");
 const settingsSvc = require("./settings.service");
+const takMode = require("./takServerMode.service");
+const takMarti = require("./takMartiCerts.service");
 
 const DATA_SSH_DIR = path.join(__dirname, "..", "data", "ssh");
 const DEFAULT_PRIVATE_KEY_PATH = path.join(DATA_SSH_DIR, "tak_ssh_ed25519");
@@ -40,8 +42,10 @@ function ensureDir(dirPath) {
   }
 }
 
+const { escapeForSingleQuotes, assertShellToken } = require("./shellQuote");
+
 function quoteForSingleQuotedShell(str) {
-  return String(str || "").replace(/'/g, "'\"'\"'");
+  return escapeForSingleQuotes(str);
 }
 
 function normalizePrivilegeBin(raw) {
@@ -63,18 +67,31 @@ function privilegedUnavailableMessage() {
 const TAK_CORE_CONFIG_PATH = "/opt/tak/CoreConfig.xml";
 const TAK_CERTS_DIR = "/opt/tak/certs";
 const TAK_PORTAL_CERTS_REPAIR_SCRIPT = "/opt/tak/utils/tak-portal-repair-certs.sh";
+/** Root-owned CloudTAK marketplace helper (fixed verbs only). See issue #68. */
+const TAK_PORTAL_MARKETPLACE_HELPER = "/usr/local/libexec/tak-portal/marketplace-helper";
+const TAK_PORTAL_MARKETPLACE_SUDOERS_LEFTOVER = "/etc/sudoers.d/tak-portal-marketplace";
+const MARKETPLACE_HELPER_SOURCE = path.join(__dirname, "..", "host-helpers", "marketplace-helper");
 
 /** Shell checks that match commands granted in /etc/sudoers.d/tak-portal (not bare `sudo true`). */
 function shellProbeNopasswdRootAccess() {
+  if (takMode.isDockerMode()) {
+    return `${getPrivilegeBin()} -n docker exec -i ${takMode.getDockerContainer()} cat ${TAK_CORE_CONFIG_PATH} >/dev/null 2>&1`;
+  }
   return `${getPrivilegeBin()} -n cat ${TAK_CORE_CONFIG_PATH} >/dev/null 2>&1`;
 }
 
 function shellProbeNopasswdAsTakUser() {
+  if (takMode.isDockerMode()) {
+    return `${getPrivilegeBin()} -n docker exec -i -u tak ${takMode.getDockerContainer()} id >/dev/null 2>&1`;
+  }
   return `${getPrivilegeBin()} -n -u tak id >/dev/null 2>&1`;
 }
 
 function shellProbePasswordSudoAccess(password) {
   const safePass = quoteForSingleQuotedShell(password);
+  if (takMode.isDockerMode()) {
+    return `printf '%s\\n' '${safePass}' | ${getPrivilegeBin()} -S -p '' docker exec -i ${takMode.getDockerContainer()} cat ${TAK_CORE_CONFIG_PATH} >/dev/null 2>&1`;
+  }
   return `printf '%s\\n' '${safePass}' | ${getPrivilegeBin()} -S -p '' cat ${TAK_CORE_CONFIG_PATH} >/dev/null 2>&1`;
 }
 
@@ -111,8 +128,16 @@ function assertSafePortalSshUsername(username) {
   return u;
 }
 
-function buildPrivilegedCommand(innerCommand, mode, options = {}) {
-  const runAsUser = String(options.runAsUser || "").trim();
+function buildPrivilegedCommand(origInner, mode, options = {}) {
+  let innerCommand = origInner;
+  let runAsUser = String(options.runAsUser || "").trim();
+  if (takMode.isDockerMode()) {
+    // Docker TAK Server: reach its files/service through the container on the SSH host.
+    const d = takMode.toDockerCommand(innerCommand, runAsUser);
+    innerCommand = d.command;
+    runAsUser = d.runAsUser;
+  }
+  if (runAsUser) runAsUser = assertShellToken(runAsUser, "run-as user");
   const bin = getPrivilegeBin();
   if (!mode || mode.mode === "none") {
     throw new Error(privilegedUnavailableMessage());
@@ -148,6 +173,13 @@ function buildPrivilegedCommand(innerCommand, mode, options = {}) {
   throw new Error(privilegedUnavailableMessage());
 }
 
+/** A native-mode command on a Docker TAK host fails with "unknown user tak": say how to fix it. */
+function withMissingTakUserHint(message) {
+  const m = String(message || "");
+  if (takMode.isDockerMode() || !/unknown user:?\s+tak\b/i.test(m)) return m;
+  return `${m}\nThe SSH host has no "tak" user. If TAK Server runs in Docker, set TAK Server mode to Docker in Server Settings and re-run Generate Key + Handshake.`;
+}
+
 function takCertCommandOptions(connect, extra = {}) {
   return {
     sshUsername: String(connect?.username || "").trim(),
@@ -157,7 +189,10 @@ function takCertCommandOptions(connect, extra = {}) {
 
 function buildPrivilegedTeeCommand(remoteAbsolutePath, mode) {
   const safePath = quoteForSingleQuotedShell(String(remoteAbsolutePath || "").trim());
-  const teeInner = `tee '${safePath}' > /dev/null`;
+  const teeInner =
+    takMode.isDockerMode() && /^\/opt\/tak\//.test(String(remoteAbsolutePath || ""))
+      ? takMode.dockerTeeInner(safePath)
+      : `tee '${safePath}' > /dev/null`;
   const bin = getPrivilegeBin();
   if (mode.mode === "root") return teeInner;
   if (mode.mode === "nopasswd") return `${bin} -n ${teeInner}`;
@@ -264,9 +299,35 @@ chown -R tak:tak "$CERTS"
 `;
 }
 
+function readMarketplaceHelperSource() {
+  try {
+    return fs.readFileSync(MARKETPLACE_HELPER_SOURCE, "utf8");
+  } catch (err) {
+    throw new Error(
+      `Marketplace helper source missing at ${MARKETPLACE_HELPER_SOURCE}: ${err && err.message ? err.message : err}`
+    );
+  }
+}
+
+/** Docker TAK Server: allow only container exec/restart for the configured container name. */
+function dockerSudoersLines() {
+  const c = takMode.getDockerContainer();
+  return (
+    [
+      `  DOCKER="$(command -v docker)"`,
+      `  echo "$PORTAL_USER ALL=(root) NOPASSWD: $DOCKER exec -i ${c} *"`,
+      `  echo "$PORTAL_USER ALL=(root) NOPASSWD: $DOCKER exec -i -u tak ${c} *"`,
+      `  echo "$PORTAL_USER ALL=(root) NOPASSWD: $DOCKER restart ${c}"`,
+    ].join("\n") + "\n"
+  );
+}
+
 function buildPortalSudoersInstallScript(portalUsername) {
   const user = assertSafePortalSshUsername(portalUsername);
   const repairScript = TAK_PORTAL_CERTS_REPAIR_SCRIPT;
+  const helperPath = TAK_PORTAL_MARKETPLACE_HELPER;
+  const leftover = TAK_PORTAL_MARKETPLACE_SUDOERS_LEFTOVER;
+  const helperB64 = Buffer.from(readMarketplaceHelperSource(), "utf8").toString("base64");
   return `#!/bin/bash
 set -euo pipefail
 PORTAL_USER='${user}'
@@ -277,12 +338,21 @@ SYSTEMCTL="$(command -v systemctl)"
 TAIL="$(command -v tail)"
 VISUDO="$(command -v visudo)"
 REBOOT="$(command -v reboot 2>/dev/null || true)"
+HELPER_PATH='${helperPath}'
+LEFTOVER_MARKETPLACE_SUDOERS='${leftover}'
 if [ -z "$REBOOT" ] || [ ! -x "$REBOOT" ]; then
   for p in /sbin/reboot /usr/sbin/reboot; do
     if [ -x "$p" ]; then REBOOT="$p"; break; fi
   done
 fi
 umask 077
+# Install fixed-verb marketplace helper (no NOPASSWD: ALL). See issue #68.
+mkdir -p "$(dirname "$HELPER_PATH")"
+echo '${helperB64}' | base64 -d > "$HELPER_PATH"
+chmod 755 "$HELPER_PATH"
+chown root:root "$HELPER_PATH" 2>/dev/null || true
+# Drop any prior marketplace NOPASSWD: ALL drop-in left by older TAK Portal releases.
+rm -f "$LEFTOVER_MARKETPLACE_SUDOERS"
 TMP="$(mktemp)"
 {
   echo "Defaults:$PORTAL_USER !requiretty"
@@ -292,12 +362,12 @@ TMP="$(mktemp)"
   echo "$PORTAL_USER ALL=(root) NOPASSWD: $BASH ${repairScript}"
   echo "$PORTAL_USER ALL=(root) NOPASSWD: $SYSTEMCTL restart takserver"
   echo "$PORTAL_USER ALL=(tak) NOPASSWD: ALL"
-  echo "$PORTAL_USER ALL=(root) NOPASSWD: $TAIL"
+${takMode.isDockerMode() ? dockerSudoersLines() : ""}  echo "$PORTAL_USER ALL=(root) NOPASSWD: $TAIL"
   if [ -n "$REBOOT" ] && [ -x "$REBOOT" ]; then
     echo "$PORTAL_USER ALL=(root) NOPASSWD: $REBOOT"
   fi
-  # CloudTAK marketplace / host file ops after root→non-root SSH migrations
-  echo "$PORTAL_USER ALL=(ALL) NOPASSWD: ALL"
+  # CloudTAK marketplace: only the fixed helper (never NOPASSWD: ALL).
+  echo "$PORTAL_USER ALL=(root) NOPASSWD: $HELPER_PATH"
 } > "$TMP"
 chmod 440 "$TMP"
 mv "$TMP" /etc/sudoers.d/tak-portal
@@ -369,8 +439,7 @@ async function runTakCertsRepairWithStoredSudoPassword(connect) {
   if (!password) {
     return { ok: false, message: "No stored sudo password for cert repair." };
   }
-  const safePass = quoteForSingleQuotedShell(password);
-  const cmd = `printf '%s\\n' '${safePass}' | ${getPrivilegeBin()} -S -p '' ${buildInlineTakCertsRepairCommand()}`;
+  const cmd = buildPrivilegedCommand(buildInlineTakCertsRepairCommand(), { mode: "password", password });
   return execOverSsh(connect, cmd, 30000);
 }
 
@@ -469,7 +538,8 @@ async function configureRemoteSudoAccessAfterHandshake({ host, port, username, p
 
 function sanitizeIntegrationUsername(username) {
   const un = String(username || "").trim().toLowerCase();
-  if (!/^nodered-[a-z0-9-]+$/.test(un)) {
+  // Path-safe slug: legacy nodered-* and new scoped names (global-*, agency-*, …).
+  if (!/^[a-z][a-z0-9-]{0,62}$/.test(un)) {
     throw new Error("Invalid integration username.");
   }
   return un;
@@ -483,7 +553,20 @@ function getIntegrationCertPaths(username) {
     pemPath: path.join(INTEGRATION_CERTS_DIR, un, `${un}.pem`),
     keyPath: path.join(INTEGRATION_CERTS_DIR, un, `${un}.key`),
     p12Path: path.join(INTEGRATION_CERTS_DIR, un, `${un}.p12`),
+    sourcePath: path.join(INTEGRATION_CERTS_DIR, un, "source.json"),
   };
+}
+
+/** How the cached cert was issued ("marti-api" or "ssh"); null when unknown (older caches). */
+function readIntegrationCertSource(username) {
+  try {
+    const p = getIntegrationCertPaths(username);
+    if (!fs.existsSync(p.sourcePath)) return null;
+    const meta = JSON.parse(fs.readFileSync(p.sourcePath, "utf8"));
+    return meta && typeof meta.issuedVia === "string" ? meta.issuedVia : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 function deleteStoredIntegrationCertFiles(username) {
@@ -496,6 +579,9 @@ function deleteStoredIntegrationCertFiles(username) {
   } catch (_) {}
   try {
     if (fs.existsSync(p.p12Path)) fs.unlinkSync(p.p12Path);
+  } catch (_) {}
+  try {
+    if (fs.existsSync(p.sourcePath)) fs.unlinkSync(p.sourcePath);
   } catch (_) {}
   try {
     if (fs.existsSync(p.dir) && fs.readdirSync(p.dir).length === 0) fs.rmdirSync(p.dir);
@@ -576,11 +662,61 @@ async function storeIntegrationCertPairLocally(username, certPair) {
   if (certPair.p12 && Buffer.isBuffer(certPair.p12) && certPair.p12.length > 0) {
     fs.writeFileSync(p.p12Path, certPair.p12, { mode: 0o600 });
   }
+  fs.writeFileSync(
+    p.sourcePath,
+    JSON.stringify({ issuedVia: certPair.issuedVia || "ssh", storedAt: new Date().toISOString() }),
+    { mode: 0o600 }
+  );
   return p;
 }
 
-async function provisionIntegrationCertFiles(username) {
+/** Default wait for a brand-new integration user to be accepted by TAK (LDAP sync takes minutes). */
+function getApiSignWaitMs(sshAvailable) {
+  const configured = getInt("TAK_API_CERT_SIGN_WAIT_MS", 0);
+  if (configured > 0) return configured;
+  return sshAvailable ? 30000 : 240000;
+}
+
+/**
+ * Sign the integration cert through TAK Server 5.6+ (signClient/v2) when possible.
+ * Returns the stored paths, or null when the API path is not usable here (caller falls back to SSH).
+ * Throws only when the API path is the only option and it failed.
+ */
+async function provisionIntegrationCertViaApi(un, password, sshAvailable) {
+  if (!password) return null;
+  let usable = false;
+  try {
+    usable = (await takMarti.canUseMartiCertApis()) && (await takMarti.isServerSigningEnabled());
+  } catch (_) {
+    usable = false;
+  }
+  if (!usable) return null;
+  try {
+    const pair = await takMarti.signIntegrationCertViaApi(un, password, {
+      waitMs: getApiSignWaitMs(sshAvailable),
+    });
+    const stored = await storeIntegrationCertPairLocally(un, pair);
+    return { ok: true, username: un, ...stored, usedExistingRemoteFiles: false, issuedVia: "marti-api" };
+  } catch (err) {
+    if (!sshAvailable) throw err;
+    console.warn(
+      `[TAK certs] API signing failed for "${un}", falling back to SSH makeCert.sh:`,
+      err?.message || err
+    );
+    return null;
+  }
+}
+
+/**
+ * @param {string} username
+ * @param {{ password?: string }} [opts] password: the integration user's password, so TAK 5.6+
+ *   can sign the cert over the API (TAK only signs for the logged-in user). Without it, SSH is used.
+ */
+async function provisionIntegrationCertFiles(username, opts = {}) {
   const un = sanitizeIntegrationUsername(username);
+  const sshAvailable = !!getTakSshConfig();
+  const viaApi = await provisionIntegrationCertViaApi(un, opts && opts.password, sshAvailable);
+  if (viaApi) return viaApi;
   // First try to fetch existing cert files (covers integrations created before
   // this feature, where certs may already exist on the TAK server).
   try {
@@ -598,14 +734,14 @@ async function provisionIntegrationCertFiles(username) {
 
   const pair = await fetchIntegrationCertPairFromRemote(un);
   const stored = await storeIntegrationCertPairLocally(un, pair);
-  return { ok: true, username: un, ...stored, usedExistingRemoteFiles: false };
+  return { ok: true, username: un, ...stored, usedExistingRemoteFiles: false, issuedVia: "ssh" };
 }
 
 async function getOrProvisionIntegrationCertFiles(username) {
   const un = sanitizeIntegrationUsername(username);
   if (hasStoredIntegrationCertFiles(un)) {
     const paths = getIntegrationCertPaths(un);
-    if (!fs.existsSync(paths.p12Path)) {
+    if (!fs.existsSync(paths.p12Path) && getTakSshConfig()) {
       try {
         const bundle = await fetchIntegrationCertPairFromRemote(un);
         await storeIntegrationCertPairLocally(un, bundle);
@@ -618,8 +754,27 @@ async function getOrProvisionIntegrationCertFiles(username) {
   return provisionIntegrationCertFiles(un);
 }
 
+/**
+ * Revoke an integration cert. API-issued certs (TAK 5.6+) are revoked through certadmin with no SSH.
+ * makeCert.sh certs are not in TAK's cert DB, so they still go through revokeCert.sh over SSH.
+ */
 async function revokeIntegrationCertViaSshScript(username) {
   const un = sanitizeIntegrationUsername(username);
+  if (readIntegrationCertSource(un) === "marti-api") {
+    await takMarti.revokeIntegrationCertViaApi(un, { requireVerified: true });
+    deleteStoredIntegrationCertFiles(un);
+    return { ok: true, username: un, via: "marti-api" };
+  }
+
+  // Unknown/legacy source: revoke anything TAK has on record for this user (best effort), then SSH.
+  try {
+    if (await takMarti.canUseMartiCertApis()) {
+      await takMarti.revokeIntegrationCertViaApi(un, { requireVerified: false });
+    }
+  } catch (err) {
+    console.warn(`[TAK certs] API revoke for "${un}" failed; continuing with SSH:`, err?.message || err);
+  }
+
   const cfg = getTakSshConfig();
   if (!cfg) {
     throw new Error("SSH is not configured. Complete SSH handshake in Settings.");
@@ -640,7 +795,7 @@ async function revokeIntegrationCertViaSshScript(username) {
   const result = await execOverSsh(connect, revokeCommand, 45000);
 
   if (!result.ok) {
-    throw new Error(result.message || "Failed to revoke integration cert via SSH script.");
+    throw new Error(withMissingTakUserHint(result.message) || "Failed to revoke integration cert via SSH script.");
   }
 
   // Cleanup integration certificate artifacts after revoke.
@@ -664,11 +819,11 @@ async function revokeIntegrationCertViaSshScript(username) {
     30000
   );
   if (!cleanupResult.ok) {
-    throw new Error(cleanupResult.message || "Certificate revoke succeeded, but cleanup failed.");
+    throw new Error(withMissingTakUserHint(cleanupResult.message) || "Certificate revoke succeeded, but cleanup failed.");
   }
 
   deleteStoredIntegrationCertFiles(un);
-  return { ok: true, username: un };
+  return { ok: true, username: un, via: "ssh" };
 }
 
 function isUsablePrivateKey(privateKeyText, passphrase) {
@@ -719,6 +874,55 @@ function buildSshRsaPublicFromJwk(jwk, comment) {
     packSshString(n),
   ]);
   return `ssh-rsa ${payload.toString("base64")} ${comment || "tak-portal"}`;
+}
+
+const SSH_KEY_TYPES = {
+  rsa: { label: "RSA 4096", sshType: "ssh-rsa" },
+  "ecdsa-256": { label: "ECDSA P-256", sshType: "ecdsa-sha2-nistp256", curve: "prime256v1" },
+  "ecdsa-384": { label: "ECDSA P-384", sshType: "ecdsa-sha2-nistp384", curve: "secp384r1" },
+  "ecdsa-521": { label: "ECDSA P-521", sshType: "ecdsa-sha2-nistp521", curve: "secp521r1" },
+};
+
+function normalizeSshKeyType(value) {
+  const v = String(value || "").trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(SSH_KEY_TYPES, v) ? v : "rsa";
+}
+
+// Which of our key types a private key is (null when unknown or unreadable).
+function detectSshKeyType(privateKeyText) {
+  try {
+    const parsed = sshUtils.parseKey(String(privateKeyText || ""));
+    const key = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!key || key instanceof Error) return null;
+    const hit = Object.keys(SSH_KEY_TYPES).find((k) => SSH_KEY_TYPES[k].sshType === key.type);
+    return hit || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Generates a key pair of the chosen type: { privatePem, publicOpenssh }.
+function generateSshKeyMaterial(keyType, comment) {
+  const t = normalizeSshKeyType(keyType);
+  if (t === "rsa") {
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 4096,
+      publicExponent: 0x10001,
+    });
+    return {
+      privatePem: String(privateKey.export({ format: "pem", type: "pkcs1" })),
+      publicOpenssh: buildSshRsaPublicFromJwk(publicKey.export({ format: "jwk" }), comment),
+    };
+  }
+  const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: SSH_KEY_TYPES[t].curve });
+  const privatePem = String(privateKey.export({ format: "pem", type: "sec1" }));
+  const parsed = sshUtils.parseKey(privatePem);
+  if (!parsed || parsed instanceof Error) throw new Error("Generated EC key is not parseable by ssh2.");
+  const pub = parsed.getPublicSSH();
+  return {
+    privatePem,
+    publicOpenssh: `${SSH_KEY_TYPES[t].sshType} ${Buffer.from(pub).toString("base64")} ${comment || "tak-portal"}`,
+  };
 }
 
 function getTakUrlHostname() {
@@ -800,31 +1004,28 @@ function getLocalKeyStatus() {
   };
 }
 
-function ensureLocalSshKeyPair() {
+function ensureLocalSshKeyPair(keyType) {
+  const wantType = keyType ? normalizeSshKeyType(keyType) : null;
   ensureDir(DATA_SSH_DIR);
 
   if (fs.existsSync(DEFAULT_PRIVATE_KEY_PATH) && fs.existsSync(DEFAULT_PUBLIC_KEY_PATH)) {
     try {
       const existingPrivate = fs.readFileSync(DEFAULT_PRIVATE_KEY_PATH, "utf8");
-      if (isUsablePrivateKey(existingPrivate, undefined)) {
+      if (
+        isUsablePrivateKey(existingPrivate, undefined) &&
+        (!wantType || detectSshKeyType(existingPrivate) === wantType)
+      ) {
         return getLocalKeyStatus();
       }
-      console.warn("[TAK SSH] Existing private key is invalid. Regenerating.");
+      console.warn("[TAK SSH] Existing private key is invalid or a different type. Regenerating.");
     } catch (_) {
       // Regenerate below.
     }
   }
 
-  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
-    modulusLength: 4096,
-    publicExponent: 0x10001,
-  });
-  const privatePem = privateKey.export({ format: "pem", type: "pkcs1" });
-  fs.writeFileSync(DEFAULT_PRIVATE_KEY_PATH, String(privatePem), { mode: 0o600 });
-
-  const jwk = publicKey.export({ format: "jwk" });
-  const opensshPublic = buildSshRsaPublicFromJwk(jwk, "tak-portal");
-  fs.writeFileSync(DEFAULT_PUBLIC_KEY_PATH, String(opensshPublic).trim() + "\n", {
+  const { privatePem, publicOpenssh } = generateSshKeyMaterial(wantType || "rsa", "tak-portal");
+  fs.writeFileSync(DEFAULT_PRIVATE_KEY_PATH, privatePem, { mode: 0o600 });
+  fs.writeFileSync(DEFAULT_PUBLIC_KEY_PATH, String(publicOpenssh).trim() + "\n", {
     mode: 0o644,
   });
 
@@ -899,8 +1100,7 @@ function execOverSshWithStdin(connectConfig, command, stdinUtf8, timeoutMs = 180
             done({ ok: true, stdout, stderr, exitCode: 0 });
           });
 
-          const input = String(stdinUtf8 || "");
-          stream.end(Buffer.from(input, "utf8"));
+          stream.end(Buffer.isBuffer(stdinUtf8) ? stdinUtf8 : Buffer.from(String(stdinUtf8 || ""), "utf8"));
         });
       })
       .on("error", (err) => {
@@ -979,7 +1179,8 @@ async function runRemotePrivilegedCommand(rootShellCommand, timeoutMs = 30000, o
       mode,
       takCertCommandOptions(connect, options || {})
     );
-    return execOverSsh(connect, cmd, timeoutMs);
+    const res = await execOverSsh(connect, cmd, timeoutMs);
+    return res.ok ? res : { ...res, message: withMissingTakUserHint(res.message) };
   } catch (err) {
     return {
       ok: false,
@@ -1070,7 +1271,7 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000) {
   });
 }
 
-async function onboardTakSshWithPassword({ host, port, username, password, privilegeCmd }) {
+async function onboardTakSshWithPassword({ host, port, username, password, privilegeCmd, keyType }) {
   const h = String(host || "").trim();
   const u = String(username || "").trim();
   const p = String(password || "");
@@ -1081,7 +1282,7 @@ async function onboardTakSshWithPassword({ host, port, username, password, privi
   if (!u) throw new Error("SSH username is required.");
   if (!p) throw new Error("SSH password is required for first-time handshake.");
 
-  const keyStatus = ensureLocalSshKeyPair();
+  const keyStatus = ensureLocalSshKeyPair(keyType);
   const pubKeyAbs = path.resolve(process.cwd(), keyStatus.publicKeyPath);
   const pubKey = fs.readFileSync(pubKeyAbs, "utf8").trim();
   if (!pubKey) throw new Error("Generated public key is empty.");
@@ -1444,8 +1645,13 @@ async function createTakClientCertForIntegration(username) {
     return { ok: false, skipped: true, message: "TAK bypass enabled." };
   }
 
-  const un = String(username || "").trim();
-  if (!un) return { ok: false, message: "Username required." };
+  if (!String(username || "").trim()) return { ok: false, message: "Username required." };
+  let un;
+  try {
+    un = sanitizeIntegrationUsername(username);
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
 
   const config = getTakSshConfig();
   if (!config) {
@@ -1456,8 +1662,9 @@ async function createTakClientCertForIntegration(username) {
     };
   }
 
-  // Safe for shell: single-quote wrapped; username is alphanumeric + hyphens only for integrations
-  const safeName = un.replace(/'/g, "'\"'\"'");
+  // un is validated by sanitizeIntegrationUsername (lowercase letters, digits, hyphens), so it is
+  // safe unquoted inside the bash -lc string; shellQuote would break the nested quoting.
+  const safeName = assertShellToken(un, "integration username");
   const inner = `bash -lc 'cd ${TAK_CERTS_DIR} && bash makeCert.sh client ${safeName}'`;
 
   if (TAK_DEBUG) console.log("[TAK SSH] Connecting to", config.host + ":" + config.port, "as", config.username);
@@ -1707,6 +1914,41 @@ async function fetchTakIntermediateTruststoreP12FromRemote() {
   };
 }
 
+/**
+ * Run the TAK 5.6+ API builder first; fall back to the SSH file read when it is unavailable or fails.
+ */
+async function apiThenSsh(label, apiFn, sshFn) {
+  let apiErr = null;
+  try {
+    if (await takMarti.canUseMartiCertApis()) return await apiFn();
+  } catch (err) {
+    apiErr = err;
+    console.warn(`[TAK certs] ${label} via TAK API failed; trying SSH:`, err?.message || err);
+  }
+  if (apiErr && !getTakSshConfig()) {
+    throw new Error(`${label}: ${apiErr.message || apiErr}`);
+  }
+  return sshFn();
+}
+
+/** Enrollment truststore: built from the verified TAK CA chain (5.6+), else read over SSH. */
+async function fetchTakTruststoreP12() {
+  return apiThenSsh(
+    "TAK truststore",
+    () => takMarti.buildTakRootTruststoreViaApi(),
+    () => fetchTakTruststoreP12FromRemote()
+  );
+}
+
+/** Integration zip intermediate truststore: built from the verified TAK CA chain (5.6+), else SSH. */
+async function fetchTakIntermediateTruststoreP12() {
+  return apiThenSsh(
+    "TAK intermediate truststore",
+    () => takMarti.buildTakIntermediateTruststoreViaApi(),
+    () => fetchTakIntermediateTruststoreP12FromRemote()
+  );
+}
+
 const REMOTE_TMP_SYNC_DIR = "/tmp/tak-portal-plugin-sync";
 
 function withSshConnection(connectConfig, timeoutMs, workFn) {
@@ -1826,6 +2068,31 @@ async function uploadRemoteFilePrivileged({ localPath, remoteAbsolutePath, timeo
 
   const connect = toConnectConfig(cfg);
   const baseName = path.basename(remote);
+  if (takMode.isDockerMode() && /^\/opt\/tak\//.test(remote)) {
+    // The target lives inside the container, so a host /tmp staging file can't be copied there.
+    // Stream the bytes through the container's stdin (tee) instead.
+    try {
+      const mode = await getPrivilegedMode(connect);
+      const mk = await execOverSsh(
+        connect,
+        buildPrivilegedCommand(
+          `mkdir -p '${quoteForSingleQuotedShell(path.posix.dirname(remote))}'`,
+          mode,
+          takCertCommandOptions(connect, { runAsUser: "tak" })
+        ),
+        60000
+      );
+      if (!mk.ok) return mk;
+      return await execOverSshWithStdin(
+        connect,
+        buildPrivilegedTeeCommand(remote, mode),
+        fs.readFileSync(local),
+        Math.max(60000, Math.min(timeoutMs, 120000))
+      );
+    } catch (err) {
+      return { ok: false, message: err?.message || String(err), stdout: "", stderr: "", exitCode: null };
+    }
+  }
   const tmpRemote = `${REMOTE_TMP_SYNC_DIR}/${Date.now()}_${baseName.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
   const remoteDir = path.posix.dirname(remote);
 
@@ -1938,10 +2205,21 @@ async function removeRemoteFilePrivileged(remoteAbsolutePath, timeoutMs = 60000)
 }
 
 module.exports = {
+  buildPrivilegedCommand,
+  withMissingTakUserHint,
+  buildPrivilegedTeeCommand,
   getPrivilegeBin,
   normalizePrivilegeBin,
+  TAK_PORTAL_MARKETPLACE_HELPER,
+  TAK_PORTAL_MARKETPLACE_SUDOERS_LEFTOVER,
+  buildPortalSudoersInstallScript,
+  readMarketplaceHelperSource,
   getLocalKeyStatus,
   ensureLocalSshKeyPair,
+  SSH_KEY_TYPES,
+  normalizeSshKeyType,
+  detectSshKeyType,
+  generateSshKeyMaterial,
   onboardTakSshWithPassword,
   configureRemoteSudoAccessAfterHandshake,
   testSshConnectionAndPrivilegedAccess,
@@ -1966,4 +2244,7 @@ module.exports = {
   fetchTakTruststoreP12FromRemote,
   fetchTakIntermediateTruststoreP12FromRemote,
   fetchTakCaPemFromRemote,
+  fetchTakTruststoreP12,
+  fetchTakIntermediateTruststoreP12,
+  readIntegrationCertSource,
 };

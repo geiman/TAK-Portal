@@ -1,21 +1,42 @@
-# Dockerfile
-FROM node:22-alpine
+# syntax=docker/dockerfile:1
+# Multi-stage so server/view-only edits skip map build and prod npm install.
 
+FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS map-build
 WORKDIR /usr/src/app
-
 RUN apk add --no-cache ca-certificates && update-ca-certificates
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+  npm ci --no-audit --no-fund
+COPY tsconfig.json ./
+COPY client/map ./client/map
+COPY scripts/generate-map-app.mjs scripts/build-map.mjs ./scripts/
+ENV NODE_ENV=production
+RUN npm run build:map
 
-# Install all deps (including esbuild) so the map client can be built in-image.
-COPY package*.json ./
-RUN npm install
+FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS prod-deps
+WORKDIR /usr/src/app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \
+  npm ci --omit=dev --no-audit --no-fund
 
-# Copy app sources, build map bundle + vendor MapLibre, then drop devDependencies.
-COPY . .
-RUN npm run build:map && npm prune --omit=dev
+FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5
+WORKDIR /usr/src/app
+# Patch base-image packages, and drop npm/corepack: nothing in the container runs them
+# (deps come from the prod-deps stage; the CMD below is plain node).
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && update-ca-certificates \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn-*
 
 ENV NODE_ENV=production
 
-# The app uses WEB_UI_PORT from env, default to 3000
+COPY package.json package-lock.json ./
+COPY --from=prod-deps /usr/src/app/node_modules ./node_modules
+COPY --from=map-build /usr/src/app/public/dist ./public/dist
+COPY --from=map-build /usr/src/app/public/vendor/maplibre-gl ./public/vendor/maplibre-gl
+# App sources last. .dockerignore omits generated dist/vendor so the
+# map-build artifacts above are preserved when only server files change.
+COPY . .
+
 EXPOSE 3000
 
 # exec so SIGTERM reaches Node (npm start prints a fake "command failed" on recreate).
