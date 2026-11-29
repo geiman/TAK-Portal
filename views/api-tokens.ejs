@@ -9,13 +9,13 @@
     .apit-section h3 { margin: 0 0 4px; font-size: 15px; }
     .apit-hint { color: var(--muted); font-size: 13px; margin: 0; }
     /* Same layout as the Server Settings on/off rows. */
-    .apit-perms { display: grid; grid-template-columns: 1fr 1fr; gap: 0 24px; margin-top: 8px; }
-    .apit-perm { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+    /* Rows capped at 340px so the switch stays near its label; more columns fit on wide screens. */
+    .apit-perms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 340px)); gap: 0 32px; margin-top: 8px; }
+    .apit-perm { max-width: 340px; display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
     .apit-perm-text { flex: 1; min-width: 0; }
     .apit-perm-text strong { display: block; font-size: 14px; font-weight: 600; }
     .apit-perm.is-disabled .apit-perm-text { opacity: .55; }
     .apit-perm .settings-toggle:disabled { cursor: not-allowed; }
-    @media (max-width: 900px) { .apit-perms { grid-template-columns: 1fr; } }
     /* Same look as the Templates page group picker. */
     .apit-pick-bar { display: flex; gap: 10px; align-items: center; margin-top: 10px; }
     .apit-pick-bar input { flex: 1; min-width: 0; }
