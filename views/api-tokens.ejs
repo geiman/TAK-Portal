@@ -9,12 +9,11 @@
     .apit-section h3 { margin: 0 0 4px; font-size: 15px; }
     .apit-hint { color: var(--muted); font-size: 13px; margin: 0; }
     /* Same layout as the Server Settings on/off rows. */
-    /* Fill each column four rows deep before starting the next, so six
-       permissions make two columns; widths are capped so each switch stays
-       near its label. Phones get one column. */
-    .apit-perms { display: grid; grid-auto-flow: column; grid-template-rows: repeat(4, auto); grid-auto-columns: minmax(0, 340px); gap: 0 32px; margin-top: 8px; }
-    @media (max-width: 640px) { .apit-perms { grid-auto-flow: row; grid-template-rows: none; grid-auto-columns: auto; grid-template-columns: 1fr; } }
-    .apit-perm { max-width: 340px; display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+    /* One column on phones; above that, two columns the browser balances
+       (6 permissions = 3 + 3). Widths are capped so each switch stays near its label. */
+    .apit-perms { margin-top: 8px; max-width: 340px; }
+    @media (min-width: 641px) { .apit-perms { column-count: 2; column-gap: 32px; max-width: 712px; } }
+    .apit-perm { max-width: 340px; break-inside: avoid; display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
     .apit-perm-text { flex: 1; min-width: 0; }
     .apit-perm-text strong { display: block; font-size: 14px; font-weight: 600; }
     .apit-perm.is-disabled .apit-perm-text { opacity: .55; }
