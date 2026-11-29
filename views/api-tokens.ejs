@@ -9,8 +9,11 @@
     .apit-section h3 { margin: 0 0 4px; font-size: 15px; }
     .apit-hint { color: var(--muted); font-size: 13px; margin: 0; }
     /* Same layout as the Server Settings on/off rows. */
-    /* Rows capped at 340px so the switch stays near its label; more columns fit on wide screens. */
-    .apit-perms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 340px)); gap: 0 32px; margin-top: 8px; }
+    /* Fill each column four rows deep before starting the next, so six
+       permissions make two columns; widths are capped so each switch stays
+       near its label. Phones get one column. */
+    .apit-perms { display: grid; grid-auto-flow: column; grid-template-rows: repeat(4, auto); grid-auto-columns: minmax(0, 340px); gap: 0 32px; margin-top: 8px; }
+    @media (max-width: 640px) { .apit-perms { grid-auto-flow: row; grid-template-rows: none; grid-auto-columns: auto; grid-template-columns: 1fr; } }
     .apit-perm { max-width: 340px; display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
     .apit-perm-text { flex: 1; min-width: 0; }
     .apit-perm-text strong { display: block; font-size: 14px; font-weight: 600; }

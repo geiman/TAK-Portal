@@ -34,7 +34,8 @@ for (const id of ["apitAgencySearch", "apitSelectAll", "apitClearAll", "apitAgen
   assert.match(src, new RegExp(`id="${id}"`), `${id} present`);
 }
 assert.match(src, /"Selected \(" \+ picked\.length \+ "\): " \+ picked\.join/);
-assert.match(src, /\.apit-perms \{[^}]*minmax\(min\(100%, 260px\), 340px\)/, "switch rows are capped so the switch sits near its label");
+assert.match(src, /\.apit-perms \{[^}]*grid-auto-flow: column; grid-template-rows: repeat\(4, auto\); grid-auto-columns: minmax\(0, 340px\)/, "columns fill four deep and are capped so the switch sits near its label");
+assert.match(src, /@media \(max-width: 640px\) \{ \.apit-perms \{ grid-auto-flow: row; grid-template-rows: none;[^}]*grid-template-columns: 1fr; \} \}/, "one column on phones");
 assert.match(src, /\.apit-perm \{ max-width: 340px;/, "All agencies row is capped too");
 assert.match(src, /\.apit-item \{[^}]*flex-direction: row/, "checkbox sits beside the agency name");
 assert.match(src, /\.apit-item:hover \{ background: var\(--hover\); \}/, "hover follows the theme");
