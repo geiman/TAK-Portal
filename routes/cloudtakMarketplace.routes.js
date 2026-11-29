@@ -1,8 +1,12 @@
 "use strict";
 
 const fs = require("fs");
+const { trimChar } = require("../services/safeRegex");
+const os = require("os");
 const path = require("path");
-const router = require("express").Router();
+const express = require("express");
+const router = express.Router();
+const cloudtakApi = require("../services/cloudtakApi.service");
 const multer = require("multer");
 const marketplace = require("../services/cloudtakMarketplace.service");
 const ssh = require("../services/cloudtakMarketplace.ssh");
@@ -10,9 +14,45 @@ const store = require("../services/cloudtakMarketplace.store");
 const settingsSvc = require("../services/settings.service");
 const stackHealth = require("../services/stackHealth.service");
 const auditSvc = require("../services/auditLog.service");
+const appVersion = require("../services/appVersion.service");
+const pkg = require("../package.json");
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 64 * 1024 } });
 let workerHealthCache = { at: 0, worker: { ok: true } };
+
+/** Portal/host facts for Save .txt troubleshooting footers. */
+function marketplaceDiagnostics() {
+  try {
+    let hostname = "";
+    try {
+      hostname = os.hostname() || "";
+    } catch (_) {}
+    let timezone = null;
+    try {
+      timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+    } catch (_) {}
+    const packageVersion = String((pkg && pkg.version) || "").trim() || "unknown";
+    const running = appVersion.runningVersion(pkg);
+    return {
+      portalVersion: running,
+      packageVersion,
+      betaVersion: String((pkg && pkg["beta-version"]) || "").trim() || null,
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      osRelease: os.release(),
+      hostname,
+      containerHostname: String(process.env.HOSTNAME || "").trim() || null,
+      cwd: process.cwd(),
+      timezone,
+    };
+  } catch (err) {
+    return {
+      portalVersion: String((pkg && pkg.version) || "").trim() || "unknown",
+      error: String((err && err.message) || err || "diagnostics unavailable"),
+    };
+  }
+}
 
 function username(req) {
   return req.authentikUser && req.authentikUser.username ? req.authentikUser.username : "";
@@ -49,7 +89,7 @@ function presentJob(job, keepLog) {
     delete next.log;
     return next;
   }
-  next.log = log.length > 120 ? log.slice(-120) : log;
+  next.log = log.length > 5000 ? log.slice(-5000) : log;
   return next;
 }
 
@@ -68,8 +108,10 @@ router.get("/status", async (req, res) => {
       enabled: marketplace.isEnabled(),
       ssh: ssh.sshStatus(),
       catalogUrl: marketplace.defaultCatalogUrl(),
+      emailConfigured: marketplace.isEmailConfigured(),
       worker: workerHealthCache.worker,
       busy: marketplace.hasBusyChangeJobs(),
+      diagnostics: marketplaceDiagnostics(),
       jobs: allJobs.slice(0, 20).map((job) => presentJob(job, false)),
       logJobs: marketplace.selectLogJobs(allJobs).map((job) => presentJob(job, true)),
     });
@@ -200,6 +242,9 @@ router.post("/jobs", (req, res) => {
         return res.status(400).json({ ok: false, error: "pluginId is required" });
       }
       const result = marketplace.stageJob({ kind, pluginId, createdBy, extra });
+      if (!result.ok) {
+        return res.status(400).json(result);
+      }
       auditSvc.auditFromRequest(req, {
         action: "CLOUDTAK_MARKETPLACE_JOB",
         targetType: "cloudtak_plugin",
@@ -280,13 +325,14 @@ router.post("/caddy/deploy", async (req, res) => {
     if (busyChangeError(res)) return;
     const pluginId = req.body && req.body.pluginId ? String(req.body.pluginId).trim() : "";
     if (!pluginId) return res.status(400).json({ ok: false, error: "pluginId is required" });
-    const result = await marketplace.deployPluginCaddy(pluginId);
+    const force = !!(req.body && (req.body.force === true || req.body.force === "true" || req.body.force === 1));
+    const result = await marketplace.deployPluginCaddy(pluginId, { force });
     if (!result.ok) return res.status(400).json({ ok: false, error: result.message });
     auditSvc.auditFromRequest(req, {
       action: "CLOUDTAK_MARKETPLACE_CADDY",
       targetType: "cloudtak_plugin",
       targetId: pluginId,
-      details: { pluginId, changed: !!result.changed, summary: result.message },
+      details: { pluginId, changed: !!result.changed, force, summary: result.message },
     });
     res.json({ ok: true, changed: !!result.changed, message: result.message });
   } catch (err) {
@@ -297,11 +343,39 @@ router.post("/caddy/deploy", async (req, res) => {
 router.post("/catalog/refresh", async (req, res) => {
   try {
     const result = await marketplace.fetchCatalog();
+    marketplace.refreshUiSnapshot();
     res.json({
       ok: !!result.ok,
       error: result.ok ? undefined : result.message,
       count: result.catalog && result.catalog.plugins ? result.catalog.plugins.length : 0,
     });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+router.get("/leftovers", async (req, res) => {
+  try {
+    res.json(await marketplace.checkLeftovers());
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+router.post("/leftovers/clean", (req, res) => {
+  try {
+    if (!marketplace.isEnabled()) {
+      return res.status(400).json({ ok: false, error: "CloudTAK marketplace is not enabled." });
+    }
+    if (busyChangeError(res)) return;
+    const job = marketplace.queueCleanup(username(req));
+    auditSvc.auditFromRequest(req, {
+      action: "CLOUDTAK_MARKETPLACE_LEFTOVERS_CLEAN",
+      targetType: "cloudtak_plugin",
+      targetId: "leftovers",
+      details: { summary: "Queued cleanup of old CloudTAK plugin files" },
+    });
+    res.json({ ok: true, job });
   } catch (err) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
   }
@@ -313,7 +387,8 @@ router.post("/check-updates", async (req, res) => {
       return res.status(400).json({ ok: false, error: "CloudTAK marketplace is not enabled." });
     }
     const catalog = await marketplace.fetchCatalog();
-    const scan = await marketplace.scanHost();
+    // Everything installed runs through the CloudTAK API: no SSH scan, the API reports what is installed.
+    const scan = marketplace.canSkipHostScan() ? { ok: true, skipped: true } : await marketplace.scanHost();
     const byId = await marketplace.refreshShaCache();
     marketplace.refreshUiSnapshot();
     const updates = Object.values(byId || {}).filter((row) => row && row.updateAvailable).length;
@@ -346,7 +421,13 @@ router.post("/ssh/setup", async (req, res) => {
       });
     }
 
-    const handshake = await ssh.onboardWithPassword({ host, port, username: sshUser, password });
+    const handshake = await ssh.onboardWithPassword({
+      host,
+      port,
+      username: sshUser,
+      password,
+      keyType: body.keyType,
+    });
     const test = await ssh.testConnection();
     if (!test.ok) {
       return res.status(400).json({
@@ -449,12 +530,125 @@ router.post("/ssh/key", upload.single("key"), (req, res) => {
   }
 });
 
+// CloudTAK API connection (admin API token). The token is stored encrypted and never returned.
+let apiTestCache = { at: 0, key: "", result: null };
+router.get("/api-connection", async (req, res) => {
+  const configured = cloudtakApi.isConfigured();
+  let test = null;
+  if (configured && req.query.test) {
+    const key = cloudtakApi.baseUrl();
+    if (apiTestCache.key !== key || Date.now() - apiTestCache.at > 60000) {
+      apiTestCache = { at: Date.now(), key, result: await cloudtakApi.testConnection() };
+    }
+    test = apiTestCache.result;
+  }
+  res.json({
+    ok: true,
+    url: cloudtakApi.baseUrl(),
+    configured,
+    test,
+    userSync: settingsSvc.getSettings().CLOUDTAK_USER_SYNC !== false,
+  });
+});
+
+router.post("/api-connection", express.json(), async (req, res) => {
+  try {
+    const body = req.body || {};
+    const current = settingsSvc.getSettings() || {};
+    const next = { ...current };
+    if (typeof body.url === "string") {
+      const url = trimChar(body.url.trim(), "/", { start: false });
+      if (url && !/^https?:\/\/[^\s]+$/i.test(url)) {
+        return res.status(400).json({ ok: false, error: "CloudTAK URL must start with http:// or https://" });
+      }
+      next.CLOUDTAK_API_URL = url;
+    }
+    if (typeof body.userSync === "boolean") next.CLOUDTAK_USER_SYNC = body.userSync;
+    settingsSvc.saveSettings(next);
+    if (typeof body.token === "string") cloudtakApi.saveToken(body.token);
+    auditSvc.auditFromRequest(req, {
+      action: "CLOUDTAK_MARKETPLACE_API_CONNECTION",
+      targetType: "settings",
+      targetId: "cloudtak-api",
+      details: { summary: "Updated CloudTAK API connection.", tokenChanged: typeof body.token === "string" },
+    });
+    const test = cloudtakApi.isConfigured() ? await cloudtakApi.testConnection() : null;
+    apiTestCache = { at: 0, key: "", result: null };
+    res.json({ ok: true, configured: cloudtakApi.isConfigured(), test });
+  } catch (err) {
+    const status = err instanceof cloudtakApi.CloudtakApiError && err.status ? err.status : 500;
+    res.status(status).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+router.post("/api-connection/test", async (req, res) => {
+  res.json(await cloudtakApi.testConnection());
+});
+
 router.post("/notify/test", async (req, res) => {
   try {
     const result = await marketplace.sendTestEmail();
     res.json({ ok: !!result.sent, ...result });
   } catch (err) {
     res.status(500).json({ ok: false, error: err?.message || String(err) });
+  }
+});
+
+function requestOriginUrl(req, bodyOrigin) {
+  const fromBody = String(bodyOrigin || "").trim();
+  if (/^https?:\/\//i.test(fromBody)) return fromBody;
+  const origin = String(req.get("origin") || "").trim();
+  if (/^https?:\/\//i.test(origin)) return `${trimChar(origin, "/", { start: false })}/cloudtak-marketplace`;
+  const referer = String(req.get("referer") || "").trim();
+  if (/^https?:\/\//i.test(referer)) return referer;
+  const host = String(req.get("x-forwarded-host") || req.get("host") || "").trim();
+  if (!host) return "";
+  const proto = String(req.get("x-forwarded-proto") || req.protocol || "https").split(",")[0].trim() || "https";
+  return `${proto}://${host}/cloudtak-marketplace`;
+}
+
+router.post("/submit-plugin", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const originUrl = requestOriginUrl(req, body.originUrl || body.origin || body.pageUrl);
+    const result = await marketplace.submitPluginRequest({
+      requestorName: body.requestorName || body.name,
+      repoUrl: body.repoUrl || body.repo || body.githubUrl,
+      comments: body.comments || body.additionalComments,
+      originUrl,
+    });
+    if (!result.ok) {
+      const status = result.emailConfigured === false ? 503 : 400;
+      return res.status(status).json({
+        ok: false,
+        error: result.error || "Unable to submit plugin request.",
+        emailConfigured: marketplace.isEmailConfigured(),
+      });
+    }
+    auditSvc.auditFromRequest(req, {
+      action: "CLOUDTAK_MARKETPLACE_SUBMIT_PLUGIN",
+      targetType: "marketplace",
+      targetId: "submit-plugin",
+      details: {
+        summary: "Submitted a CloudTAK marketplace plugin request by email.",
+        requestorName: String(body.requestorName || body.name || "").trim(),
+        repoUrl: String(body.repoUrl || body.repo || body.githubUrl || "").trim(),
+        originUrl,
+        submittedBy: username(req),
+      },
+    });
+    res.json({
+      ok: true,
+      sent: true,
+      emailConfigured: true,
+      message: "Thank you for your submission! We will review the repository.",
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err?.message || String(err),
+      emailConfigured: marketplace.isEmailConfigured(),
+    });
   }
 });
 

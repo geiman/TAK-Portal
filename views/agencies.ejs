@@ -100,6 +100,7 @@
   </div>
 </main>
 
+<!-- Username token change confirm -->
 <!-- Edit Agency Modal -->
 <div class="modalOverlay" id="editAgencyOverlay" style="display:none;">
   <div class="modal editAgencyModal" role="dialog" aria-modal="true" aria-labelledby="editAgencyTitle">
@@ -120,7 +121,7 @@
             includeName: true,
             fieldsRequired: true,
             idPrefix: "edit",
-            usernameReadOnly: true,
+            usernameReadOnly: false,
             agencyFieldValues: {}
           }) %>
 
@@ -144,7 +145,7 @@
                   <span>Auto-Approve User Requests</span>
                   <span class="settings-help-tip">
                     <button type="button" class="settings-help-btn" aria-label="Help" aria-expanded="false">?</button>
-                    <span class="settings-help-popover" role="tooltip">When enabled, matching Request Access submissions are approved automatically and a user account is created with this agency's default template. A default template must be set before this can be turned on. If domains are listed, only matching emails are auto-approved. If no domains are listed, any email that selects this agency is auto-approved.</span>
+                    <span class="settings-help-popover" role="tooltip">When enabled, matching Request Access submissions are approved automatically and a user account is created with this agency's default template. At least one email domain and a default template must be set before this can be turned on. Only emails matching a listed domain are auto-approved.</span>
                   </span>
                 </span>
                 <button
@@ -156,7 +157,7 @@
                 ></button>
               </div>
               <small id="autoApproveHint" class="muted" style="display:none;">
-                A default template must be set for this agency on the Templates page before auto-approve can be enabled.
+                Enter at least one email domain and set a default template for this agency on the Templates page before auto-approve can be enabled.
               </small>
               <div class="settings-field settings-field-bool">
                 <span class="settings-label">
@@ -172,6 +173,22 @@
                   id="accountLookupToggle"
                   aria-pressed="false"
                   aria-label="Account Lookup"
+                ></button>
+              </div>
+              <div class="settings-field settings-field-bool">
+                <span class="settings-label">
+                  <span>Hide Agency From Request Access</span>
+                  <span class="settings-help-tip">
+                    <button type="button" class="settings-help-btn" aria-label="Help" aria-expanded="false">?</button>
+                    <span class="settings-help-popover" role="tooltip">When enabled, this agency is removed from the agency dropdown on the public Request Access page. Account Lookup and other agency settings are unaffected.</span>
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  class="settings-toggle is-off"
+                  id="hideFromRequestAccessToggle"
+                  aria-pressed="false"
+                  aria-label="Hide Agency From Request Access"
                 ></button>
               </div>
             </div>
@@ -226,11 +243,78 @@
           <% } %>
         </section>
 
-        <div class="editAgencyFooter row">
+        <div class="modalStickyFooter editAgencyFooter row">
           <span id="editAgencyMsg" class="msg"></span>
           <button class="btn success" id="editAgencySaveBtn" type="submit">Save Changes</button>
         </div>
       </form>
+    </div>
+  </div>
+</div>
+
+<!-- Username token change confirm (edit modal is hidden while this is open) -->
+<div class="modalOverlay" id="usernameTokenConfirmOverlay" style="display:none;">
+  <div class="modal usernameTokenConfirmModal" role="dialog" aria-modal="true" aria-labelledby="usernameTokenConfirmTitle">
+    <div class="modalHeader">
+      <div class="modalHeaderLeft">
+        <h2 id="usernameTokenConfirmTitle" style="margin:0;">Confirm Username Change</h2>
+      </div>
+      <button class="btn" id="usernameTokenConfirmCancelBtn" type="button" aria-label="Cancel">Close</button>
+    </div>
+    <div class="modalBody usernameTokenConfirmBody">
+      <div class="usernameTokenChangeCard" aria-live="polite">
+        <div class="usernameTokenChangeAgency" id="usernameTokenConfirmAgency"></div>
+        <div class="usernameTokenChangeDiff">
+          <div class="usernameTokenChangeSide">
+            <span class="usernameTokenChangeLabel">Current</span>
+            <span class="usernameTokenChangeValue" id="usernameTokenConfirmFrom"></span>
+          </div>
+          <div class="usernameTokenChangeArrow" aria-hidden="true">→</div>
+          <div class="usernameTokenChangeSide">
+            <span class="usernameTokenChangeLabel">New</span>
+            <span class="usernameTokenChangeValue is-new" id="usernameTokenConfirmTo"></span>
+          </div>
+        </div>
+      </div>
+
+      <div id="usernameTokenConfirmStepScope">
+        <p class="usernameTokenConfirmLead muted">
+          Choose how this identifier change should apply.
+        </p>
+
+        <div class="usernameTokenScopeList" role="radiogroup" aria-label="Username change scope">
+          <label class="usernameTokenScopeOption">
+            <input type="radio" name="usernameTokenScope" value="future" checked />
+            <span class="usernameTokenScopeCard">
+              <span class="usernameTokenScopeTitle">Future / New Users Only</span>
+              <span class="usernameTokenScopeDesc muted">Keep existing usernames and certificates. Only accounts created after this change will use the new identifier.</span>
+            </span>
+          </label>
+          <label class="usernameTokenScopeOption is-danger">
+            <input type="radio" name="usernameTokenScope" value="existing" />
+            <span class="usernameTokenScopeCard">
+              <span class="usernameTokenScopeTitle">Replace All Existing Users</span>
+              <span class="usernameTokenScopeDesc muted">WARNING!!! THIS WILL REVOKE ALL EXISTING TAK CERTIFICATES, rebuild usernames for current agency users, and email them about the change.</span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div id="usernameTokenConfirmStepRevoke" class="usernameTokenRevokeStep" hidden>
+        <div class="usernameTokenRevokeCard" role="alert">
+          <div class="usernameTokenRevokeTitle">Revoke all existing TAK certificates?</div>
+          <p class="usernameTokenRevokeDesc muted">
+            This will revoke TAK certificates for every user in this agency, rebuild their usernames with the new identifier, and email them. Users must reconfigure TAK on their devices. This cannot be undone.
+          </p>
+        </div>
+      </div>
+
+      <p id="usernameTokenConfirmMsg" class="msg" style="display:none;"></p>
+
+      <div class="usernameTokenConfirmActions">
+        <button class="btn" type="button" id="usernameTokenConfirmAbortBtn">Cancel</button>
+        <button class="btn success" type="button" id="usernameTokenConfirmProceedBtn">Proceed</button>
+      </div>
     </div>
   </div>
 </div>
@@ -314,6 +398,8 @@ let agencies = [];
 /** Snapshots per agency id when opening the edit modal (Save Changes applies diffs). */
 let nameSnapshotById = {};
 let abbrevSnapshotById = {};
+let suffixSnapshotById = {};
+let placementSnapshotById = {};
 let stateSnapshotById = {};
 let countySnapshotById = {};
 let countyAbbrevSnapshotById = {};
@@ -1461,6 +1547,7 @@ function normalizeCountyName(raw) {
 let currentLookupAgencyId = null;
 let currentLookupModalEnabled = false;
 let currentLookupModalAutoApprove = false;
+let currentLookupModalHideFromRequestAccess = false;
 let currentLookupModalHasDefaultTemplate = false;
 let lastSavedLookupDomain = "";
 let lookupDomainSaveTimer = null;
@@ -1484,24 +1571,62 @@ function showDomainModalError(message) {
   }
 }
 
+function lookupDomainFieldHasValidDomain() {
+  const domainInput = document.getElementById("lookupDomain");
+  const parts = parseDomainListClient(domainInput ? domainInput.value : "");
+  if (parts.length === 0) return false;
+  return parts.every((p) => !p.includes("@") && domainPartRegex.test(p));
+}
+
 function syncLookupModalToggles() {
   setSettingsToggleState(document.getElementById("accountLookupToggle"), currentLookupModalEnabled);
+  setSettingsToggleState(
+    document.getElementById("hideFromRequestAccessToggle"),
+    currentLookupModalHideFromRequestAccess
+  );
   const autoToggle = document.getElementById("autoApproveToggle");
   setSettingsToggleState(autoToggle, currentLookupModalAutoApprove);
-  const locked = !currentLookupModalHasDefaultTemplate;
+  const hasDomain = lookupDomainFieldHasValidDomain();
+  const missingTemplate = !currentLookupModalHasDefaultTemplate;
+  const canEnable = hasDomain && !missingTemplate;
+  // Grey out only when off and prerequisites are missing; keep enabled so it can still be turned off.
+  const locked = !currentLookupModalAutoApprove && !canEnable;
   if (autoToggle) {
     autoToggle.classList.toggle("is-locked", locked);
     if (!autoToggle.hasAttribute("data-busy")) {
       autoToggle.disabled = locked;
     }
     autoToggle.setAttribute("aria-disabled", locked ? "true" : "false");
-    autoToggle.title = locked
-      ? "Set a default template for this agency on the Templates page before enabling auto-approve."
-      : "";
+    if (locked) {
+      if (!hasDomain && missingTemplate) {
+        autoToggle.title =
+          "Enter at least one email domain and set a default template on the Templates page before enabling auto-approve.";
+      } else if (!hasDomain) {
+        autoToggle.title = "Enter at least one email domain before enabling auto-approve.";
+      } else {
+        autoToggle.title =
+          "Set a default template for this agency on the Templates page before enabling auto-approve.";
+      }
+    } else {
+      autoToggle.title = "";
+    }
   }
   const hint = document.getElementById("autoApproveHint");
   if (hint) {
-    hint.style.display = locked ? "block" : "none";
+    if (!locked) {
+      hint.style.display = "none";
+    } else {
+      if (!hasDomain && missingTemplate) {
+        hint.textContent =
+          "Enter at least one email domain and set a default template for this agency on the Templates page before auto-approve can be enabled.";
+      } else if (!hasDomain) {
+        hint.textContent = "Enter at least one email domain before auto-approve can be enabled.";
+      } else {
+        hint.textContent =
+          "A default template must be set for this agency on the Templates page before auto-approve can be enabled.";
+      }
+      hint.style.display = "block";
+    }
   }
 }
 
@@ -1511,6 +1636,7 @@ function fillDomainSection(id) {
   currentLookupAgencyId = id;
   currentLookupModalEnabled = !!(a && a.lookupEnabled);
   currentLookupModalAutoApprove = !!(a && a.autoApproveRequests);
+  currentLookupModalHideFromRequestAccess = !!(a && a.hideFromRequestAccess);
   currentLookupModalHasDefaultTemplate = !!(a && a.hasDefaultTemplate);
   if (lookupDomainSaveTimer) {
     clearTimeout(lookupDomainSaveTimer);
@@ -1600,6 +1726,8 @@ if (lookupOverlay) {
   });
 }
 
+const domainPartRegex = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+
 function parseDomainListClient(raw) {
   return String(raw || "")
     .split(",")
@@ -1607,7 +1735,15 @@ function parseDomainListClient(raw) {
     .filter(Boolean);
 }
 
-const domainPartRegex = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+/** True while the user is mid-entry of another domain (e.g. "agency.gov, " or "agency.gov, coun"). */
+function isLookupDomainListIncomplete(raw) {
+  const s = String(raw || "");
+  if (/,\s*$/.test(s)) return true;
+  const segments = s.split(",");
+  const last = String(segments[segments.length - 1] || "").trim();
+  if (!last) return false;
+  return last.includes("@") || !domainPartRegex.test(last);
+}
 
 function validateDomainFieldForSave(domainInput, errorEl) {
   const parts = parseDomainListClient(domainInput.value);
@@ -1630,8 +1766,14 @@ function saveLookupDomains() {
   if (lookupDomainSaveInFlight) return Promise.resolve(false);
   const nextValue = String(domainInput.value || "");
   if (nextValue === lastSavedLookupDomain) return Promise.resolve(true);
+  // While typing "domain, next..." do not autosave — normalize+rewrite was stripping commas/spaces.
+  if (isLookupDomainListIncomplete(nextValue)) {
+    showDomainModalError("");
+    return Promise.resolve(false);
+  }
   if (!validateDomainFieldForSave(domainInput, error)) return Promise.resolve(false);
 
+  const sentValue = nextValue;
   lookupDomainSaveInFlight = true;
   return fetch(`/api/agencies/${encodeURIComponent(currentLookupAgencyId)}/lookup/domain`, {
     method: "POST",
@@ -1646,9 +1788,27 @@ function saveLookupDomains() {
       }
       await loadAgenciesWithCounts();
       const a = (agencies || []).find((x) => String(x._id ?? x.id) === String(currentLookupAgencyId));
-      if (domainInput && a) domainInput.value = a.lookupDomain != null ? String(a.lookupDomain) : "";
-      lastSavedLookupDomain = domainInput ? String(domainInput.value || "") : nextValue;
+      const normalized =
+        out.lookupDomain != null
+          ? String(out.lookupDomain)
+          : a && a.lookupDomain != null
+            ? String(a.lookupDomain)
+            : "";
+      // Only rewrite the field if the user has not kept typing since this save started.
+      if (domainInput && String(domainInput.value || "") === sentValue) {
+        domainInput.value = normalized;
+      }
+      lastSavedLookupDomain = normalized;
+      if (typeof out.autoApproveRequests === "boolean") {
+        currentLookupModalAutoApprove = out.autoApproveRequests;
+      } else if (a) {
+        currentLookupModalAutoApprove = !!a.autoApproveRequests;
+      }
+      if (a) {
+        currentLookupModalHasDefaultTemplate = !!a.hasDefaultTemplate;
+      }
       showDomainModalError("");
+      syncLookupModalToggles();
       return true;
     })
     .catch(() => {
@@ -1657,6 +1817,7 @@ function saveLookupDomains() {
     })
     .finally(() => {
       lookupDomainSaveInFlight = false;
+      syncLookupModalToggles();
     });
 }
 
@@ -1670,13 +1831,18 @@ function scheduleLookupDomainAutoSave() {
 
 const lookupDomainInput = document.getElementById("lookupDomain");
 if (lookupDomainInput) {
-  lookupDomainInput.addEventListener("input", scheduleLookupDomainAutoSave);
+  lookupDomainInput.addEventListener("input", function () {
+    syncLookupModalToggles();
+    scheduleLookupDomainAutoSave();
+  });
   lookupDomainInput.addEventListener("blur", function () {
     if (lookupDomainSaveTimer) {
       clearTimeout(lookupDomainSaveTimer);
       lookupDomainSaveTimer = null;
     }
-    saveLookupDomains();
+    saveLookupDomains().then(function () {
+      syncLookupModalToggles();
+    });
   });
 }
 
@@ -1745,7 +1911,7 @@ if (autoApproveToggle) {
     if (!currentLookupAgencyId) return;
     const enabling = !currentLookupModalAutoApprove;
 
-    if (enabling && !currentLookupModalHasDefaultTemplate) {
+    if (enabling && (!currentLookupModalHasDefaultTemplate || !lookupDomainFieldHasValidDomain())) {
       syncLookupModalToggles();
       return;
     }
@@ -1779,6 +1945,58 @@ if (autoApproveToggle) {
       })
       .finally(() => {
         autoApproveToggle.removeAttribute("data-busy");
+        syncLookupModalToggles();
+      });
+  });
+}
+
+const hideFromRequestAccessToggle = document.getElementById("hideFromRequestAccessToggle");
+if (hideFromRequestAccessToggle) {
+  hideFromRequestAccessToggle.addEventListener("click", function () {
+    if (!currentLookupAgencyId) return;
+    const enabling = !currentLookupModalHideFromRequestAccess;
+
+    hideFromRequestAccessToggle.setAttribute("data-busy", "1");
+    hideFromRequestAccessToggle.disabled = true;
+    const url = enabling
+      ? `/api/agencies/${encodeURIComponent(currentLookupAgencyId)}/hide-from-request-access/enable`
+      : `/api/agencies/${encodeURIComponent(currentLookupAgencyId)}/hide-from-request-access/disable`;
+
+    fetch(url, { method: "POST" })
+      .then(async (res) => {
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showDomainModalError(
+            out.error ||
+              (enabling
+                ? "Could not hide agency from Request Access."
+                : "Could not show agency on Request Access.")
+          );
+          syncLookupModalToggles();
+          return;
+        }
+        currentLookupModalHideFromRequestAccess = enabling;
+        await loadAgenciesWithCounts();
+        const a = (agencies || []).find((x) => String(x._id ?? x.id) === String(currentLookupAgencyId));
+        currentLookupModalHideFromRequestAccess = !!(a && a.hideFromRequestAccess);
+        syncLookupModalToggles();
+        setMsg(
+          enabling ? "Agency hidden from Request Access." : "Agency shown on Request Access.",
+          true
+        );
+        showDomainModalError("");
+      })
+      .catch(() => {
+        showDomainModalError(
+          enabling
+            ? "Could not hide agency from Request Access."
+            : "Could not show agency on Request Access."
+        );
+        syncLookupModalToggles();
+      })
+      .finally(() => {
+        hideFromRequestAccessToggle.removeAttribute("data-busy");
+        hideFromRequestAccessToggle.disabled = false;
         syncLookupModalToggles();
       });
   });
@@ -1849,6 +2067,19 @@ function syncCountyAbbrevFromExisting() {
 addForm.onsubmit = async (e) => {
   e.preventDefault();
   setMsg("");
+
+  const suffixInput = addForm.elements.suffix;
+  if (suffixInput) {
+    const sfx = String(suffixInput.value || "").trim().toLowerCase();
+    suffixInput.value = sfx;
+    if (!sfx || !/^[a-z0-9._-]+$/.test(sfx)) {
+      setMsg(
+        "Username Agency Identifier can only contain letters, numbers, dots, underscores and hyphens",
+        false
+      );
+      return;
+    }
+  }
 
   const groupPrefixInput = addForm.elements.groupPrefix;
   if (groupPrefixInput) {
@@ -1965,6 +2196,35 @@ function agencyAbbrevChanged(a) {
   const oldAbbr = String(abbrevSnapshotById[id] || "").trim();
   const newAbbr = String(a.groupPrefix || "").trim();
   return oldAbbr && newAbbr && oldAbbr !== newAbbr;
+}
+
+function normalizePlacementValue(raw) {
+  return String(raw || "suffix").trim().toLowerCase() === "prefix" ? "prefix" : "suffix";
+}
+
+function agencyUsernameTokenChanged(a) {
+  const id = String(a._id ?? a.id ?? "");
+  if (!id || !(id in suffixSnapshotById)) return false;
+  const oldSuffix = String(suffixSnapshotById[id] || "").trim().toLowerCase();
+  const newSuffix = String(a.suffix || "").trim().toLowerCase();
+  const oldPlacement = normalizePlacementValue(placementSnapshotById[id]);
+  const newPlacement = normalizePlacementValue(a.usernameTokenPlacement);
+  return oldSuffix !== newSuffix || oldPlacement !== newPlacement;
+}
+
+function getUsernameTokenChangeForEditingAgency() {
+  if (!editingAgencyId) return null;
+  const a = agencies.find((x) => String(x._id ?? x.id) === String(editingAgencyId));
+  if (!a || !agencyUsernameTokenChanged(a)) return null;
+  const id = String(editingAgencyId);
+  return {
+    agency: a,
+    idx: a._id ?? a.id,
+    oldSuffix: String(suffixSnapshotById[id] || "").trim().toLowerCase(),
+    newSuffix: String(a.suffix || "").trim().toLowerCase(),
+    oldPlacement: normalizePlacementValue(placementSnapshotById[id]),
+    newPlacement: normalizePlacementValue(a.usernameTokenPlacement),
+  };
 }
 
 function agencyCountyAbbrevChanged(a) {
@@ -2452,6 +2712,31 @@ async function finishAgencyAttributesEditing() {
     }
   }
 
+  // Field-specific saves do not hit PUT /:index (which used to ensure this).
+  // Always ensure the Agency Admin Authentik group exists for the edited agency.
+  if (editingAgencyId) {
+    try {
+      if (!hasWork && editAgencySaveBtn) editAgencySaveBtn.disabled = true;
+      if (!hasWork) setEditMsg("Verifying agency admin group…", true);
+      const res = await fetch(
+        `/api/agencies/${encodeURIComponent(editingAgencyId)}/ensure-admin-group`,
+        { method: "POST", headers: { Accept: "application/json" } }
+      );
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof out.error === "string"
+            ? out.error
+            : out.error?.detail || out.error || "Failed to ensure agency admin group"
+        );
+      }
+      if (out.created) summaries.push("Agency admin group created");
+      else summaries.push("Agency admin group verified");
+    } catch (e) {
+      errors.push(e.message || "Failed to ensure agency admin group");
+    }
+  }
+
   if (editAgencySaveBtn) editAgencySaveBtn.disabled = false;
   if (errors.length) {
     setEditMsg(errors.join(" | "), false);
@@ -2515,6 +2800,8 @@ function accessGroupsDirty() {
 function clearAgencyAttributeSnapshots() {
   nameSnapshotById = {};
   abbrevSnapshotById = {};
+  suffixSnapshotById = {};
+  placementSnapshotById = {};
   stateSnapshotById = {};
   countySnapshotById = {};
   countyAbbrevSnapshotById = {};
@@ -2528,6 +2815,8 @@ function clearAgencyAttributeSnapshots() {
 function snapshotAgenciesForEdit() {
   nameSnapshotById = {};
   abbrevSnapshotById = {};
+  suffixSnapshotById = {};
+  placementSnapshotById = {};
   stateSnapshotById = {};
   countySnapshotById = {};
   countyAbbrevSnapshotById = {};
@@ -2540,6 +2829,8 @@ function snapshotAgenciesForEdit() {
     if (!id) continue;
     nameSnapshotById[id] = String(a.name || "").trim();
     abbrevSnapshotById[id] = String(a.groupPrefix || "").trim();
+    suffixSnapshotById[id] = String(a.suffix || "").trim().toLowerCase();
+    placementSnapshotById[id] = normalizePlacementValue(a.usernameTokenPlacement);
     stateSnapshotById[id] = String(a.state || "").trim().toUpperCase();
     countySnapshotById[id] = String(a.county || "").trim();
     countyAbbrevSnapshotById[id] = String(a.countyAbbrev || "").trim().toUpperCase();
@@ -2556,6 +2847,8 @@ function restoreAgenciesFromSnapshots() {
     if (!id) continue;
     if (id in nameSnapshotById) a.name = nameSnapshotById[id];
     if (id in abbrevSnapshotById) a.groupPrefix = abbrevSnapshotById[id];
+    if (id in suffixSnapshotById) a.suffix = suffixSnapshotById[id];
+    if (id in placementSnapshotById) a.usernameTokenPlacement = placementSnapshotById[id];
     if (id in stateSnapshotById) a.state = stateSnapshotById[id];
     if (id in countySnapshotById) a.county = countySnapshotById[id];
     if (id in countyAbbrevSnapshotById) a.countyAbbrev = countyAbbrevSnapshotById[id];
@@ -2698,6 +2991,15 @@ function isEditAgencyModalOpen() {
   return !!(editAgencyOverlay && editAgencyOverlay.style.display !== "none");
 }
 
+function syncEditUsernameIdentifierFormLabels() {
+  if (!editAgencyForm) return;
+  const select = editAgencyForm.elements.usernameTokenPlacement;
+  const labelEl = document.getElementById("editusernameIdentifierLabelText");
+  if (!select || !labelEl) return;
+  const isPrefix = normalizePlacementValue(select.value) === "prefix";
+  labelEl.textContent = isPrefix ? "Username Prefix" : "Username Suffix";
+}
+
 function fillEditAgencyForm(a) {
   if (!editAgencyForm || !a) return;
   const set = (name, value) => {
@@ -2706,6 +3008,8 @@ function fillEditAgencyForm(a) {
   };
   set("name", a.name || "");
   set("groupPrefix", a.groupPrefix || "");
+  set("usernameTokenPlacement", normalizePlacementValue(a.usernameTokenPlacement));
+  set("suffix", String(a.suffix || "").trim().toLowerCase());
   set("state", String(a.state || "").trim().toUpperCase());
   set("stateFederalAgency", isAgencyStateFederal(a) ? "yes" : "no");
   set("county", a.county || "");
@@ -2713,6 +3017,7 @@ function fillEditAgencyForm(a) {
   set("type", a.type || "");
   set("color", a.color || "");
   set("regionId", a.regionId || "");
+  syncEditUsernameIdentifierFormLabels();
   const sf = document.getElementById("editstateFederalAgencySelect");
   if (typeof window.takSyncStateFederalAgencyFields === "function" && sf) {
     window.takSyncStateFederalAgencyFields(sf);
@@ -2733,6 +3038,8 @@ function applyEditFormToAgencies() {
   };
   a.name = val("name").trim();
   a.groupPrefix = val("groupPrefix").trim();
+  a.usernameTokenPlacement = normalizePlacementValue(val("usernameTokenPlacement"));
+  a.suffix = val("suffix").trim().toLowerCase();
   updateAgencyStateFederalLocal(idx, val("stateFederalAgency"));
   updateAgencyStateLocal(idx, val("state"));
   updateAgencyCountyNameLocal(idx, val("county"));
@@ -2801,7 +3108,224 @@ window.addEventListener("keydown", (e) => {
   closeEditAgencyModal();
 });
 
+const usernameTokenConfirmOverlay = document.getElementById("usernameTokenConfirmOverlay");
+const usernameTokenConfirmAgency = document.getElementById("usernameTokenConfirmAgency");
+const usernameTokenConfirmFrom = document.getElementById("usernameTokenConfirmFrom");
+const usernameTokenConfirmTo = document.getElementById("usernameTokenConfirmTo");
+const usernameTokenConfirmMsg = document.getElementById("usernameTokenConfirmMsg");
+const usernameTokenConfirmProceedBtn = document.getElementById("usernameTokenConfirmProceedBtn");
+const usernameTokenConfirmCancelBtn = document.getElementById("usernameTokenConfirmCancelBtn");
+const usernameTokenConfirmAbortBtn = document.getElementById("usernameTokenConfirmAbortBtn");
+const usernameTokenConfirmStepScope = document.getElementById("usernameTokenConfirmStepScope");
+const usernameTokenConfirmStepRevoke = document.getElementById("usernameTokenConfirmStepRevoke");
+const usernameTokenConfirmTitle = document.getElementById("usernameTokenConfirmTitle");
+
+function setUsernameTokenConfirmMsg(text, ok = true) {
+  if (!usernameTokenConfirmMsg) return;
+  if (!text) {
+    usernameTokenConfirmMsg.style.display = "none";
+    usernameTokenConfirmMsg.textContent = "";
+    return;
+  }
+  usernameTokenConfirmMsg.style.display = "";
+  usernameTokenConfirmMsg.className = "msg " + (ok ? "ok" : "bad");
+  usernameTokenConfirmMsg.textContent = text;
+}
+
+function resetUsernameTokenConfirmSteps() {
+  if (usernameTokenConfirmStepScope) usernameTokenConfirmStepScope.hidden = false;
+  if (usernameTokenConfirmStepRevoke) usernameTokenConfirmStepRevoke.hidden = true;
+  if (usernameTokenConfirmTitle) {
+    usernameTokenConfirmTitle.textContent = "Confirm Username Change";
+  }
+  if (usernameTokenConfirmProceedBtn) {
+    usernameTokenConfirmProceedBtn.textContent = "Proceed";
+    usernameTokenConfirmProceedBtn.classList.remove("danger");
+    usernameTokenConfirmProceedBtn.classList.add("success");
+    usernameTokenConfirmProceedBtn.disabled = false;
+  }
+  if (usernameTokenConfirmAbortBtn) {
+    usernameTokenConfirmAbortBtn.textContent = "Cancel";
+  }
+}
+
+function showUsernameTokenRevokeStep() {
+  if (usernameTokenConfirmStepScope) usernameTokenConfirmStepScope.hidden = true;
+  if (usernameTokenConfirmStepRevoke) usernameTokenConfirmStepRevoke.hidden = false;
+  if (usernameTokenConfirmTitle) {
+    usernameTokenConfirmTitle.textContent = "Confirm Certificate Revoke";
+  }
+  if (usernameTokenConfirmProceedBtn) {
+    usernameTokenConfirmProceedBtn.textContent = "Revoke & Continue";
+    usernameTokenConfirmProceedBtn.classList.remove("success");
+    usernameTokenConfirmProceedBtn.classList.add("danger");
+  }
+  if (usernameTokenConfirmAbortBtn) {
+    usernameTokenConfirmAbortBtn.textContent = "Go Back";
+  }
+}
+
+function closeUsernameTokenConfirmModal() {
+  if (!usernameTokenConfirmOverlay) return;
+  usernameTokenConfirmOverlay.style.display = "none";
+  setUsernameTokenConfirmMsg("");
+  resetUsernameTokenConfirmSteps();
+}
+
+function hideEditAgencyModalVisually() {
+  if (editAgencyOverlay) editAgencyOverlay.style.display = "none";
+}
+
+function showEditAgencyModalVisually() {
+  if (editAgencyOverlay) editAgencyOverlay.style.display = "flex";
+}
+
+function promptUsernameTokenChange(change) {
+  return new Promise((resolve) => {
+    if (!usernameTokenConfirmOverlay || !change) {
+      resolve(null);
+      return;
+    }
+    const placementLabel = (p) => (p === "prefix" ? "Prefix" : "Suffix");
+    const formatToken = (token, placement) =>
+      `${String(token || "").trim()} (${placementLabel(placement)})`;
+
+    if (usernameTokenConfirmAgency) {
+      usernameTokenConfirmAgency.textContent = String(
+        change.agency?.name || change.oldSuffix || "Agency"
+      ).trim();
+    }
+    if (usernameTokenConfirmFrom) {
+      usernameTokenConfirmFrom.textContent = formatToken(
+        change.oldSuffix,
+        change.oldPlacement
+      );
+    }
+    if (usernameTokenConfirmTo) {
+      usernameTokenConfirmTo.textContent = formatToken(
+        change.newSuffix,
+        change.newPlacement
+      );
+    }
+
+    const futureRadio = document.querySelector(
+      '#usernameTokenConfirmOverlay input[name="usernameTokenScope"][value="future"]'
+    );
+    if (futureRadio) futureRadio.checked = true;
+    setUsernameTokenConfirmMsg("");
+    resetUsernameTokenConfirmSteps();
+    // Edit modal stays under this confirm in the stack; hide it so only the prompt is visible.
+    hideEditAgencyModalVisually();
+    usernameTokenConfirmOverlay.style.display = "flex";
+
+    let revokeStepActive = false;
+
+    const cleanup = () => {
+      if (usernameTokenConfirmProceedBtn) {
+        usernameTokenConfirmProceedBtn.onclick = null;
+      }
+      if (usernameTokenConfirmCancelBtn) {
+        usernameTokenConfirmCancelBtn.onclick = null;
+      }
+      if (usernameTokenConfirmAbortBtn) {
+        usernameTokenConfirmAbortBtn.onclick = null;
+      }
+      closeUsernameTokenConfirmModal();
+    };
+
+    const cancelFully = () => {
+      cleanup();
+      showEditAgencyModalVisually();
+      resolve(null);
+    };
+
+    const backOrCancel = () => {
+      if (revokeStepActive) {
+        revokeStepActive = false;
+        resetUsernameTokenConfirmSteps();
+        return;
+      }
+      cancelFully();
+    };
+
+    if (usernameTokenConfirmCancelBtn) usernameTokenConfirmCancelBtn.onclick = cancelFully;
+    if (usernameTokenConfirmAbortBtn) usernameTokenConfirmAbortBtn.onclick = backOrCancel;
+    if (usernameTokenConfirmProceedBtn) {
+      usernameTokenConfirmProceedBtn.onclick = () => {
+        const selected = document.querySelector(
+          '#usernameTokenConfirmOverlay input[name="usernameTokenScope"]:checked'
+        );
+        const scope = selected ? String(selected.value || "") : "future";
+        if (scope === "existing" && !revokeStepActive) {
+          revokeStepActive = true;
+          showUsernameTokenRevokeStep();
+          return;
+        }
+        cleanup();
+        // Keep edit modal closed after final confirm; save continues in the background.
+        resolve(scope === "existing" ? "existing" : "future");
+      };
+    }
+  });
+}
+
+async function applyUsernameTokenRename(change, scope) {
+  const res = await fetch(
+    `/api/agencies/${encodeURIComponent(change.idx)}/rename-username-token`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        suffix: change.newSuffix,
+        usernameTokenPlacement: change.newPlacement,
+        scope,
+      }),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      typeof data.error === "string"
+        ? data.error
+        : data.error?.detail || data.error || "Username identifier update failed"
+    );
+  }
+
+  const id = String(change.idx);
+  const a = agencies.find((x) => String(x._id ?? x.id) === id);
+  if (a) {
+    a.suffix = String(data.newSuffix || change.newSuffix || "").trim().toLowerCase();
+    a.usernameTokenPlacement = normalizePlacementValue(
+      data.newPlacement || change.newPlacement
+    );
+  }
+  suffixSnapshotById[id] = String(data.newSuffix || change.newSuffix || "").trim().toLowerCase();
+  placementSnapshotById[id] = normalizePlacementValue(
+    data.newPlacement || change.newPlacement
+  );
+
+  const parts = [];
+  if (data.skipped) {
+    parts.push("Username identifier unchanged");
+  } else if (scope === "existing") {
+    parts.push(
+      `Username identifier updated for ${Number(data.usersRenamed) || 0} existing user(s)`
+    );
+    if (Number(data.emailsSent) > 0) {
+      parts.push(`${Number(data.emailsSent)} notification email(s) sent`);
+    }
+  } else {
+    parts.push("Username identifier updated for new users only");
+  }
+  return { ok: true, summary: parts.join("; "), data };
+}
+
 if (editAgencyForm) {
+  const editPlacementSelect = editAgencyForm.elements.usernameTokenPlacement;
+  if (editPlacementSelect) {
+    editPlacementSelect.addEventListener("change", syncEditUsernameIdentifierFormLabels);
+  }
+
   editAgencyForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     setEditMsg("");
@@ -2810,10 +3334,58 @@ if (editAgencyForm) {
       return;
     }
     applyEditFormToAgencies();
+
+    const tokenChange = getUsernameTokenChangeForEditingAgency();
+    let tokenSummary = "";
+    if (tokenChange) {
+      if (!tokenChange.newSuffix) {
+        setEditMsg("Username Agency Identifier is required.", false);
+        restoreAgenciesFromSnapshots();
+        fillEditAgencyForm(
+          agencies.find((x) => String(x._id ?? x.id) === String(editingAgencyId))
+        );
+        return;
+      }
+      const scope = await promptUsernameTokenChange(tokenChange);
+      if (!scope) {
+        restoreAgenciesFromSnapshots();
+        fillEditAgencyForm(
+          agencies.find((x) => String(x._id ?? x.id) === String(editingAgencyId))
+        );
+        return;
+      }
+      if (editAgencySaveBtn) editAgencySaveBtn.disabled = true;
+      setListMsg(
+        scope === "existing"
+          ? "Updating username identifier and existing users…"
+          : "Updating username identifier…",
+        "progress"
+      );
+      try {
+        const tokenResult = await applyUsernameTokenRename(tokenChange, scope);
+        tokenSummary = tokenResult.summary || "";
+      } catch (err) {
+        if (editAgencySaveBtn) editAgencySaveBtn.disabled = false;
+        restoreAgenciesFromSnapshots();
+        fillEditAgencyForm(
+          agencies.find((x) => String(x._id ?? x.id) === String(editingAgencyId))
+        );
+        showEditAgencyModalVisually();
+        setEditMsg(err?.message || "Username identifier update failed", false);
+        setListMsg(err?.message || "Username identifier update failed", false);
+        return;
+      }
+    }
+
     const result = await finishAgencyAttributesEditing();
-    if (!result || result.ok !== true) return;
+    if (!result || result.ok !== true) {
+      // Attribute save failed after token rename — reopen edit so the admin can see the error.
+      if (tokenSummary) showEditAgencyModalVisually();
+      return;
+    }
     closeEditAgencyModal();
-    setListMsg(result.summary, true);
+    const combined = [tokenSummary, result.summary].filter(Boolean).join(" ");
+    setListMsg(combined || result.summary, true);
   });
 }
 
@@ -3395,6 +3967,233 @@ input.readonly {
   justify-content: flex-end;
 }
 
+#usernameTokenConfirmOverlay .usernameTokenConfirmModal {
+  width: min(480px, 96vw);
+  max-height: none;
+  overflow: hidden;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenConfirmBody {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeCard {
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 85%, transparent);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeAgency {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 12px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeDiff {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 10px;
+  align-items: center;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeSide {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeLabel {
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeValue {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+  word-break: break-word;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeValue.is-new {
+  color: var(--ok-text);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenChangeArrow {
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  padding-top: 14px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenConfirmLead {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeList {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption {
+  display: block;
+  margin: 0;
+  cursor: pointer;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeCard {
+  display: grid;
+  grid-template-columns: 18px 1fr;
+  column-gap: 12px;
+  row-gap: 4px;
+  align-items: start;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeCard::before {
+  content: "";
+  grid-row: 1 / span 2;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--muted) 70%, transparent);
+  box-sizing: border-box;
+  background: transparent;
+  box-shadow: inset 0 0 0 0 var(--accent);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeTitle {
+  grid-column: 2;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeDesc {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption:hover .usernameTokenScopeCard {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption.is-danger:hover .usernameTokenScopeCard {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption input:checked + .usernameTokenScopeCard {
+  border-color: color-mix(in srgb, var(--accent) 70%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption input:checked + .usernameTokenScopeCard::before {
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 4px var(--accent);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption.is-danger input:checked + .usernameTokenScopeCard {
+  border-color: color-mix(in srgb, var(--danger) 75%, var(--line));
+  background: color-mix(in srgb, var(--danger) 12%, var(--panel));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption.is-danger input:checked + .usernameTokenScopeCard::before {
+  border-color: var(--danger);
+  box-shadow: inset 0 0 0 4px var(--danger);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption.is-danger input:checked + .usernameTokenScopeCard .usernameTokenScopeTitle {
+  color: var(--bad-text);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption input:focus-visible + .usernameTokenScopeCard {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenScopeOption.is-danger input:focus-visible + .usernameTokenScopeCard {
+  outline-color: var(--danger);
+}
+
+#usernameTokenConfirmOverlay .usernameTokenRevokeStep[hidden],
+#usernameTokenConfirmOverlay #usernameTokenConfirmStepScope[hidden] {
+  display: none !important;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenRevokeCard {
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenRevokeTitle {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--bad-text);
+  margin-bottom: 8px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenRevokeDesc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenConfirmActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+  margin-top: 2px;
+}
+
+#usernameTokenConfirmOverlay .usernameTokenConfirmActions .btn.danger {
+  min-width: 11rem;
+}
+
+#usernameTokenConfirmOverlay #usernameTokenConfirmMsg:empty {
+  display: none;
+}
+
+@media (max-width: 520px) {
+  #usernameTokenConfirmOverlay .usernameTokenChangeDiff {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  #usernameTokenConfirmOverlay .usernameTokenChangeArrow {
+    display: none;
+  }
+}
+
 #editAgencyOverlay {
   overflow: hidden;
   box-sizing: border-box;
@@ -3404,7 +4203,7 @@ input.readonly {
   display: flex;
   flex-direction: column;
   width: min(1200px, 100%);
-  max-height: 92vh;
+  max-height: min(92vh, 100dvh - 24px);
   overflow: hidden;
 }
 
@@ -3430,15 +4229,17 @@ input.readonly {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 
 #editAgencyOverlay .editAgencyForm {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 100%;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: visible;
 }
 
 #editAgencyOverlay .editAgencyTop {
@@ -3489,7 +4290,7 @@ input.readonly {
 
 #editAgencyOverlay .editAgencySplit {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 12rem;
   display: grid;
   grid-template-columns: 1fr;
   gap: 16px;
@@ -3615,9 +4416,7 @@ input.readonly {
   justify-content: flex-end;
   align-items: center;
   gap: 10px;
-  margin-top: 12px;
-  padding-top: 12px;
-  background: transparent;
+  margin-top: auto;
 }
 
 #editAgencyOverlay .editAgencyFooter .msg {
@@ -3639,6 +4438,45 @@ input.readonly {
 
 body.noScroll .main {
   overflow: hidden !important;
+}
+
+/* Short viewports (wide laptops, zoomed browsers): keep two-column layout, scroll the dialog. */
+@media (max-height: 900px) and (min-width: 991px) {
+  #editAgencyOverlay {
+    align-items: flex-start;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  #editAgencyOverlay .editAgencyModal {
+    flex: 0 0 auto;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    margin-block: auto;
+  }
+  #editAgencyOverlay .modalHeader {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+    background: var(--raised);
+  }
+  #editAgencyOverlay .modalBody,
+  #editAgencyOverlay .editAgencyForm,
+  #editAgencyOverlay .editAgencySplit,
+  #editAgencyOverlay .editAgencySplit.has-extra-groups,
+  #editAgencyOverlay .editAgencySplitPane {
+    flex: 0 0 auto;
+    min-height: auto;
+    overflow: visible;
+    height: auto;
+  }
+  #editAgencyOverlay .editAgencyListBox {
+    flex: 0 0 auto;
+    min-height: 8rem;
+    max-height: min(36dvh, 18rem);
+  }
 }
 
 @media (max-width: 990px) {
@@ -3731,14 +4569,7 @@ body.noScroll .main {
     justify-content: center;
   }
   #editAgencyOverlay .editAgencyFooter {
-    position: sticky;
-    bottom: 0;
-    z-index: 4;
-    background: var(--raised);
     margin-top: 12px;
-    padding-top: 12px;
-    padding-bottom: max(12px, env(safe-area-inset-bottom));
-    box-shadow: 0 -10px 16px var(--raised);
     flex-wrap: wrap;
   }
   #editAgencyOverlay .editAgencyFooter .btn {

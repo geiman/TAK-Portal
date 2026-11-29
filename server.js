@@ -1,6 +1,8 @@
 require("dotenv").config({ quiet: true });
 const express = require("express");
+const { guardedAxios } = require("./services/outboundUrl");
 const path = require("path");
+const { resolveInside } = require("./services/safePath");
 const fs = require("fs");
 const multer = require("multer");
 const settingsSvc = require("./services/settings.service");
@@ -41,6 +43,7 @@ const locatorForm = require("./services/locatorForm.service");
 const locatorCot = require("./services/locatorCot.service");
 const pluginsSvc = require("./services/plugins.service");
 const atakApkSvc = require("./services/atakApk.service");
+const takBeaconDownloadSvc = require("./services/takBeaconDownload.service");
 const { toSafeApiError } = require("./services/apiErrorPayload.service");
 const {
   USER_AGREEMENT_SESSION_COOKIE,
@@ -103,6 +106,8 @@ async function refreshAppUpdateLocals() {
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, "public")));
+// Rate limit every route below (static assets above are exempt).
+app.use(require("./services/rateLimit").createApiRateLimiter());
 app.use("/branding", express.static(path.join(__dirname, "data", "branding")));
 app.use(
   "/mutual-aid-logos",
@@ -385,6 +390,8 @@ function isPublicPortalBypass(req) {
   if (method === "GET" && /^\/request-access\/mou\/complete\/[a-f0-9]{32,64}\/pdf$/i.test(p)) {
     return true;
   }
+  // Hosted ATAK APK for mutual-aid packet QR (Caddy @public path /public/*)
+  if (method === "GET" && p === "/public/atak.apk") return true;
   return false;
 }
 
@@ -418,18 +425,25 @@ app.use((req, res, next) => {
     const isPortalAdmin = !!(user && (user.isGlobalAdmin || user.isAgencyAdmin));
     const isAgreementApiPath =
       normalizedPath === "/api/mou/user-agreement/accept" ||
-      normalizedPath === "/api/mou/user-agreement/decline";
+      normalizedPath === "/api/mou/user-agreement/decline" ||
+      // CloudTAK Locator bridge: fetch/accept agreement without a portal browser session cookie.
+      normalizedPath === "/api/locate/user-agreement" ||
+      normalizedPath === "/api/locate/user-agreement/accept";
     const isSetupMyDevicePath =
       normalizedPath === "/setup-my-device" ||
       normalizedPath.startsWith("/api/setup-my-device");
     const isAtakApkDownloadPath =
-      normalizedPath === "/api/atak/download";
+      normalizedPath === "/api/atak/download" ||
+      normalizedPath.startsWith("/api/custom-clients/file/");
+    const isTakBeaconDownloadPath =
+      normalizedPath === "/api/tak-beacon/download";
     const isAgreementExemptPath =
       normalizedPath === "/logout" ||
       isAgreementApiPath ||
       (isPortalAdmin && normalizedPath === "/dashboard") ||
       isSetupMyDevicePath ||
-      isAtakApkDownloadPath;
+      isAtakApkDownloadPath ||
+      isTakBeaconDownloadPath;
 
     if (
       !isAgreementTargetUser ||
@@ -561,8 +575,10 @@ function requireCloudtakMarketplaceEnabled(req, res, next) {
   if (getBool("CLOUDTAK_MARKETPLACE_ENABLED", false)) return next();
   const p = String(req.originalUrl || req.path || "").split("?")[0];
   if (
+    /\/api\/cloudtak-marketplace\/status\/?$/.test(p) ||
     /\/api\/cloudtak-marketplace\/ssh\/(test|detect|key)\/?$/.test(p) ||
-    /\/api\/cloudtak-marketplace\/notify\/test\/?$/.test(p)
+    /\/api\/cloudtak-marketplace\/notify\/test\/?$/.test(p) ||
+    /\/api\/cloudtak-marketplace\/api-connection(\/test)?\/?$/.test(p)
   ) {
     return next();
   }
@@ -656,23 +672,24 @@ app.get("/api/plugins/:id/download", (req, res) => {
     return res.status(500).json({ error: toSafeApiError(err) });
   }
 });
-// Hosted ATAK client APK for Setup My Device (same audience as plugin downloads).
-app.get("/api/atak/download", (req, res) => {
+function sendHostedAtakApk(req, res, { audit = true } = {}) {
   try {
     const filePath = atakApkSvc.getApkFilePath();
     if (!filePath) {
       return res.status(404).json({ error: "No ATAK APK has been uploaded." });
     }
     const filename = atakApkSvc.getOriginalName();
-    auditSvc.auditFromRequest(req, {
-      action: "ATAK_APK_DOWNLOADED",
-      targetType: "atak_apk",
-      targetId: "client",
-      details: {
-        filename,
-        summary: `Downloaded hosted ATAK APK ${filename}.`,
-      },
-    });
+    if (audit) {
+      auditSvc.auditFromRequest(req, {
+        action: "ATAK_APK_DOWNLOADED",
+        targetType: "atak_apk",
+        targetId: "client",
+        details: {
+          filename,
+          summary: `Downloaded hosted ATAK APK ${filename}.`,
+        },
+      });
+    }
     const safeDisposition = String(filename || "atak-client.apk").replace(
       /["\\\r\n]/g,
       "_"
@@ -685,6 +702,48 @@ app.get("/api/atak/download", (req, res) => {
     return res.sendFile(filePath);
   } catch (err) {
     return res.status(500).json({ error: toSafeApiError(err) });
+  }
+}
+
+// Uploaded file for a custom TAK client (Setup My Device card download).
+app.get("/api/custom-clients/file/:id", (req, res) => {
+  try {
+    const customSvc = require("./services/customTakClients.service");
+    const found = customSvc.getFileForDownload(req.params.id, settingsSvc.getSettings().CUSTOM_TAK_CLIENTS);
+    if (!found) return res.status(404).json({ error: "File not found." });
+    auditSvc.auditFromRequest(req, {
+      action: "CUSTOM_CLIENT_FILE_DOWNLOADED",
+      targetType: "custom_client_file",
+      targetId: String(req.params.id),
+      details: { filename: found.fileName, summary: `Downloaded custom client file ${found.fileName}.` },
+    });
+    const safe = String(found.fileName).replace(/["\\\r\n]/g, "_");
+    res.setHeader("Content-Disposition", `attachment; filename="${safe}"`);
+    res.setHeader("Content-Type", "application/octet-stream");
+    return res.sendFile(resolveInside(path.join(__dirname, "data", "custom-clients"), found.filePath));
+  } catch (err) {
+    return res.status(500).json({ error: toSafeApiError(err) });
+  }
+});
+
+// Hosted ATAK client APK for Setup My Device (same audience as plugin downloads).
+app.get("/api/atak/download", (req, res) => sendHostedAtakApk(req, res));
+
+// Public (Caddy @public `/public/*`) copy for mutual-aid packet QR / anonymous install.
+app.get(atakApkSvc.PUBLIC_DOWNLOAD_PATH, (req, res) =>
+  sendHostedAtakApk(req, res, { audit: false })
+);
+
+// Latest standalone TAK Beacon app APK from GitHub Releases (not the ATAK plugin).
+app.get(takBeaconDownloadSvc.DOWNLOAD_PATH, async (req, res) => {
+  try {
+    const apk = await takBeaconDownloadSvc.getLatestStandaloneApk();
+    return res.redirect(302, apk.downloadUrl);
+  } catch (err) {
+    const status = Number(err && err.statusCode) || 502;
+    return res.status(status >= 400 && status < 600 ? status : 502).json({
+      error: toSafeApiError(err),
+    });
   }
 });
 app.use("/api/audit-log", requirePermission("page.audit_log"), require("./routes/auditLog.routes"));
@@ -712,6 +771,16 @@ app.use(
   "/api/settings/atak-apk",
   requirePermission("page.settings"),
   require("./routes/atakApk.routes")
+);
+app.use(
+  "/api/settings/icon-sets",
+  requirePermission("page.settings"),
+  require("./routes/customIconsets.routes")
+);
+app.use(
+  "/api/settings/custom-clients",
+  requirePermission("page.settings"),
+  require("./routes/customClientFiles.routes")
 );
 app.use(
   "/api/settings/openaddresses",
@@ -987,9 +1056,23 @@ app.get("/users", requirePermission("page.users"), async (req, res) => {
     userRequestsSvc.countRequestsForUser(req.authentikUser);
   const enrollmentPkg = require("./services/enrollmentPackage.service");
 
+  // Home agency for create-form default (global / multi-agency admins).
+  let viewerAgencySuffix = "";
+  try {
+    const authUser = req.authentikUser || null;
+    const localUser = authUser
+      ? await usersSvc.getLocalUserForAuth(authUser).catch(() => null)
+      : null;
+    viewerAgencySuffix =
+      accessSvc.resolveAgencySuffixFromUser(localUser || authUser) || "";
+  } catch (_) {
+    viewerAgencySuffix = "";
+  }
+
   return res.render("users", {
     pendingUserRequestsCount,
     dataPackageAvailable: enrollmentPkg.isDataPackageAvailable(),
+    viewerAgencySuffix,
   });
 });
 app.get("/users/manage", requirePermission("page.users"), (req, res) => res.redirect(301, "/users"));
@@ -1074,7 +1157,11 @@ app.get("/mutual-aid", requirePermission("page.mutual_aid"), (req, res) => {
       err?.message || err
     );
   }
-  res.render("mutual-aid", { enrollmentFlyerHtml, flyerUserAgreement });
+  res.render("mutual-aid", {
+    enrollmentFlyerHtml,
+    flyerUserAgreement,
+    atakApk: atakApkSvc.getApkInfo(),
+  });
 }); //require Global Admin
 app.get("/integrations", requirePermission("page.integrations"), (req, res) =>
   res.render("integrations")
@@ -1113,9 +1200,11 @@ app.get("/locate", requirePermission("page.locate"), (req, res) =>
   })
 );
 
-app.get("/data-sync", requirePermission("page.data_sync"), (req, res) =>
-  res.render("data-sync")
-);
+app.get("/data-sync", requirePermission("page.data_sync"), (req, res) => {
+  const canSeeChannelPatch =
+    typeof res.locals.perm !== "function" || res.locals.perm("page.channel_patch");
+  return res.render("data-sync", { canSeeChannelPatch });
+});
 
 // Public share link for a locator (no auth)
 app.get("/locate/:slug", (req, res) => {
@@ -1158,7 +1247,12 @@ app.get(
   "/cloudtak-marketplace",
   requireGlobalAdminRole,
   requireCloudtakMarketplaceEnabled,
-  (req, res) => res.render("cloudtak-marketplace")
+  (req, res) => {
+    const emailCfg = emailSvc.getSmtpConfig();
+    return res.render("cloudtak-marketplace", {
+      emailConfigured: !!(emailSvc.isEmailEnabled() && emailCfg.host && emailCfg.from),
+    });
+  }
 );
 
 // Beta: Getting Started (global admins only, beta mode)
@@ -1374,6 +1468,9 @@ app.get("/setup-my-device", async (req, res) => {
     takClientConnectionPort,
     enrollQrBootstrap,
     sshConfigured: !!takSshSvc.isPrivilegedSshReady(),
+    customClients: require("./services/customTakClients.service").normalizeCustomClients(
+      settingsSvc.getSettings().CUSTOM_TAK_CLIENTS
+    ),
     atakApk: atakApkSvc.getApkInfo(),
     agreementSummary: mouSvc.getAgreementSummaryForUser(req.authentikUser, {
       acceptedForSession: hasAcceptedAgreementForSession(
@@ -1456,7 +1553,7 @@ app.post("/lookup", async (req, res) => {
       params.append("secret", hcaptchaSecretKey);
       params.append("response", token);
 
-      const verifyResp = await axios.post(
+      const verifyResp = await guardedAxios(axios).post(
         "https://hcaptcha.com/siteverify",
         params.toString(),
         { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
@@ -1670,7 +1767,7 @@ app.post("/request-access", async (req, res) => {
       params.append("secret", hcaptchaSecretKey);
       params.append("response", token);
 
-      const verifyResp = await axios.post("https://hcaptcha.com/siteverify", params.toString(), {
+      const verifyResp = await guardedAxios(axios).post("https://hcaptcha.com/siteverify", params.toString(), {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
       });
 
@@ -1685,6 +1782,7 @@ app.post("/request-access", async (req, res) => {
       email: body.email,
       badgeNumber: body.badgeNumber,
       radioCallsign: body.radioCallsign,
+      phone: body.phone,
       agencySuffix: body.agencySuffix,
       otherAgency: body.otherAgency,
       otherReason: body.otherReason,
@@ -1711,6 +1809,7 @@ app.post("/request-access", async (req, res) => {
         email: body.email,
         badgeNumber: body.badgeNumber,
         radioCallsign: body.radioCallsign,
+        phone: body.phone,
         agencySuffix: body.agencySuffix,
         otherAgency: body.otherAgency,
         otherReason: body.otherReason,
@@ -1910,6 +2009,7 @@ app.get("/settings", requirePermission("page.settings"), (req, res) => {
 
   const locateConfigSvc = require("./services/locateConfig.service");
   const takSshSvcForSettings = require("./services/takSsh.service");
+  const cloudtakMarketplaceSsh = require("./services/cloudtakMarketplace.ssh");
   const takSshMaintenanceVisible = locateConfigSvc.isSshConfigured().configured;
   const sshPrivilegedReady = takSshSvcForSettings.isPrivilegedSshReady(settings);
 
@@ -1926,6 +2026,7 @@ app.get("/settings", requirePermission("page.settings"), (req, res) => {
   caExists,
   takSshMaintenanceVisible,
   sshPrivilegedReady,
+  cloudtakMarketplaceHostStatus: cloudtakMarketplaceSsh.sshStatus(),
   defaultAgencyTypes: agencyTypesSvc.DEFAULT_AGENCY_TYPES,
   configurableAgencyTypes: agencyTypesSvc.getConfigurableAgencyTypes(settings),
   atakApk: atakApkSvc.getApkInfo(),
@@ -2060,8 +2161,29 @@ app.post(
         merged[key] = raw ? raw.toUpperCase() : "";
         return;
       }
+      if (key === "CUSTOM_TAK_CLIENTS") {
+        const customSvc = require("./services/customTakClients.service");
+        merged[key] = customSvc.serializeCustomClients(bodySettings[key]);
+        customSvc.pruneUnreferencedFiles(merged[key]);
+        return;
+      }
       if (key === "DEFAULT_MAP_SOURCE") {
         merged[key] = mapBasemapsConfig.normalizeBasemapId(bodySettings[key]);
+        return;
+      }
+      if (key === "TAK_SERVER_MODE") {
+        merged[key] = require("./services/takServerMode.service").normalizeMode(bodySettings[key]);
+        return;
+      }
+      if (key === "TAK_DOCKER_CONTAINER" || key === "TAK_ENROLL_HOST") {
+        const modeSvc = require("./services/takServerMode.service");
+        const raw = String(bodySettings[key] || "").trim();
+        const ok =
+          key === "TAK_DOCKER_CONTAINER"
+            ? modeSvc.isValidContainerName(raw)
+            : modeSvc.isValidEnrollHost(raw);
+        // Invalid values (spaces, schemes, shell characters) are dropped rather than stored.
+        merged[key] = ok ? raw : "";
         return;
       }
       if (key === "TAK_SSH_PRIVILEGE_CMD") {
@@ -2119,7 +2241,7 @@ app.post(
         if (templatesDirForCompare) {
           try {
             const defaultHtml = fs.readFileSync(
-              path.join(templatesDirForCompare, onlyTemplate),
+              resolveInside(templatesDirForCompare, onlyTemplate),
               "utf8"
             );
             if (normalizeHtml(value) === normalizeHtml(defaultHtml)) {
@@ -2483,6 +2605,11 @@ async function boot() {
     );
     refreshAppUpdateLocals();
     setInterval(refreshAppUpdateLocals, 60 * 1000).unref?.();
+    try {
+      require("./services/iconsetAutoImport.service").startWebWatcher();
+    } catch (e) {
+      console.log("⚠️ Custom icon set watcher failed", e?.message || e);
+    }
     try {
       applyLiveMapRuntime();
     } catch (e) {

@@ -175,21 +175,95 @@ async function runTests() {
   };
   assert.strictEqual(mapRender.markerUsesMapIcon(feedAir), true);
 
-  // COT_MAPPING_2525B override → milsym for the remapped type (like 2525C below)
-  const mapped2525bInput = {
+  // AIS / sea-surface: paint even when origin was previously "unknown"
+  const aisShip = await mapIcon.resolveIconAsync({
+    type: "a-n-S-X-M",
+    affiliation: "neutral",
+  });
+  assert.ok(aisShip, "AIS sea-surface CoT should resolve an icon");
+  assert.strictEqual(aisShip.source, "milsym", "AIS should use CloudTAK-style 2525D milsym");
+  assert.strictEqual(
+    aisShip.iconId,
+    "2525D:10043000001401000000",
+    "a-n-S-X-M should map to the same SIDC CloudTAK milicon uses"
+  );
+  assert.strictEqual(
+    mapRender.markerUsesMapIcon({
+      type: "a-n-S-X-M",
+      origin: "feed",
+      iconId: aisShip.iconId,
+      iconSource: aisShip.source,
+    }),
+    true,
+    "AIS sea markers must paint as map icons when origin is feed"
+  );
+  assert.strictEqual(
+    mapRender.markerUsesMapIcon({
+      type: "a-n-S-X-M",
+      origin: "unknown",
+      iconId: aisShip.iconId,
+      iconSource: aisShip.source,
+    }),
+    true,
+    "AIS sea type2525b/milsym must paint even if origin is unknown"
+  );
+  const aisSidc = await mapIcon.resolveIconAsync({
+    type: "10043000001401000000",
+    affiliation: "neutral",
+  });
+  assert.ok(aisSidc, "numeric milicon SIDC type should resolve");
+  assert.strictEqual(aisSidc.source, "milsym");
+  assert.strictEqual(aisSidc.iconId, "2525D:10043000001401000000");
+  assert.strictEqual(
+    mapRender.markerUsesMapIcon({
+      type: "10043000001401000000",
+      origin: "unknown",
+      iconId: aisSidc.iconId,
+      iconSource: "milsym",
+    }),
+    true,
+    "CloudTAK milicon SIDC markers must paint as map icons"
+  );
+  assert.strictEqual(
+    mapRender.isSeaOrSubsurfaceCotType("a-n-S-X-M"),
+    true,
+    "a-n-S-X-M is sea-surface"
+  );
+  assert.strictEqual(
+    mapRender.isSeaOrSubsurfaceCotType("10043000001401000000"),
+    true,
+    "numeric SIDC 30 is sea-surface"
+  );
+  const mapMeta = require("../services/mapMeta.service");
+  assert.strictEqual(
+    mapMeta.classifyMarkerOrigin({ type: "a-n-S-X-M" }),
+    "feed",
+    "neutral sea atom types classify as feed"
+  );
+  assert.strictEqual(
+    mapMeta.parseAffiliationFromType("10043000001401000000"),
+    "neutral",
+    "SIDC identity digit 4 is neutral"
+  );
+
+  // COT_MAPPING_2525B → milsym (same as 2525C); sync PNG path defers.
+  const mapped = mapIcon.resolveIcon({
     type: "a-f-G-E-V",
     affiliation: "friend",
     usericon: { iconsetpath: "COT_MAPPING_2525B/a/f/A/C/H" },
-  };
-  assert.strictEqual(
-    mapIcon.resolveIcon(mapped2525bInput),
-    null,
-    "COT_MAPPING_2525B should defer to milsym"
+  });
+  assert.strictEqual(mapped, null, "COT_MAPPING_2525B should defer to milsym");
+  const mapped2525bAsync = await mapIcon.resolveIconAsync({
+    type: "a-f-G-E-V",
+    affiliation: "friend",
+    usericon: { iconsetpath: "COT_MAPPING_2525B/a/f/A/C/H" },
+  });
+  assert.ok(mapped2525bAsync, "COT_MAPPING_2525B path should resolve via milsym");
+  assert.strictEqual(mapped2525bAsync.source, "milsym");
+  assert.ok(
+    /^2525D:100301/.test(mapped2525bAsync.iconId),
+    "should render as friendly air, got " + mapped2525bAsync.iconId
   );
-  const mapped = await mapIcon.resolveIconAsync(mapped2525bInput);
-  assert.ok(mapped, "COT_MAPPING_2525B path should resolve via milsym");
-  assert.strictEqual(mapped.source, "milsym");
-  assert.ok(/^2525D:100301/.test(mapped.iconId), "should render as friendly air, got " + mapped.iconId);
 
   // COT_MAPPING_2525C → milsym filled symbols
   const mapped2525cSync = mapIcon.resolveIcon({
@@ -393,6 +467,37 @@ async function runTests() {
     "mission drop pins should render with the filled unknown-ground milsym"
   );
 
+  // RadioTAK APRS / bare neutral ground — FEMA Icons stamps type2525b="a-n-G" on every
+  // icon, so without prefer-milsym the alphabetical pick is Animal Issue.png (dog diamond).
+  const neutralGroundSync = mapIcon.resolveIcon({ type: "a-n-G", affiliation: "neutral" });
+  assert.strictEqual(
+    neutralGroundSync,
+    null,
+    "a-n-G should skip FEMA placeholder PNGs and use filled milsym"
+  );
+  assert.strictEqual(mapIconResolve.prefersMilSymCotType("a-n-G"), true);
+  const neutralGround = await mapIcon.resolveIconAsync({
+    type: "a-n-G",
+    affiliation: "neutral",
+  });
+  assert.ok(neutralGround, "neutral ground / RadioTAK APRS should resolve via milsym");
+  assert.strictEqual(neutralGround.source, "milsym");
+  assert.ok(/^2525D:/i.test(neutralGround.iconId), "a-n-G milsym id, got " + neutralGround.iconId);
+  assert.ok(
+    !/Animal Issue/i.test(neutralGround.iconId || ""),
+    "a-n-G must not paint FEMA Animal Issue dog diamond"
+  );
+  assert.strictEqual(
+    mapRender.markerUsesMapIcon({
+      type: "a-n-G",
+      origin: "feed",
+      iconId: neutralGround.iconId,
+      iconSource: neutralGround.source,
+    }),
+    true,
+    "RadioTAK APRS a-n-G markers should render with filled neutral-ground milsym"
+  );
+
   const sensorLocIcon = mapIcon.resolveIcon({ type: "b-m-p-s-p-loc", affiliation: "other" });
   assert.ok(sensorLocIcon, "sensor location type should resolve");
   assert.strictEqual(sensorLocIcon.source, "type-override");
@@ -404,6 +509,57 @@ async function runTests() {
     mapIcon.getIconFilePath(sensorLocIcon.iconId),
     "sensor location camera icon file must exist"
   );
+
+  const DEFAULT_UID = mapIcon.DEFAULT_ICONSET_UID;
+  assert.strictEqual(
+    mapIconResolve.isIconsetUidToken(DEFAULT_UID),
+    true,
+    "ATAK Default iconset uid (13-hex tail)"
+  );
+  const defaultStarPath = `${DEFAULT_UID}/Hiking/star.png`;
+  assert.ok(
+    mapIconResolve.parseIconsetPath(defaultStarPath),
+    "Default iconset star path must parse"
+  );
+  const aprsStar = mapIcon.resolveExplicitIcon({
+    type: "a-n-G",
+    affiliation: "neutral",
+    usericon: { iconsetpath: defaultStarPath },
+  });
+  assert.ok(aprsStar && aprsStar.source === "path", "Default iconset usericon resolves synchronously");
+  assert.ok(/Hiking\/star\.png$/i.test(aprsStar.iconId));
+  assert.ok(mapIcon.getIconFilePath(aprsStar.iconId), "Default/Hiking/star.png must exist on disk");
+  const meshStar = mapIcon.resolveExplicitIcon({
+    type: "a-f-G-U-U-S-R",
+    affiliation: "friend",
+    usericon: { iconsetpath: defaultStarPath },
+  });
+  assert.strictEqual(
+    meshStar && meshStar.source,
+    "path",
+    "usericon must beat type2525b for a-f-G-U-U-S-R"
+  );
+  assert.strictEqual(
+    mapIconRender.iconSkipsRecolor(
+      { iconSource: "path", teamColor: "#0062ff", origin: "feed", type: "a-n-G" },
+      aprsStar.iconId
+    ),
+    false,
+    "path icon with team color should be tinted"
+  );
+
+  const spotExplicit = mapIcon.resolveExplicitIcon({
+    type: "b-m-p-s-m",
+    affiliation: "neutral",
+    usericon: { iconsetpath: "COT_MAPPING_SPOTMAP/b-m-p-s-m/-16776213" },
+  });
+  assert.strictEqual(spotExplicit, null, "colored spot map must not resolve to a PNG icon");
+  const spotAsync = await mapIcon.resolveIconAsync({
+    type: "b-m-p-s-m",
+    affiliation: "neutral",
+    usericon: { iconsetpath: "COT_MAPPING_SPOTMAP/b-m-p-s-m/-16776213" },
+  });
+  assert.strictEqual(spotAsync, null, "spot map async path must stay un-iconed");
 
   console.log("mapIcon.test.js: all assertions passed");
 }

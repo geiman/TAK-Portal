@@ -5,9 +5,9 @@
       "id": "quick-point-dropper",
       "name": "Quick Point Dropper",
       "description": "Drop and edit map points from icon packs, with shared Favorites.",
-      "repo": "https://github.com/AdventureSeeker423/cloudtak-plugin-quick-point-dropper.git",
+      "repo": "https://github.com/ValleyTacticalSolutions/cloudtak-plugin-quick-point-dropper.git",
       "added": "2026-09-20",
-      "maintainer": "AdventureSeeker423",
+      "maintainer": "ValleyTacticalSolutions",
       "web": { "source": "plugin", "dest": "quick-point-dropper" },
       "routes": { "source": "server" },
       "exclude": ["**/*.md"],
@@ -23,6 +23,8 @@
       "repo": "https://github.com/snstac/CloudTAK-Plugin-HelloWorld.git",
       "added": "2026-09-20",
       "maintainer": "snstac",
+      "hidden": true,
+      "notes": "Temporarily hidden: upstream GitHub repo is gone (404), so clone fails with a credential prompt.",
       "web": { "dest": "helloworld" },
       "detect": [
         "api/web/plugins/helloworld/index.ts",
@@ -36,6 +38,8 @@
       "repo": "https://github.com/snstac/CloudTAK-Plugin-uDash.git",
       "added": "2026-09-20",
       "maintainer": "snstac",
+      "hidden": true,
+      "notes": "Temporarily hidden: upstream GitHub repo is gone (404), so clone fails with a credential prompt.",
       "web": { "dest": "udash" },
       "sidecars": [{ "dir": "server", "port": 3080 }],
       "additionalActions": [
@@ -69,13 +73,13 @@
       "additionalActions": [
         {
           "title": "Route /print-api through Caddy",
-          "text": "The print Docker service is started by Marketplace. Browsers still need Caddy (or equivalent) to reach /print-api. Deploy To Caddy also joins the Caddy container to CloudTAK's Docker network (detected at runtime) so reverse_proxy cloudtak-print works.",
+          "text": "The print Docker service is started by Marketplace. Browsers still need Caddy (or equivalent) to reach /print-api. Deploy To Caddy joins a Docker Caddy container to CloudTAK's network so reverse_proxy cloudtak-print works; for host/systemd Caddy it publishes 127.0.0.1:5010 and points the snippet at loopback instead. An existing (cloudtak_print) block is left alone.",
           "instructions": [
             "Marketplace starts the print Docker service. Do not paste the compose block by hand.",
-            "Use Deploy To Caddy when available — it pastes the snippet, reloads Caddy, and connects Caddy to whichever Docker network CloudTAK is already on (no hardcoded network name).",
-            "Or paste the snippet below at the TOP LEVEL of your Caddyfile, outside every site block.",
+            "Use Deploy To Caddy when available — it pastes the snippet, reloads Caddy, and (for Docker Caddy) connects Caddy to whichever Docker network CloudTAK is already on. For host/systemd Caddy it uses reverse_proxy 127.0.0.1:5010.",
+            "Or paste the snippet below at the TOP LEVEL of your Caddyfile, outside every site block. On host Caddy, change cloudtak-print:5010 to 127.0.0.1:5010.",
             "Inside the site block that already has reverse_proxy cloudtak-api:5000, add: import cloudtak_print",
-            "Reload Caddy: docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile",
+            "Reload Caddy: docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile (or systemctl reload caddy on the host).",
             "Check both https://YOURHOST/print-api/health and https://YOURHOST/print-api. The second must return application/json, not HTML."
           ],
           "snippet": "(cloudtak_print) {\n\t@cloudtak_print path /print-api /print-api/*\n\thandle @cloudtak_print {\n\t\treverse_proxy cloudtak-print:5010\n\t}\n}"
@@ -141,6 +145,7 @@
       "name": "Incident Manager",
       "description": "Create and track incidents in CloudTAK.",
       "repo": "https://github.com/clptak/cloudtak-plugin-incident-manager.git",
+      "ref": "main",
       "added": "2026-09-20",
       "maintainer": "clptak",
       "web": { "dest": "incident-manager" },
@@ -167,10 +172,12 @@
       "id": "livewx",
       "name": "LiveWX Radar",
       "description": "Live NEXRAD overlay, Blitzortung lightning data, and nationwide NWS watches/warnings.",
-      "repo": "https://github.com/AdventureSeeker423/cloudtak-plugin-livewx.git",
+      "repo": "https://github.com/ValleyTacticalSolutions/cloudtak-plugin-livewx.git",
       "added": "2026-09-21",
-      "maintainer": "AdventureSeeker423",
+      "maintainer": "ValleyTacticalSolutions",
       "web": { "dest": "livewx-radar" },
+      "bundle": { "minVersion": "4.0.0" },
+      "proxy": { "origins": ["https://api.weather.gov","https://api.open-meteo.com","https://mesonet.agron.iastate.edu","https://mapservices.weather.noaa.gov","https://opengeo.ncep.noaa.gov","https://geo.weather.gc.ca","https://api.rainviewer.com","https://tilecache.rainviewer.com","https://nowcoast.noaa.gov","https://nomads.ncep.noaa.gov","https://maps.water.noaa.gov","https://api.water.noaa.gov","https://www.ndbc.noaa.gov","https://api.tidesandcurrents.noaa.gov","https://www.nhc.noaa.gov","https://api.avalanche.org","https://wcc.sc.egov.usda.gov","https://services.arcgis.com","https://services3.arcgis.com","https://geocoding.geo.census.gov","https://fsapps.nwcg.gov","https://www.nfmdb.org","https://data.cocorahs.org","https://waterservices.usgs.gov","https://waterdata.usgs.gov","https://earthquake.usgs.gov","https://services.dat.noaa.gov","https://gacc.nifc.gov","https://radar.weather.gov","https://aviationweather.gov"] },
       "detect": [
         "api/web/plugins/livewx-radar/index.ts",
         "app/plugins/livewx-radar/index.ts"
@@ -200,10 +207,10 @@
     {
       "id": "rubber-sheet",
       "name": "Rubber Sheet",
-      "description": "Stretch an image or PDF over the map (ATAK-style rubber sheet), edit pixels, and export KMZ, GeoTIFF, or GeoPDF. Requires CloudTAK 13.102+.",
-      "repo": "https://github.com/AdventureSeeker423/cloudtak-plugin-rubbersheet.git",
+      "description": "Stretch an image or PDF over the map (ATAK-style rubber sheet), edit pixels, and export KMZ, GeoTIFF, or GeoPDF.",
+      "repo": "https://github.com/ValleyTacticalSolutions/cloudtak-plugin-rubbersheet.git",
       "added": "2026-10-09",
-      "maintainer": "AdventureSeeker423",
+      "maintainer": "ValleyTacticalSolutions",
       "web": { "dest": "rubber-sheet" },
       "exclude": ["test", "**/*.md"],
       "detectAliases": ["rubbersheet", "cloudtak-plugin-rubber-sheet", "cloudtak-plugin-rubbersheet"],
@@ -215,10 +222,10 @@
     {
       "id": "sidebar-configurator",
       "name": "Sidebar Configurator",
-      "description": "Let system admins set Soft or Forced default main-menu layouts for standard users and admins. Requires CloudTAK 13.102+.",
-      "repo": "https://github.com/AdventureSeeker423/cloudtak-plugin-sidebar-configurator.git",
+      "description": "System admins set default main-menu order and visibility for users.",
+      "repo": "https://github.com/ValleyTacticalSolutions/cloudtak-plugin-sidebar-configurator.git",
       "added": "2026-10-19",
-      "maintainer": "AdventureSeeker423",
+      "maintainer": "ValleyTacticalSolutions",
       "web": { "dest": "sidebar-configurator" },
       "routes": { "source": "server" },
       "exclude": ["**/*.md"],
@@ -226,6 +233,149 @@
       "detect": [
         "api/web/plugins/sidebar-configurator/index.ts",
         "app/plugins/sidebar-configurator/index.ts"
+      ]
+    },
+    {
+      "id": "skydio",
+      "name": "Skydio",
+      "description": "Skydio Cloud integration: flight telemetry, missions from map objects, alerts, and DataSync log entries.",
+      "repo": "https://github.com/clptak/cloudtak-plugin-skydio.git",
+      "added": "2026-10-26",
+      "maintainer": "clptak",
+      "web": { "dest": "skydio" },
+      "exclude": ["docs", "stubs", "**/*.md"],
+      "sidecars": [{ "dir": "relay-server", "port": 8081 }],
+      "additionalActions": [
+        {
+          "title": "Route /skydio-relay through Caddy",
+          "text": "Marketplace starts the telemetry relay sidecar (default port 8081). Browsers still need Caddy (or equivalent) to reach /skydio-relay so large-flight telemetry can bypass the Plugin Proxy ~1MB limit.",
+          "instructions": [
+            "Marketplace starts relay-server/ in Docker as cloudtak-plugin-skydio-sidecar. You do not need to run npm start yourself.",
+            "Use Deploy To Caddy when available — it pastes the snippet, reloads Caddy, and (for Docker Caddy) connects Caddy to CloudTAK's network. For host/systemd Caddy it uses reverse_proxy 127.0.0.1:8081.",
+            "In the Skydio plugin Settings, set Skydio Telemetry Relay URL to https://YOURHOST/skydio-relay/skydio (same origin as CloudTAK).",
+            "Also enable CloudTAK Admin → Plugin Proxy and whitelist https://api.skydio.com plus any Authentik/webhook hosts you configure in Settings."
+          ],
+          "snippet": "handle_path /skydio-relay* {\n\treverse_proxy cloudtak-plugin-skydio-sidecar:8081\n}"
+        },
+        {
+          "title": "Optional: real-time alerts via webhook SSE",
+          "text": "SSE alerts need an external webhook server and Authentik OAuth (not started by Marketplace). Without them the plugin can poll Skydio with the API key only.",
+          "instructions": [
+            "Deploy a webhook server that accepts Skydio POSTs and exposes GET /events/skydio with CORS for your CloudTAK origin.",
+            "In Settings → Webhook SSE, enter Authentik client ID/secret, token URL, SSE URL, and webhook URL; register that webhook with Skydio."
+          ]
+        }
+      ],
+      "detect": [
+        "api/web/plugins/skydio/index.ts",
+        "app/plugins/skydio/index.ts"
+      ]
+    },
+    {
+      "id": "search-containment",
+      "name": "Search Containment",
+      "description": "Find trail-network containment points on a search boundary (ATAK Chokepoint-style).",
+      "repo": "https://github.com/clptak/cloudtak-plugin-search-containment.git",
+      "added": "2026-10-26",
+      "maintainer": "clptak",
+      "web": { "dest": "search-containment" },
+      "exclude": ["docs", "**/*.md"],
+      "detect": [
+        "api/web/plugins/search-containment/index.ts",
+        "app/plugins/search-containment/index.ts"
+      ]
+    },
+    {
+      "id": "measure",
+      "name": "Measure",
+      "description": "Measure distances and bearings along a line, with optional terrain profile, without creating a CoT.",
+      "repo": "https://github.com/clptak/cloudtak-plugin-measure.git",
+      "added": "2026-10-26",
+      "maintainer": "clptak",
+      "web": { "dest": "measure" },
+      "exclude": ["docs", "test", "scripts", "**/*.md"],
+      "detect": [
+        "api/web/plugins/measure/index.ts",
+        "app/plugins/measure/index.ts"
+      ]
+    },
+    {
+      "id": "wmd-plotter",
+      "name": "WMD Plotter Hazard Model",
+      "description": "Compute CBRN hazard plumes in the browser and post the zones to the active Data Sync mission.",
+      "repo": "https://github.com/dwhit6605-bit/cloudtak_wmdplotter_plugin.git",
+      "added": "2026-11-13",
+      "maintainer": "dwhit6605-bit",
+      "hidden": true,
+      "notes": "Temporarily hidden: the plugin's models/*.js are UMD files that never set the WMDModels global under CloudTAK's Vite build, so it shows 'WMD models failed to load'. Existing installs are left in place.",
+      "web": { "dest": "wmd-plotter" },
+      "exclude": ["**/*.md", "**/*.test.mjs"],
+      "detect": [
+        "api/web/plugins/wmd-plotter/index.ts",
+        "app/plugins/wmd-plotter/index.ts"
+      ]
+    },
+    {
+      "id": "crosstak",
+      "name": "CrossTAK",
+      "description": "See other agencies' TAK Servers on your CloudTAK map, with your own account on each: live picture, your position, send to people/teams/feeds, Data Sync.",
+      "repo": "https://github.com/takwerx/cloudtak-crosstak-plugin.git",
+      "added": "2026-11-19",
+      "maintainer": "takwerx",
+      "web": { "source": "plugin", "dest": "crosstak" },
+      "routes": { "source": "server" },
+      "exclude": ["**/*.md"],
+      "detect": [
+        "api/web/plugins/crosstak/index.ts",
+        "app/plugins/crosstak/index.ts"
+      ]
+    },
+    {
+      "id": "cam-depot",
+      "name": "Cam Depot",
+      "description": "Public traffic cameras on the CloudTAK map from the TAKWERX Cam Depot catalog: search, favorites, live video, and refreshing stills.",
+      "repo": "https://github.com/dfndr13/cloudtak-plugin-cam-depot.git",
+      "added": "2026-11-20",
+      "maintainer": "dfndr13",
+      "web": { "source": "plugin", "dest": "cam-depot" },
+      "routes": { "source": "server" },
+      "exclude": ["**/*.md"],
+      "detectAliases": ["cloudtak-plugin-cam-depot"],
+      "detect": [
+        "api/web/plugins/cam-depot/index.ts",
+        "app/plugins/cam-depot/index.ts"
+      ]
+    },
+    {
+      "id": "terrain-data-downloader",
+      "name": "Terrain Data Downloader",
+      "description": "Download US state terrain (elevation) and customizable OSM snapping data into CloudTAK. Admin only.",
+      "repo": "https://github.com/ValleyTacticalSolutions/cloudtak-plugin-terrain-data-downloader.git",
+      "ref": "main",
+      "added": "2026-11-20",
+      "maintainer": "ValleyTacticalSolutions",
+      "web": { "source": "plugin", "dest": "terrain-data-downloader" },
+      "routes": { "source": "server" },
+      "exclude": ["test"],
+      "detect": [
+        "api/web/plugins/terrain-data-downloader/index.ts",
+        "app/plugins/terrain-data-downloader/index.ts"
+      ]
+    },
+    {
+      "id": "air-aware",
+      "name": "Air Aware",
+      "description": "TFRs, NOTAMs, airspace, UAS ceilings, UAS no-fly zones, obstacles, METARs and a UAS flight planner.",
+      "repo": "https://github.com/ValleyTacticalSolutions/cloudtak-plugin-air-aware.git",
+      "ref": "main",
+      "added": "2026-11-20",
+      "maintainer": "ValleyTacticalSolutions",
+      "web": { "source": "plugin", "dest": "air-aware" },
+      "routes": { "source": "server" },
+      "exclude": ["test", "docs", "**/*.md"],
+      "detect": [
+        "api/web/plugins/air-aware/index.ts",
+        "app/plugins/air-aware/index.ts"
       ]
     }
   ]

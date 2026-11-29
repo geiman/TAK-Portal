@@ -12,8 +12,13 @@
         grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 14px;
       }
+      .smsConsentNotice { display: block; font-size: 0.85em; font-weight: normal; overflow-wrap: anywhere; }
+      .requestAccessContactRow.hasPhone {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+      }
       @media (max-width: 990px) {
-        .requestAccessContactRow {
+        .requestAccessContactRow,
+        .requestAccessContactRow.hasPhone {
           grid-template-columns: 1fr;
         }
       }
@@ -97,6 +102,12 @@
       typeof portalTitle !== "undefined" && portalTitle ? portalTitle : "TAK Portal";
     const usernamePrefixLabel = String((settings && settings.USERNAME_PREFIX_LABEL) || "").trim() || "Badge Number / Username";
     const requireAllDetailsForNewAgency = !!requireAllAgencyDetails;
+    const userPhoneFieldEnabled =
+      String((settings && settings.USER_PHONE_NUMBER_FIELD_ENABLED) || "").toLowerCase() === "true";
+    const smsConsentOn =
+      userPhoneFieldEnabled &&
+      String((settings && settings.SMS_CONSENT_ENABLED) || "").toLowerCase() === "true" &&
+      !!String((settings && settings.SMS_CONSENT_TEXT) || "").trim();
   %>
   <h1>Request <%= brandedPortalTitle %> Access</h1>
 
@@ -125,7 +136,7 @@
         <input name="lastName" placeholder="Doe" required value="<%= (form && form.lastName) ? form.lastName : '' %>" />
       </label>
 
-      <div class="requestAccessContactRow">
+      <div class="requestAccessContactRow<%= userPhoneFieldEnabled ? ' hasPhone' : '' %>">
         <label>Email Address
           <input name="email" type="email" placeholder="example@agency.gov" required value="<%= (form && form.email) ? form.email : '' %>" />
         </label>
@@ -135,8 +146,8 @@
             name="badgeNumber"
             required
             placeholder="Enter <%= usernamePrefixLabel %>"
-            pattern="[A-Za-z0-9._-]+"
-            title="Use letters, numbers, periods, dashes, and underscores only."
+            pattern="[A-Za-z0-9._\-]+"
+            title="Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens."
             value="<%= (form && form.badgeNumber) ? form.badgeNumber : '' %>"
             autocorrect="off"
             autocapitalize="off"
@@ -154,7 +165,37 @@
             value="<%= (form && form.radioCallsign) ? form.radioCallsign : '' %>"
           />
         </label>
+
+        <% if (userPhoneFieldEnabled) { %>
+        <label>Phone Number (optional)
+          <input
+            name="phone"
+            type="tel"
+            placeholder="ex. 555-555-0123"
+            autocomplete="off"
+            maxlength="40"
+            value="<%= (form && form.phone) ? form.phone : '' %>"
+          />
+        </label>
+        <% } %>
       </div>
+      <% if (smsConsentOn) { %>
+      <div class="smsConsentNotice" data-sms-consent-intro style="grid-column: 1 / -1;">By checking the box below, you agree to the following SMS terms and conditions.</div>
+      <label class="smsConsentNotice" data-sms-consent-notice style="grid-column: 1 / -1;">
+        <input type="checkbox" name="smsConsent" value="1" id="smsConsentBox" <%= (form && form.smsConsent) ? 'checked' : '' %> style="width:auto;margin-right:8px;" />
+        <%= String(settings.SMS_CONSENT_TEXT).trim() %>
+      </label>
+      <script>
+        (function () {
+          var phone = document.querySelector('input[name="phone"]');
+          var box = document.getElementById("smsConsentBox");
+          if (!phone || !box) return;
+          function sync() { box.required = phone.value.trim() !== ""; }
+          phone.addEventListener("input", sync);
+          sync();
+        })();
+      </script>
+      <% } %>
 
       <label style="grid-column: 1 / -1;">Agency
         <select name="agencySuffix" id="agencySelect" required>
@@ -225,6 +266,7 @@
     </form>
   </div>
 </main>
+<%- include("partials/site-footer") %>
 
 <script>
 (function(){
@@ -284,6 +326,67 @@
   if (placementSelect) placementSelect.addEventListener('change', syncPlacementLabel);
   syncPlacementLabel();
   update();
+
+  const form = document.querySelector('form[action="/request-access"]');
+  if (form) {
+    form.addEventListener('submit', function (e) {
+      const badgeInput = form.querySelector('input[name="badgeNumber"]');
+      const badge = String(badgeInput && badgeInput.value || '').trim();
+      if (!badge || !/^[A-Za-z0-9._-]+$/.test(badge)) {
+        e.preventDefault();
+        if (badgeInput) badgeInput.setCustomValidity(
+          "Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens."
+        );
+        if (badgeInput) badgeInput.reportValidity();
+        return false;
+      }
+      if (badgeInput) badgeInput.setCustomValidity('');
+
+      const isOther = sel && sel.value === '__other__';
+      const suffixInput = form.querySelector('input[name="suffix"]');
+      if (isOther && suffixInput && String(suffixInput.value || '').trim()) {
+        const sfx = String(suffixInput.value || '').trim().toLowerCase();
+        if (!/^[a-z0-9._-]+$/.test(sfx)) {
+          e.preventDefault();
+          suffixInput.setCustomValidity(
+            'Username Agency Identifier can only contain letters, numbers, dots, underscores and hyphens'
+          );
+          suffixInput.reportValidity();
+          return false;
+        }
+        suffixInput.setCustomValidity('');
+        const badgeNorm = badge.toLowerCase().replace(/\s+/g, '');
+        const isPrefix =
+          String(placementSelect && placementSelect.value || 'suffix').toLowerCase() === 'prefix';
+        const preview = isPrefix ? sfx + badgeNorm : badgeNorm + sfx;
+        if (preview.length < 4) {
+          e.preventDefault();
+          if (badgeInput) {
+            badgeInput.setCustomValidity(
+              "Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens."
+            );
+            badgeInput.reportValidity();
+          }
+          return false;
+        }
+      } else if (!isOther && sel && sel.value) {
+        // Agency option value is the suffix; badge+token length is placement-independent.
+        const sfx = String(sel.value || '').trim().toLowerCase();
+        const badgeNorm = badge.toLowerCase().replace(/\s+/g, '');
+        const preview = badgeNorm + sfx;
+        if (sfx && preview.length < 4) {
+          e.preventDefault();
+          if (badgeInput) {
+            badgeInput.setCustomValidity(
+              "Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens."
+            );
+            badgeInput.reportValidity();
+          }
+          return false;
+        }
+      }
+    });
+  }
 })();
 </script>
 

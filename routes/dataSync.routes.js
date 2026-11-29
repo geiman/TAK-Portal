@@ -1,6 +1,6 @@
 /**
  * Data Sync / Marti mission manager — proxies to TAK Server using portal mTLS credentials.
- * Global admins: all single-group missions. Agency admins: agency-specific groups only.
+ * Global admins: all missions. Agency admins: agency-specific groups only.
  */
 
 const express = require("express");
@@ -10,6 +10,7 @@ const { getBool } = require("../services/env");
 const dataSyncSvc = require("../services/dataSync.service");
 const dataSyncAccess = require("../services/dataSyncAccess.service");
 const dataPackagesSvc = require("../services/dataPackages.service");
+const channelPatchDataSync = require("../services/channelPatchDataSync.service");
 const auditSvc = require("../services/auditLog.service");
 
 const router = express.Router();
@@ -95,6 +96,18 @@ async function missionExists(missionName) {
     const status = err?.response?.status;
     if (status === 404) return false;
     return false;
+  }
+}
+
+/** Fail-closed existence probe for write gates (non-404 errors propagate). */
+async function missionExistsStrict(missionName) {
+  try {
+    await dataSyncSvc.getMission(missionName);
+    return true;
+  } catch (err) {
+    const status = err?.response?.status;
+    if (status === 404) return false;
+    throw err;
   }
 }
 
@@ -194,8 +207,11 @@ function sendAccessError(res, err) {
   if (code === "FORBIDDEN" || code === "MISSION_ACCESS_DENIED") {
     return res.status(403).json({ error: "Forbidden" });
   }
-  if (code === "MULTIPLE_GROUPS") {
-    return res.status(400).json({ error: err.message });
+  if (code === "MISSION_EXISTS") {
+    return res.status(409).json({
+      error: err.message || "A mission with this name already exists.",
+      code: "MISSION_EXISTS",
+    });
   }
   return null;
 }
@@ -210,7 +226,6 @@ async function prepareMissionWrite(req, res) {
   const authUser = req.authentikUser || null;
   const allowedKeySet = await dataSyncAccess.getAllowedCanonicalKeySet(authUser);
   try {
-    if (req.method === "PUT") dataSyncAccess.assertSingleGroupBody(req.body);
     dataSyncAccess.assertGroupAllowed(req.body, allowedKeySet);
   } catch (err) {
     const handled = sendAccessError(res, err);
@@ -223,8 +238,18 @@ async function prepareMissionWrite(req, res) {
 router.get("/groups", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
-    const data = await dataSyncSvc.listGroupsAll();
-    const resolved = await dataSyncAccess.resolveGroupsForUser(authUser, data);
+    // Authentik is the source of truth for Data Sync group labels.
+    // TAK /api/groups/all is optional diagnostics only (debug=1) and must not
+    // override Authentik spelling after agency renames / LDAP lag.
+    let takPayload = [];
+    if (String(req.query.debug || "") === "1") {
+      try {
+        takPayload = await dataSyncSvc.listGroupsAll();
+      } catch (_) {
+        takPayload = [];
+      }
+    }
+    const resolved = await dataSyncAccess.resolveGroupsForUser(authUser, takPayload);
     if (String(req.query.debug || "") === "1") {
       return res.json({ data: resolved.groups, _debug: resolved.debug });
     }
@@ -236,6 +261,18 @@ router.get("/groups", async (req, res) => {
 
 router.get("/missions", async (req, res) => {
   try {
+    // Seed rename aliases from audit so Channels labels resolve after group renames,
+    // then rewrite any Marti missions still holding historical CNs (background).
+    try {
+      const groupRenameAlias = require("../services/groupRenameAlias.store");
+      await groupRenameAlias.backfillFromAudit();
+    } catch (_) {}
+    try {
+      require("../services/groupRenamePropagate.service")
+        .maybeRepairStaleMissionGroups()
+        .catch(() => {});
+    } catch (_) {}
+
     const authUser = req.authentikUser || null;
     const allowedKeySet = await dataSyncAccess.getAllowedCanonicalKeySet(authUser);
     const data = await dataSyncSvc.listMissions(req.query);
@@ -247,7 +284,9 @@ router.get("/missions", async (req, res) => {
         : Array.isArray(filtered)
           ? filtered
           : [];
-      const enriched = dataSyncAccess.enrichMissionListAssignmentMeta(list);
+      const enriched = channelPatchDataSync.annotateMissionsWithPatchPeers(
+        dataSyncAccess.enrichMissionListAssignmentMeta(list)
+      );
       return res.json({
         ...filtered,
         data: enriched,
@@ -258,7 +297,8 @@ router.get("/missions", async (req, res) => {
         },
       });
     }
-    return res.json(dataSyncAccess.enrichMissionsPayloadAssignmentMeta(filtered));
+    const enriched = dataSyncAccess.enrichMissionsPayloadAssignmentMeta(filtered);
+    return res.json(channelPatchDataSync.annotateMissionsPayloadWithPatchPeers(enriched));
   } catch (err) {
     return handleRouteError(res, err);
   }
@@ -389,7 +429,18 @@ router.get("/missions/:missionName", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
     const data = await dataSyncAccess.assertMissionReadable(authUser, req.params.missionName);
-    return res.json(data);
+    const mission = dataSyncAccess.unwrapMission(data);
+    if (!mission) return res.json(data);
+    const annotated = channelPatchDataSync.annotateMissionDetailWithPatchPeers(
+      dataSyncAccess.enrichMissionAssignmentMeta(mission)
+    );
+    if (data && typeof data === "object" && !Array.isArray(data) && data.data != null) {
+      if (Array.isArray(data.data)) {
+        return res.json({ ...data, data: [annotated] });
+      }
+      return res.json({ ...data, data: annotated });
+    }
+    return res.json(annotated);
   } catch (err) {
     return handleRouteError(res, err);
   }
@@ -401,12 +452,28 @@ router.put("/missions/:missionName", async (req, res) => {
     if (!prepared.ok) return;
     const body = prepared.body;
     const missionName = req.params.missionName;
-    const existedBefore = await missionExists(missionName);
-    const data = await dataSyncSvc.putMission(missionName, body);
-    const groups = missionGroupsFromBody(body);
+    const intent = auditIntentFromRequest(req);
+    const existedBefore = await missionExistsStrict(missionName);
+    // Create must not overwrite an existing mission (TAK names are case-insensitive).
+    // Without this gate, PUT + allowGroupChange reassigns the existing mission's groups.
+    if (intent === "create" && existedBefore) {
+      const err = new Error("A mission with this name already exists.");
+      err.code = "MISSION_EXISTS";
+      throw err;
+    }
+    // Same readable bar as POST whenever the target already exists (restore / update via PUT).
+    if (existedBefore) {
+      const authUser = req.authentikUser || null;
+      await dataSyncAccess.assertMissionReadable(authUser, missionName);
+    }
+    const writeBody = existedBefore
+      ? channelPatchDataSync.ensureLockedGroupsInMissionBody(missionName, body)
+      : body;
+    const data = await dataSyncSvc.putMission(missionName, writeBody);
+    const groups = missionGroupsFromBody(writeBody);
     auditDataSync(req, resolveMissionWriteAction(req, missionName, existedBefore), missionName, {
       missionName,
-      fields: Object.keys(body || {}),
+      fields: Object.keys(writeBody || {}),
       groups,
       group: groups[0] || undefined,
       operation: "put",
@@ -423,8 +490,11 @@ router.post("/missions/:missionName", async (req, res) => {
     await dataSyncAccess.assertMissionReadable(authUser, req.params.missionName);
     const prepared = await prepareMissionWrite(req, res);
     if (!prepared.ok) return;
-    const body = prepared.body;
     const missionName = req.params.missionName;
+    const body = channelPatchDataSync.ensureLockedGroupsInMissionBody(
+      missionName,
+      prepared.body
+    );
     const data = await dataSyncSvc.changeMission(missionName, body);
     const groups = missionGroupsFromBody(body);
     auditDataSync(req, "DATA_SYNC_MISSION_UPDATED", missionName, {
@@ -719,7 +789,7 @@ router.post("/sync/upload", upload.any(), async (req, res) => {
   try {
     dataSyncSvc.assertTakAvailable();
     const form = new FormData();
-    const files = req.files || [];
+    const files = Array.isArray(req.files) ? req.files : [];
     if (!files.length) {
       return res.status(400).json({ error: "No file uploaded. Data Sync packages must be a .kml file." });
     }

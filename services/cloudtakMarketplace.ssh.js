@@ -18,12 +18,10 @@ function resolvePathMaybe(p) {
   return path.isAbsolute(raw) ? raw : path.join(process.cwd(), raw);
 }
 
-function shellQuote(str) {
-  return `'${String(str || "").replace(/'/g, `'\"'\"'`)}'`;
-}
+const { shellQuote, escapeForSingleQuotes } = require("./shellQuote");
 
 function quoteForSingleQuotedShell(str) {
-  return String(str || "").replace(/'/g, "'\"'\"'");
+  return escapeForSingleQuotes(str);
 }
 
 function ensureDir(dirPath) {
@@ -144,11 +142,16 @@ function persistKeyPaths(keyStatus) {
   if (changed) settingsSvc.saveSettings(next);
 }
 
-function ensureCloudtakSshKeyPair() {
+function ensureCloudtakSshKeyPair(keyType) {
+  const wantType = keyType ? takSshSvc.normalizeSshKeyType(keyType) : null;
   ensureDir(DATA_SSH_DIR);
 
   const existingPrivate = readKeyFile(DEFAULT_CLOUDTAK_KEY);
-  if (existingPrivate && isUsablePrivateKey(existingPrivate, undefined)) {
+  if (
+    existingPrivate &&
+    isUsablePrivateKey(existingPrivate, undefined) &&
+    (!wantType || takSshSvc.detectSshKeyType(existingPrivate) === wantType)
+  ) {
     if (!fs.existsSync(DEFAULT_CLOUDTAK_PUB)) {
       const derived = opensshPublicFromPrivate(existingPrivate, undefined, "tak-portal-cloudtak");
       if (derived) {
@@ -160,16 +163,12 @@ function ensureCloudtakSshKeyPair() {
     return status;
   }
 
-  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
-    modulusLength: 4096,
-    publicExponent: 0x10001,
-  });
-  const privatePem = privateKey.export({ format: "pem", type: "pkcs1" });
-  fs.writeFileSync(DEFAULT_CLOUDTAK_KEY, String(privatePem), { mode: 0o600 });
-
-  const jwk = publicKey.export({ format: "jwk" });
-  const opensshPublic = buildSshRsaPublicFromJwk(jwk, "tak-portal-cloudtak");
-  fs.writeFileSync(DEFAULT_CLOUDTAK_PUB, `${String(opensshPublic).trim()}\n`, { mode: 0o644 });
+  const { privatePem, publicOpenssh } = takSshSvc.generateSshKeyMaterial(
+    wantType || "rsa",
+    "tak-portal-cloudtak"
+  );
+  fs.writeFileSync(DEFAULT_CLOUDTAK_KEY, privatePem, { mode: 0o600 });
+  fs.writeFileSync(DEFAULT_CLOUDTAK_PUB, `${String(publicOpenssh).trim()}\n`, { mode: 0o644 });
 
   const verifyPrivate = fs.readFileSync(DEFAULT_CLOUDTAK_KEY, "utf8");
   if (!isUsablePrivateKey(verifyPrivate, undefined)) {
@@ -195,7 +194,7 @@ function readPublicKeyText(keyStatus) {
   return "";
 }
 
-async function onboardWithPassword({ host, port, username, password }) {
+async function onboardWithPassword({ host, port, username, password, keyType }) {
   const h = String(host || "").trim();
   const u = String(username || "").trim();
   const p = String(password || "");
@@ -205,7 +204,7 @@ async function onboardWithPassword({ host, port, username, password }) {
   if (!u) throw new Error("CloudTAK SSH username is required.");
   if (!p) throw new Error("SSH password is required to generate and install the key.");
 
-  const keyStatus = ensureCloudtakSshKeyPair();
+  const keyStatus = ensureCloudtakSshKeyPair(keyType);
   const pubKey = readPublicKeyText(keyStatus);
   if (!pubKey) throw new Error("Generated public key is empty.");
 
@@ -329,6 +328,28 @@ function sshStatus() {
   };
 }
 
+// Wide enough that a registry URL and its HTTP status stay on one line.
+const SSH_PTY_COLS = 1024;
+
+function ptyExecOptions() {
+  return { pty: { term: "xterm", cols: SSH_PTY_COLS, rows: 40 } };
+}
+
+/** ssh2 reports this when the server rejects the pty-req (PermitTTY no / no-pty). */
+function isPtyRefusal(err) {
+  const msg = err && err.message ? String(err.message) : String(err || "");
+  return /unable to request a pseudo-terminal/i.test(msg);
+}
+
+/** After a host refuses a PTY once, skip PTY on later marketplace SSH in this process. */
+let sshPreferNoPty = false;
+
+function resetSshPtyPreference() {
+  sshPreferNoPty = false;
+}
+
+const PTY_FALLBACK_LOG = "SSH refused a pseudo-terminal; retrying without one";
+
 let activeAbort = null;
 
 function abortActiveCommand() {
@@ -371,6 +392,17 @@ function feedPtyChunk(hold, chunk) {
       if (cleaned) lines.push(cleaned);
       current = "";
     } else if (ch === "\r") {
+      // BuildKit/docker often refresh the same TTY line with CR. Emit docker/npm
+      // progress so the marketplace rebuild log keeps moving; still collapse git
+      // "Counting objects: N%" style churn until the final newline.
+      const cleaned = stripAnsi(current).replace(/\s+$/, "");
+      if (
+        cleaned &&
+        cleaned.length >= 12 &&
+        /^(?:#\d+|\[+\]|={3}| =>|Step \d|RUN |npm |yarn |pnpm |vite |eslint |tsc |#\s*\d)/.test(cleaned)
+      ) {
+        lines.push(cleaned);
+      }
       current = "";
     } else {
       current += ch;
@@ -379,12 +411,26 @@ function feedPtyChunk(hold, chunk) {
   return { lines, hold: current };
 }
 
-function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk) {
+/**
+ * Run a remote command over SSH. Prefers a wide PTY for progress when the host
+ * allows it. On PTY refusal (#109/#75), tear down and reconnect without a PTY —
+ * same-connection retry is not reliable on PermitTTY no hosts.
+ *
+ * @param {object} connectConfig
+ * @param {string} command
+ * @param {number} [timeoutMs]
+ * @param {((line: string) => void)|null} [onChunk]
+ * @param {(() => import("ssh2").Client)|null} [createClient]
+ * @param {boolean} [forceNoPty] internal: skip PTY (reconnect path / remembered preference)
+ */
+function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk, createClient, forceNoPty) {
+  const usePty = !(forceNoPty === true || sshPreferNoPty);
   return new Promise((resolve) => {
-    const conn = new Client();
+    const conn = typeof createClient === "function" ? createClient() : new Client();
     let finished = false;
     let cancelled = false;
     let stream = null;
+    let handingOff = false;
     const timers = [];
     const later = (ms, fn) => {
       const id = setTimeout(fn, ms);
@@ -403,7 +449,7 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk) {
       exitCode: null,
     });
     const done = (payload) => {
-      if (finished) return;
+      if (finished || handingOff) return;
       finished = true;
       if (activeAbort === abort) activeAbort = null;
       clearTimeout(t);
@@ -415,7 +461,7 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk) {
       resolve(payload);
     };
     const abort = () => {
-      if (finished) return;
+      if (finished || handingOff) return;
       cancelled = true;
       sendRemoteInterrupt(stream, "INT");
       if (!stream) {
@@ -423,10 +469,10 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk) {
         return;
       }
       later(800, () => {
-        if (finished) return;
+        if (finished || handingOff) return;
         sendRemoteInterrupt(stream, "TERM");
         later(800, () => {
-          if (finished) return;
+          if (finished || handingOff) return;
           sendRemoteInterrupt(stream, "KILL");
           done(cancelledPayload());
         });
@@ -465,6 +511,20 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk) {
       connectOpts.tryKeyboard = true;
     }
 
+    const reconnectWithoutPty = () => {
+      if (finished || cancelled || handingOff) return;
+      handingOff = true;
+      sshPreferNoPty = true;
+      emit(PTY_FALLBACK_LOG);
+      if (activeAbort === abort) activeAbort = null;
+      clearTimeout(t);
+      clearTimers();
+      try {
+        conn.destroy();
+      } catch (_) {}
+      execOverSsh(connectConfig, command, timeoutMs, onChunk, createClient, true).then(resolve);
+    };
+
     conn
       .on("keyboard-interactive", (name, instructions, instructionsLang, prompts, finish) => {
         if (connectConfig && connectConfig.password) {
@@ -478,67 +538,88 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk) {
           done(cancelledPayload());
           return;
         }
-        conn.exec(command, { pty: { term: "xterm", cols: 120, rows: 32 } }, (err, strm) => {
-          if (err) {
-            done({
-              ok: false,
-              message: err.message || String(err),
-              stdout: "",
-              stderr: "",
-              exitCode: null,
-            });
-            return;
-          }
-          stream = strm;
-          if (cancelled) {
-            sendRemoteInterrupt(stream, "INT");
-            return;
-          }
-          let stdout = "";
-          let stderr = "";
-          let stdoutHold = "";
-          let stderrHold = "";
-          const takeLines = (hold, chunk) => {
-            const next = feedPtyChunk(hold, chunk);
-            next.lines.forEach((line) => emit(line));
-            return next.hold;
-          };
-          stream.on("data", (data) => {
-            const s = data.toString();
-            stdout += s;
-            stdoutHold = takeLines(stdoutHold, s);
-          });
-          if (stream.stderr && typeof stream.stderr.on === "function") {
-            stream.stderr.on("data", (data) => {
-              const s = data.toString();
-              stderr += s;
-              stderrHold = takeLines(stderrHold, s);
-            });
-          }
-          stream.on("close", (code) => {
-            emit(stripAnsi(stdoutHold).replace(/\s+$/, ""));
-            emit(stripAnsi(stderrHold).replace(/\s+$/, ""));
-            if (cancelled) {
-              done(cancelledPayload());
-              return;
-            }
-            const exitCode = Number.isInteger(code) ? code : null;
-            if (exitCode !== 0) {
+        if (finished || handingOff) return;
+        const opts = usePty ? ptyExecOptions() : {};
+        try {
+          conn.exec(command, opts, (err, strm) => {
+            if (finished || handingOff) return;
+            if (err) {
+              // ssh2 closes the session channel and never sends the command when
+              // pty-req fails. A same-connection retry is flaky; reconnect fresh.
+              if (usePty && !cancelled && isPtyRefusal(err)) {
+                reconnectWithoutPty();
+                return;
+              }
+              if (cancelled) return;
               done({
                 ok: false,
-                message: stderr.trim() || stdout.trim() || `Exit code ${exitCode}`,
-                stdout,
-                stderr,
-                exitCode,
+                message: err.message || String(err),
+                stdout: "",
+                stderr: "",
+                exitCode: null,
               });
               return;
             }
-            done({ ok: true, stdout, stderr, exitCode: 0 });
+            stream = strm;
+            if (cancelled) {
+              sendRemoteInterrupt(stream, "INT");
+              return;
+            }
+            let stdout = "";
+            let stderr = "";
+            let stdoutHold = "";
+            let stderrHold = "";
+            const takeLines = (hold, chunk) => {
+              const next = feedPtyChunk(hold, chunk);
+              next.lines.forEach((line) => emit(line));
+              return next.hold;
+            };
+            stream.on("data", (data) => {
+              const s = data.toString();
+              stdout += s;
+              stdoutHold = takeLines(stdoutHold, s);
+            });
+            if (stream.stderr && typeof stream.stderr.on === "function") {
+              stream.stderr.on("data", (data) => {
+                const s = data.toString();
+                stderr += s;
+                stderrHold = takeLines(stderrHold, s);
+              });
+            }
+            stream.on("close", (code) => {
+              emit(stripAnsi(stdoutHold).replace(/\s+$/, ""));
+              emit(stripAnsi(stderrHold).replace(/\s+$/, ""));
+              if (cancelled) {
+                done(cancelledPayload());
+                return;
+              }
+              const exitCode = Number.isInteger(code) ? code : null;
+              if (exitCode !== 0) {
+                done({
+                  ok: false,
+                  message: stderr.trim() || stdout.trim() || `Exit code ${exitCode}`,
+                  stdout,
+                  stderr,
+                  exitCode,
+                });
+                return;
+              }
+              done({ ok: true, stdout, stderr, exitCode: 0 });
+            });
           });
-        });
+        } catch (err) {
+          if (finished || cancelled || handingOff) return;
+          done({
+            ok: false,
+            message: err.message || String(err),
+            stdout: "",
+            stderr: "",
+            exitCode: null,
+          });
+        }
       })
       .on("error", (err) => {
-        if (cancelled) return;
+        if (cancelled || handingOff) return;
         done({
           ok: false,
           message: err.message || String(err),
@@ -551,52 +632,256 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk) {
   });
 }
 
+function sshNotConfiguredPayload() {
+  return {
+    ok: false,
+    message: useTakSsh()
+      ? "TAK Server SSH is not configured. Complete SSH setup under Connection & Certificates."
+      : "CloudTAK SSH is not configured. Enter host, user, and password, then generate and install a key.",
+    stdout: "",
+    stderr: "",
+    exitCode: null,
+  };
+}
+
 async function runCommand(command, timeoutMs = 30000, onChunk) {
   const raw = String(command || "").trim();
   if (!raw) {
     return { ok: false, message: "Command is required.", stdout: "", stderr: "", exitCode: null };
   }
   const cfg = getConnectConfig();
-  if (!cfg) {
-    return {
-      ok: false,
-      message: useTakSsh()
-        ? "TAK Server SSH is not configured. Complete SSH setup under Connection & Certificates."
-        : "CloudTAK SSH is not configured. Enter host, user, and password, then generate and install a key.",
-      stdout: "",
-      stderr: "",
-      exitCode: null,
-    };
-  }
+  if (!cfg) return sshNotConfiguredPayload();
   return execOverSsh(cfg, raw, timeoutMs, onChunk);
 }
 
+/**
+ * Upload utf8 content to a remote path via SFTP (avoids ARG_MAX on large bash -lc payloads).
+ */
+function sftpWriteUtf8(connectConfig, remotePath, contents, timeoutMs = 60000) {
+  return new Promise((resolve) => {
+    const conn = new Client();
+    let finished = false;
+    const done = (payload) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(t);
+      try {
+        conn.end();
+      } catch (_) {}
+      resolve(payload);
+    };
+    const t = setTimeout(() => {
+      done({ ok: false, message: "SFTP upload timed out.", stdout: "", stderr: "", exitCode: null });
+    }, timeoutMs);
+
+    const connectOpts = {
+      host: connectConfig.host,
+      port: connectConfig.port,
+      username: connectConfig.username,
+      readyTimeout: connectConfig.readyTimeout || 15000,
+    };
+    if (connectConfig.privateKey) {
+      connectOpts.privateKey = connectConfig.privateKey;
+      if (connectConfig.passphrase) connectOpts.passphrase = connectConfig.passphrase;
+    }
+    if (connectConfig.password) {
+      connectOpts.password = connectConfig.password;
+      connectOpts.tryKeyboard = true;
+    }
+
+    conn
+      .on("keyboard-interactive", (name, instructions, instructionsLang, prompts, finish) => {
+        if (connectConfig && connectConfig.password) {
+          finish([String(connectConfig.password)]);
+          return;
+        }
+        finish([]);
+      })
+      .on("ready", () => {
+        conn.sftp((err, sftp) => {
+          if (err) {
+            done({ ok: false, message: err.message || String(err), stdout: "", stderr: "", exitCode: null });
+            return;
+          }
+          const stream = sftp.createWriteStream(remotePath, { mode: 0o600 });
+          stream.on("error", (e) => {
+            done({ ok: false, message: e.message || String(e), stdout: "", stderr: "", exitCode: null });
+          });
+          stream.on("close", () => {
+            done({ ok: true, stdout: "", stderr: "", exitCode: 0, remotePath });
+          });
+          stream.end(Buffer.from(String(contents || ""), "utf8"));
+        });
+      })
+      .on("error", (err) => {
+        done({ ok: false, message: err.message || String(err), stdout: "", stderr: "", exitCode: null });
+      })
+      .connect(connectOpts);
+  });
+}
+
+async function uploadUtf8(remotePath, contents, timeoutMs = 60000) {
+  const cfg = getConnectConfig();
+  if (!cfg) return sshNotConfiguredPayload();
+  const dest = String(remotePath || "").trim();
+  if (!dest.startsWith("/")) {
+    return { ok: false, message: "Remote path must be absolute.", stdout: "", stderr: "", exitCode: null };
+  }
+  return sftpWriteUtf8(cfg, dest, contents, timeoutMs);
+}
+
+/**
+ * Run a large bash script without stuffing it into argv (ARG_MAX).
+ * Uploads to /tmp, executes with pty for progress, then deletes.
+ */
+async function runBashScript(script, timeoutMs = 30000, onChunk) {
+  const body = String(script || "");
+  if (!body.trim()) {
+    return { ok: false, message: "Script is required.", stdout: "", stderr: "", exitCode: null };
+  }
+  const cfg = getConnectConfig();
+  if (!cfg) return sshNotConfiguredPayload();
+
+  const remote = `/tmp/ctak-mp-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.sh`;
+  const up = await sftpWriteUtf8(cfg, remote, body.endsWith("\n") ? body : `${body}\n`, Math.min(timeoutMs, 120000));
+  if (!up.ok) return up;
+
+  const quoted = shellQuote(remote);
+  const result = await execOverSsh(
+    cfg,
+    `bash ${quoted}; ec=$?; rm -f ${quoted}; exit $ec`,
+    timeoutMs,
+    onChunk
+  );
+  return result;
+}
+
+/**
+ * Shared bash: a directory is a CloudTAK checkout only when api/package.json exists
+ * and a compose file resolves under it (COMPOSE_FILE entries or default compose names).
+ * Portal reclaim never creates api/package.json, so fabricated leftover trees fail.
+ */
+function ctakCheckoutOkBash() {
+  return `
+ctak_checkout_ok() {
+  local ct="\${1:-}" envf current f ct_abs
+  [ -n "\$ct" ] || return 1
+  ct=\${ct%/}
+  [ -f "\$ct/api/package.json" ] || return 1
+  envf="\$ct/.env"
+  if [ -f "\$envf" ]; then
+    current=\$(grep -E '^[[:space:]]*COMPOSE_FILE=' "\$envf" | tail -n 1 | cut -d= -f2- || true)
+    current=\$(printf '%s' "\$current" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*\$//' -e 's/^"//' -e 's/"\$//' -e "s/^'//" -e "s/'\$//")
+    if [ -n "\$current" ]; then
+      ct_abs=\$(cd "\$ct" 2>/dev/null && pwd -P || printf '%s' "\$ct")
+      local IFS=':'
+      for f in \$current; do
+        [ -n "\$f" ] || continue
+        case "\$f" in *..*) continue ;; esac
+        case "\$f" in
+          "\$ct_abs"/*|"\$ct"/*)
+            [ -f "\$f" ] && return 0
+            f=\${f#"\$ct_abs"/}
+            f=\${f#"\$ct"/}
+            [ -f "\$ct/\$f" ] && return 0
+            ;;
+          /*) continue ;;
+          *)
+            [ -f "\$ct/\$f" ] && return 0
+            ;;
+        esac
+      done
+    fi
+  fi
+  [ -f "\$ct/docker-compose.yml" ] \\
+    || [ -f "\$ct/docker-compose.yaml" ] \\
+    || [ -f "\$ct/compose.yml" ] \\
+    || [ -f "\$ct/compose.yaml" ]
+}
+
+ctak_checkout_reason() {
+  local ct="\${1:-}"
+  [ -n "\$ct" ] || { printf '%s' "empty path"; return 0; }
+  ct=\${ct%/}
+  if [ ! -d "\$ct" ]; then
+    printf '%s' "directory missing"
+    return 0
+  fi
+  if [ ! -f "\$ct/api/package.json" ]; then
+    printf '%s' "missing api/package.json"
+    return 0
+  fi
+  if ! ctak_checkout_ok "\$ct"; then
+    printf '%s' "no compose file under checkout"
+    return 0
+  fi
+  printf '%s' "ok"
+  return 0
+}
+
+ctak_package_looks_like_cloudtak() {
+  local pkg="\${1:-}/api/package.json"
+  [ -f "\$pkg" ] || return 1
+  grep -qiE 'cloudtak|@tak-ps' "\$pkg"
+}
+`.trim();
+}
+
 function detectScript() {
+  const wantSvc = String(getString("CLOUDTAK_MARKETPLACE_COMPOSE_SERVICE", "")).trim() || "api";
   return `
 set -eu
-is_ct() {
-  [ -n "\$1" ] && [ -d "\$1/api" ]
-}
+# infra-TAK: broker PATH shims so docker works for non-root takwerx.
+if [ -d /opt/infratak/.shims ]; then
+  case ":\${PATH:-}:" in
+    *:/opt/infratak/.shims:*) ;;
+    *) export PATH="/opt/infratak/.shims:\${PATH:-/usr/bin:/bin}" ;;
+  esac
+fi
+${ctakCheckoutOkBash()}
 consider() {
   local d="\$1"
   [ -n "\$d" ] || return 1
   d=\${d%/}
-  if is_ct "\$d"; then
+  if ctak_checkout_ok "\$d"; then
     found="\$d"
     return 0
   fi
   return 1
 }
 found=""
-if [ -n "\${CLOUDTAK:-}" ]; then consider "\$CLOUDTAK" || true; fi
-for d in \\
-  "\$HOME/CloudTAK" "\$HOME/cloudtak" "\$HOME/src/CloudTAK" "\$HOME/git/CloudTAK" "\$HOME/apps/CloudTAK" \\
-  /home/takwerx/CloudTAK /home/tak/CloudTAK /opt/CloudTAK /opt/cloudtak \\
-  /root/CloudTAK /root/cloudtak /usr/local/CloudTAK /var/lib/CloudTAK
-do
-  [ -z "\$found" ] || break
-  consider "\$d" || true
-done
+# Prefer the running CloudTAK compose project's working_dir when Docker is available.
+if command -v docker >/dev/null 2>&1; then
+  while IFS= read -r c; do
+    [ -n "\$c" ] || continue
+    svc=\$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "\$c" 2>/dev/null || true)
+    case "\$svc" in
+      api|cloudtak-api|${wantSvc.replace(/[^a-zA-Z0-9._-]/g, "")}) ;;
+      *) continue ;;
+    esac
+    wd=\$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "\$c" 2>/dev/null || true)
+    [ -n "\$wd" ] || continue
+    if ctak_checkout_ok "\$wd" && ctak_package_looks_like_cloudtak "\$wd"; then
+      found="\$wd"
+      break
+    fi
+  done <<CONTAINERS
+\$(docker ps --format '{{.Names}}' 2>/dev/null || true)
+CONTAINERS
+fi
+if [ -z "\$found" ]; then
+  if [ -n "\${CLOUDTAK:-}" ]; then consider "\$CLOUDTAK" || true; fi
+fi
+if [ -z "\$found" ]; then
+  for d in \\
+    "\$HOME/CloudTAK" "\$HOME/cloudtak" "\$HOME/src/CloudTAK" "\$HOME/git/CloudTAK" "\$HOME/apps/CloudTAK" \\
+    /home/takwerx/CloudTAK /home/tak/CloudTAK /opt/CloudTAK /opt/cloudtak \\
+    /root/CloudTAK /root/cloudtak /usr/local/CloudTAK /var/lib/CloudTAK
+  do
+    [ -z "\$found" ] || break
+    consider "\$d" || true
+  done
+fi
 if [ -z "\$found" ]; then
   for d in /home/*/CloudTAK /home/*/cloudtak /opt/*/CloudTAK; do
     [ -z "\$found" ] || break
@@ -649,7 +934,7 @@ MOUNTS
 CONTAINERS
 fi
 if [ -z "\$found" ]; then
-  echo "DETECT_FAIL no CloudTAK checkout with api/"
+  echo "DETECT_FAIL no CloudTAK checkout with api/package.json and a compose file"
   exit 1
 fi
 compose=""
@@ -659,28 +944,106 @@ elif [ -f "\$found/docker-compose.yaml" ]; then compose="docker-compose.yaml"
 elif [ -f "\$found/compose.yml" ]; then compose="compose.yml"
 elif [ -f "\$found/compose.yaml" ]; then compose="compose.yaml"
 fi
+if [ -z "\$compose" ] && [ -f "\$found/.env" ]; then
+  _cf=\$(grep -E '^[[:space:]]*COMPOSE_FILE=' "\$found/.env" | tail -n 1 | cut -d= -f2- || true)
+  _cf=\$(printf '%s' "\$_cf" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*\$//' -e 's/^"//' -e 's/"\$//' -e "s/^'//" -e "s/'\$//")
+  _ct_abs=\$(cd "\$found" 2>/dev/null && pwd -P || printf '%s' "\$found")
+  IFS=':' read -r -a _cffiles <<< "\$_cf"
+  for _f in "\${_cffiles[@]}"; do
+    [ -n "\$_f" ] || continue
+    case "\$_f" in
+      "\$_ct_abs"/*) _f="\${_f#\$_ct_abs/}" ;;
+      "\$found"/*) _f="\${_f#\$found/}" ;;
+    esac
+    case "\$_f" in /*) continue ;; esac
+    if [ -f "\$found/\$_f" ]; then compose="\$_f"; break; fi
+  done
+fi
 if [ -n "\$compose" ]; then
   cf="\$found/\$compose"
   if grep -Eq '^[[:space:]]*cloudtak-api:' "\$cf"; then svc="cloudtak-api"
   elif grep -Eq '^[[:space:]]*api:' "\$cf"; then svc="api"
   elif grep -q 'build:[[:space:]]*\\./api' "\$cf"; then
-    svc=$(awk '
-      /^[[:space:]]*[A-Za-z0-9._-]+:[[:space:]]*$/ { cur=$1; sub(":","",cur) }
+    svc=\$(awk '
+      /^[[:space:]]*[A-Za-z0-9._-]+:[[:space:]]*$/ { cur=\$1; sub(":","",cur) }
       /build:[[:space:]]*\\.\\/api/ { print cur; exit }
     ' "\$cf")
   fi
 fi
 printf 'DETECT_OK path=%s compose=%s service=%s\\n' "\$found" "\$compose" "\${svc:-api}"
+# See probeCheckoutScript: keep a failing ~/.bash_logout from poisoning the exit status.
+set +e
+exit 0
 `.trim();
 }
 
+/** Probe a specific path: CHECKOUT_OK / CHECKOUT_INVALID reason=... / optionally RUNNING_DIR=... */
+function probeCheckoutScript(ctPath) {
+  const wantSvc = String(getString("CLOUDTAK_MARKETPLACE_COMPOSE_SERVICE", "")).trim() || "api";
+  return `
+set -eu
+if [ -d /opt/infratak/.shims ]; then
+  case ":\${PATH:-}:" in
+    *:/opt/infratak/.shims:*) ;;
+    *) export PATH="/opt/infratak/.shims:\${PATH:-/usr/bin:/bin}" ;;
+  esac
+fi
+${ctakCheckoutOkBash()}
+CT=${shellQuote(ctPath)}
+reason=\$(ctak_checkout_reason "\$CT")
+running=""
+if command -v docker >/dev/null 2>&1; then
+  while IFS= read -r c; do
+    [ -n "\$c" ] || continue
+    svc=\$(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "\$c" 2>/dev/null || true)
+    case "\$svc" in
+      api|cloudtak-api|${wantSvc.replace(/[^a-zA-Z0-9._-]/g, "")}) ;;
+      *) continue ;;
+    esac
+    wd=\$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "\$c" 2>/dev/null || true)
+    [ -n "\$wd" ] || continue
+    if ctak_checkout_ok "\$wd" && ctak_package_looks_like_cloudtak "\$wd"; then
+      running="\$wd"
+      break
+    fi
+  done <<CONTAINERS
+\$(docker ps --format '{{.Names}}' 2>/dev/null || true)
+CONTAINERS
+fi
+# Result is decided; drop errexit so a failing ~/.bash_logout (e.g. clear_console
+# under a login shell) cannot turn a successful probe into exit 1.
+set +e
+if [ "\$reason" = "ok" ]; then
+  if [ -n "\$running" ] && [ "\$running" != "\$CT" ] && [ "\$(cd "\$CT" 2>/dev/null && pwd -P)" != "\$(cd "\$running" 2>/dev/null && pwd -P)" ]; then
+    printf 'CHECKOUT_OK path=%s RUNNING_DIR=%s\\n' "\$CT" "\$running"
+  else
+    printf 'CHECKOUT_OK path=%s\\n' "\$CT"
+  fi
+  exit 0
+fi
+printf 'CHECKOUT_INVALID path=%s reason=%s\\n' "\$CT" "\$reason"
+exit 0
+`.trim();
+}
+
+/**
+ * True when the remote command actually ran to an exit code (not a connect
+ * failure, timeout or cancel). Used only to trust a script's own result marker.
+ */
+function completedRun(result) {
+  return !!result && !result.cancelled && Number.isInteger(result.exitCode);
+}
+
 async function detectCheckout() {
-  const result = await runCommand(`bash -lc ${shellQuote(detectScript())}`, 40000);
-  if (!result.ok) return result;
+  // Non-login shell: the script sets its own PATH (infra-TAK shims) and a login
+  // shell would run ~/.bash_logout, whose failure can poison the exit status.
+  const result = await runCommand(`bash -c ${shellQuote(detectScript())}`, 40000);
   const line = String(result.stdout || "")
     .split("\n")
     .map((s) => s.trim())
     .find((s) => s.startsWith("DETECT_OK"));
+  // A DETECT_OK line means the script finished; trust it even if exit != 0.
+  if (!result.ok && !(line && completedRun(result))) return result;
   if (!line) {
     return { ok: false, message: result.stdout || result.message || "Detect failed." };
   }
@@ -719,19 +1082,24 @@ async function testConnection() {
   let detected = null;
   if (override) {
     const check = await runCommand(
-      `test -d ${shellQuote(override + "/api")} && echo PATH_OK || echo PATH_MISSING`,
-      15000
+      `bash -c ${shellQuote(probeCheckoutScript(override))}`,
+      40000
     );
-    const okPath = String(check.stdout || "").includes("PATH_OK");
+    const out = String(check.stdout || "");
+    const okPath = /CHECKOUT_OK/.test(out);
+    const reasonMatch = out.match(/reason=(.+)$/m);
     detected = {
       path: override,
       composeService: String(getString("CLOUDTAK_MARKETPLACE_COMPOSE_SERVICE", "")).trim() || "api",
       pathOk: okPath,
+      reason: reasonMatch ? reasonMatch[1].trim() : "",
     };
     if (!okPath) {
       return {
         ok: false,
-        message: `Connected, but CloudTAK path ${override} has no api/ directory.`,
+        message: check.ok
+          ? `Connected, but CloudTAK path ${override} is not a checkout (${detected.reason || "missing api/package.json or compose"}).`
+          : `Connected, but could not verify CloudTAK path ${override}: ${check.message || "probe failed"}`,
         host: cfg.host,
         username: cfg.username,
         source: cfg.source,
@@ -786,10 +1154,21 @@ module.exports = {
   ensureCloudtakSshKeyPair,
   onboardWithPassword,
   runCommand,
+  runBashScript,
+  uploadUtf8,
   abortActiveCommand,
   sendRemoteInterrupt,
   stripAnsi,
   feedPtyChunk,
+  SSH_PTY_COLS,
+  PTY_FALLBACK_LOG,
+  isPtyRefusal,
+  resetSshPtyPreference,
+  execOverSsh,
+  ctakCheckoutOkBash,
+  detectScript,
+  probeCheckoutScript,
+  completedRun,
   detectCheckout,
   testConnection,
   shellQuote,

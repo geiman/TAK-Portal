@@ -341,7 +341,85 @@ async function listDataPackages(query = {}) {
   };
 }
 
-async function deleteDataPackage(hash) {
+/**
+ * Marti Enterprise Sync is content-addressed: DELETE /files/{hash} removes the
+ * shared bytes and every File Manager row that points at that hash.
+ * When a name is provided and other rows share the hash, delete then re-upload
+ * the siblings so only the named package stays gone.
+ */
+function planContentAddressedDelete(records, { hash, name } = {}) {
+  const h = String(hash || "")
+    .trim()
+    .toLowerCase();
+  const wantName = String(name || "").trim();
+  const twins = (Array.isArray(records) ? records : []).filter((item) => {
+    const itemHash = String(item?.hash || item?.Hash || "")
+      .trim()
+      .toLowerCase();
+    return h && itemHash === h;
+  });
+  if (!twins.length) {
+    return { mode: "simple", target: null, keep: [], twins: [] };
+  }
+  if (!wantName || twins.length === 1) {
+    return { mode: "simple", target: twins[0] || null, keep: [], twins };
+  }
+  const target = pickPackageRecord(twins, { hash: h, name: wantName });
+  if (!target) {
+    return { mode: "missing", target: null, keep: twins, twins };
+  }
+  const keep = twins.filter(
+    (item) => !packageNamesEqual(packageRecordTitle(item), wantName)
+  );
+  if (!keep.length) {
+    return { mode: "simple", target, keep: [], twins };
+  }
+  return { mode: "restore_siblings", target, keep, twins };
+}
+
+async function deleteDataPackageByHash(hash) {
+  const h = String(hash || "").trim();
+  const client = buildTakOriginAxios({ timeout: 60000 });
+  const res = await client.delete(`/Marti/api/files/${encodeURIComponent(h)}`, {
+    validateStatus: (s) => (s >= 200 && s < 300) || s === 404,
+  });
+  if (res.status === 404) return { ok: true, alreadyGone: true };
+  return res.data || { ok: true };
+}
+
+async function restoreDeletedSiblingPackage(buffer, record) {
+  const title = packageRecordTitle(record) || "data-package";
+  const groups = normalizeGroupsList(record.groups || record.Groups);
+  const keywords = normalizeKeywordList(
+    record.keywords || record.Keywords || "missionpackage"
+  );
+  const tool = String(record.tool || record.Tool || "public").trim() || "public";
+  const mimeType = String(
+    record.mime_type || record.mimeType || record.MimeType || "application/zip"
+  ).trim();
+  const uploadOut = await uploadDataPackage(buffer, title, {
+    mimeType,
+    keywords: keywords.length ? keywords : ["missionpackage"],
+    tool,
+    groups,
+  });
+  const hash =
+    extractUploadHash(uploadOut) ||
+    crypto.createHash("sha256").update(buffer).digest("hex");
+  const metaPatch = { title };
+  const expirationMs = parseExpirationMillis(
+    record.expiration != null ? record.expiration : record.Expiration
+  );
+  if (expirationMs != null) metaPatch.expiration = expirationMs;
+  try {
+    await updateDataPackageMetadata(hash, metaPatch);
+  } catch (_) {
+    /* best-effort metadata after restore */
+  }
+  return { hash, title, groups };
+}
+
+async function deleteDataPackage(hash, options = {}) {
   await assertTakAvailable();
   const h = String(hash || "").trim();
   if (!h) {
@@ -349,12 +427,72 @@ async function deleteDataPackage(hash) {
     e.code = "INVALID_HASH";
     throw e;
   }
-  const client = buildTakOriginAxios({ timeout: 60000 });
-  const res = await client.delete(`/Marti/api/files/${encodeURIComponent(h)}`, {
-    validateStatus: (s) => (s >= 200 && s < 300) || s === 404,
+  const nameHint = String(
+    options.name || options.filename || options.fileName || options.title || ""
+  ).trim();
+
+  let plan = { mode: "simple", target: null, keep: [], twins: [] };
+  try {
+    // Full list (not hash-filtered): Marti may collapse hash queries to one row
+    // even when File Manager shows multiple names for the same content.
+    const listed = await listDataPackages({});
+    plan = planContentAddressedDelete(listed.items || [], { hash: h, name: nameHint });
+  } catch (err) {
+    dbg("delete twin scan failed; falling back to hash delete", err?.message || err);
+  }
+
+  if (plan.mode === "missing") {
+    const e = new Error("Data package not found for that hash and name.");
+    e.code = "NOT_FOUND";
+    throw e;
+  }
+
+  if (plan.mode !== "restore_siblings") {
+    const out = await deleteDataPackageByHash(h);
+    return {
+      ...(out && typeof out === "object" ? out : { ok: true }),
+      deletedName: nameHint || packageRecordTitle(plan.target) || undefined,
+      twinCount: plan.twins.length || undefined,
+    };
+  }
+
+  // Download once, delete shared content, re-upload every sibling we must keep.
+  const buffer = await downloadDataPackageBuffer(h, {
+    maxBytes: 512 * 1024 * 1024,
   });
-  if (res.status === 404) return { ok: true, alreadyGone: true };
-  return res.data || { ok: true };
+  await deleteDataPackageByHash(h);
+
+  const restored = [];
+  const restoreErrors = [];
+  for (const sibling of plan.keep) {
+    try {
+      restored.push(await restoreDeletedSiblingPackage(buffer, sibling));
+    } catch (err) {
+      restoreErrors.push({
+        name: packageRecordTitle(sibling),
+        error: err?.message || String(err),
+      });
+    }
+  }
+
+  if (restoreErrors.length) {
+    const e = new Error(
+      "Deleted package, but failed to restore " +
+        restoreErrors.length +
+        " sibling package(s) that shared the same file content."
+    );
+    e.code = "SIBLING_RESTORE_FAILED";
+    e.details = { restored, restoreErrors };
+    throw e;
+  }
+
+  return {
+    ok: true,
+    deletedName: nameHint || packageRecordTitle(plan.target) || undefined,
+    twinCount: plan.twins.length,
+    restoredCount: restored.length,
+    restored,
+  };
 }
 
 async function downloadDataPackageStream(hash) {
@@ -425,6 +563,112 @@ function zipDownloadFilename(name, hash) {
   return base;
 }
 
+function normalizeGroupsList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((g) => String(g || "").trim()).filter(Boolean);
+  }
+  if (raw == null || raw === "") return [];
+  const s = String(raw).trim();
+  if (!s) return [];
+  if (s.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed)) return normalizeGroupsList(parsed);
+    } catch (_) {
+      /* fall through */
+    }
+  }
+  return s
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+function groupsMetadataValue(groups) {
+  return normalizeGroupsList(groups).join(",");
+}
+
+function normalizeKeywordList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((k) => String(k || "").trim()).filter(Boolean);
+  }
+  if (raw == null || raw === "") return [];
+  return String(raw)
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Build Marti missionupload query params.
+ * Groups MUST be set here — without `Groups`, TAK assigns every group on the
+ * uploading certificate. Param name is intentionally case-sensitive (`Groups`).
+ */
+function buildMissionUploadParams({
+  hash,
+  filename,
+  creatorUid,
+  groups,
+  keywords,
+  mimetype,
+} = {}) {
+  const params = new URLSearchParams();
+  const h = String(hash || "").trim();
+  const name = String(filename || "").trim();
+  const uid = String(creatorUid || "").trim() || "tak-portal";
+  if (h) params.append("hash", h);
+  if (name) params.append("filename", name);
+  params.append("creatorUid", uid);
+  if (mimetype) params.append("mimetype", String(mimetype));
+
+  const kw = normalizeKeywordList(keywords);
+  if (!kw.some((k) => k.toLowerCase() === "missionpackage")) {
+    params.append("keyword", "missionpackage");
+  }
+  for (const keyword of kw) {
+    if (!keyword) continue;
+    params.append("keyword", keyword);
+  }
+
+  for (const group of normalizeGroupsList(groups)) {
+    // Intentionally "Groups" (capital G) — TAK Server is case-sensitive here.
+    params.append("Groups", group);
+  }
+  return params;
+}
+
+/** PUT string metadata fields as JSON strings (Marti MetadataApi). */
+function metadataStringPutConfig() {
+  return {
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    transformRequest: [(data) => (typeof data === "string" ? JSON.stringify(data) : data)],
+  };
+}
+
+/**
+ * Parse UI / API expiration into Marti epoch millis.
+ * Accepts datetime-local (`YYYY-MM-DDTHH:mm`), ISO strings, or numeric millis/seconds.
+ * Returns null when empty / "none".
+ */
+function parseExpirationMillis(raw) {
+  if (raw == null || raw === "") return null;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    // Heuristic: values below year ~2001 in ms are likely seconds.
+    return raw < 1e12 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  const s = String(raw).trim();
+  if (!s || /^none$/i.test(s)) return null;
+  if (/^\d+$/.test(s)) return parseExpirationMillis(Number(s));
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    const e = new Error("Expiration date/time is invalid.");
+    e.code = "INVALID_EXPIRATION";
+    throw e;
+  }
+  return ms;
+}
+
 async function uploadDataPackage(buffer, originalName, metadata = {}) {
   await assertTakAvailable();
   if (!buffer || !Buffer.isBuffer(buffer) || !buffer.length) {
@@ -434,33 +678,48 @@ async function uploadDataPackage(buffer, originalName, metadata = {}) {
   }
   const filename = safeFilename(originalName || "data-package.zip", "data-package.zip");
   const mimeType = String(metadata.mimeType || "application/zip");
+  const groups = normalizeGroupsList(metadata.groups);
+  const keywords = normalizeKeywordList(metadata.keywords);
   const client = buildTakOriginAxios({ timeout: 180000 });
   const BlobCtor = global.Blob || require("node:buffer").Blob;
 
-  // Preferred: OpenTAKServer REST endpoint.
-  try {
-    const form = new FormData();
-    const blob = new BlobCtor([buffer], { type: mimeType });
-    form.append("file", blob, filename);
+  // When groups are selected, skip OpenTAK and use Marti missionupload so we
+  // can pass the case-sensitive `Groups` query params TAK expects.
+  if (!groups.length) {
+    try {
+      const form = new FormData();
+      const blob = new BlobCtor([buffer], { type: mimeType });
+      form.append("file", blob, filename);
 
-    Object.keys(metadata || {}).forEach((k) => {
-      const v = metadata[k];
-      if (v != null && v !== "" && k !== "mimeType") form.append(k, String(v));
-    });
+      Object.keys(metadata || {}).forEach((k) => {
+        const v = metadata[k];
+        if (v == null || v === "" || k === "mimeType" || k === "groups") return;
+        if (Array.isArray(v)) form.append(k, v.join(","));
+        else form.append(k, String(v));
+      });
 
-    const res = await client.post("/api/data_packages", form, {
-      maxBodyLength: Infinity,
-      maxContentLength: Infinity,
-    });
-    return res.data;
-  } catch (err) {
-    const status = err?.response?.status;
-    if (status && status !== 404 && status !== 405) throw err;
+      const res = await client.post("/api/data_packages", form, {
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+      });
+      return res.data;
+    } catch (err) {
+      const status = err?.response?.status;
+      if (status && status !== 404 && status !== 405) throw err;
+    }
   }
 
-  // Fallback: Marti endpoint for package/file upload.
+  // Marti endpoint for package/file upload (supports Groups query params).
   const hash = crypto.createHash("sha256").update(buffer).digest("hex");
   const creatorUid = String(metadata.creator_uid || metadata.creatorUid || "tak-portal").trim();
+  const params = buildMissionUploadParams({
+    hash,
+    filename,
+    creatorUid,
+    groups,
+    keywords,
+    mimetype: mimeType,
+  });
 
   const fallbackForm = new FormData();
   const fallbackBlob = new BlobCtor([buffer], { type: mimeType });
@@ -468,18 +727,74 @@ async function uploadDataPackage(buffer, originalName, metadata = {}) {
   fallbackForm.append("filename", filename);
 
   const fallbackRes = await client.post("/Marti/sync/missionupload", fallbackForm, {
-    params: {
-      hash,
-      filename,
-      creatorUid,
-    },
+    params,
     maxBodyLength: Infinity,
     maxContentLength: Infinity,
   });
   return fallbackRes.data;
 }
 
-async function getDataPackageMetadata(hash) {
+function extractUploadHash(out, fallbackHash) {
+  if (out && typeof out === "object") {
+    const h = String(out.hash || out.Hash || out.uid || out.id || "").trim();
+    if (h) return h;
+  }
+  if (typeof out === "string") {
+    const m = out.match(/[a-fA-F0-9]{64}/);
+    if (m) return m[0];
+  }
+  return String(fallbackHash || "").trim();
+}
+
+/** Exact title/name match (case-insensitive, optional .zip). */
+function packageNamesEqual(a, b) {
+  const norm = (v) =>
+    String(v || "")
+      .trim()
+      .replace(/\.zip$/i, "")
+      .toLowerCase();
+  const left = norm(a);
+  const right = norm(b);
+  return !!left && !!right && left === right;
+}
+
+function packageRecordTitle(record) {
+  if (!record || typeof record !== "object") return "";
+  return String(
+    record.filename || record.name || record.title || record.Name || record.original_filename || ""
+  ).trim();
+}
+
+/**
+ * Marti can return multiple file-manager rows that share one content hash.
+ * Prefer an exact name match when provided so edit/load picks the clicked row.
+ */
+function pickPackageRecord(list, { hash, name } = {}) {
+  const items = Array.isArray(list) ? list : [];
+  const h = String(hash || "")
+    .trim()
+    .toLowerCase();
+  const wantName = String(name || "").trim();
+  const byHash = h
+    ? items.filter(
+        (item) =>
+          String(item?.hash || item?.Hash || "")
+            .trim()
+            .toLowerCase() === h
+      )
+    : items.slice();
+  if (wantName) {
+    const exact = (byHash.length ? byHash : items).find((item) =>
+      packageNamesEqual(packageRecordTitle(item), wantName)
+    );
+    if (exact) return exact;
+    // Name was provided but no row matched — do not fall back to another hash twin.
+    if (byHash.length || items.length) return null;
+  }
+  return byHash[0] || items[0] || null;
+}
+
+async function getDataPackageMetadata(hash, options = {}) {
   await assertTakAvailable();
   const h = String(hash || "").trim();
   if (!h) {
@@ -487,13 +802,17 @@ async function getDataPackageMetadata(hash) {
     e.code = "INVALID_HASH";
     throw e;
   }
+  const nameHint = String(
+    options.name || options.filename || options.fileName || options.title || ""
+  ).trim();
   const client = buildTakOriginAxios({ timeout: 60000 });
   const out = {
     hash: h,
     tool: "",
     keywords: [],
+    groups: [],
   };
-  dbg("metadata start", { hash: h });
+  dbg("metadata start", { hash: h, name: nameHint || undefined });
 
   try {
     const toolRes = await client.get(`/Marti/api/sync/metadata/${encodeURIComponent(h)}/tool`);
@@ -505,23 +824,39 @@ async function getDataPackageMetadata(hash) {
   }
 
   try {
-    const listRes = await client.get("/Marti/api/files/metadata", { params: { hash: h } });
+    const params = { hash: h };
+    if (nameHint) params.name = nameHint;
+    const listRes = await client.get("/Marti/api/files/metadata", { params });
     const list = normalizeDataPackageList(listRes.data).map(normalizePackageRecord);
-    if (list.length) {
-      const item = list[0] || {};
+    const item = pickPackageRecord(list, { hash: h, name: nameHint });
+    if (item) {
       if (!out.tool) out.tool = String(item.tool || "").trim();
       if (!out.keywords || !out.keywords.length) out.keywords = parseKeywords(item.keywords);
-      if (item.filename) out.filename = String(item.filename).trim();
+      const title = packageRecordTitle(item);
+      if (title) {
+        out.filename = title;
+        out.name = title;
+        out.title = title;
+      }
+      out.groups = normalizeGroupsList(item.groups);
+      if (item.expiration != null && item.expiration !== "") out.expiration = item.expiration;
+    } else if (nameHint) {
+      const e = new Error("Data package not found for that hash and name.");
+      e.code = "NOT_FOUND";
+      throw e;
     }
-  } catch (_) {
+  } catch (err) {
+    if (err?.code === "NOT_FOUND") throw err;
     // optional metadata source
   }
   dbgVerbose(`metadata resolved payload for ${h}`, out);
 
   dbg("metadata resolved", {
     hash: h,
+    name: out.name || out.filename || "",
     tool: out.tool,
     keywordsCount: Array.isArray(out.keywords) ? out.keywords.length : 0,
+    groupsCount: Array.isArray(out.groups) ? out.groups.length : 0,
     installOnEnrollment: out.installOnEnrollment,
     installOnConnection: out.installOnConnection,
   });
@@ -542,23 +877,66 @@ async function updateDataPackageMetadata(hash, patch = {}) {
 
   if (patch.tool != null) {
     const tool = String(patch.tool || "").trim();
-    await client.put(`/Marti/api/sync/metadata/${encodeURIComponent(h)}/tool`, tool, {
-      headers: { "Content-Type": "text/plain; charset=utf-8", Accept: "application/json" },
-    });
+    await client.put(
+      `/Marti/api/sync/metadata/${encodeURIComponent(h)}/tool`,
+      tool,
+      metadataStringPutConfig()
+    );
     out.tool = tool;
   }
 
   if (patch.keywords != null) {
-    const keywords = Array.isArray(patch.keywords)
-      ? patch.keywords
-      : String(patch.keywords || "")
-          .split(",")
-          .map((x) => x.trim())
-          .filter(Boolean);
+    const keywords = normalizeKeywordList(patch.keywords);
     await client.put(`/Marti/api/sync/metadata/${encodeURIComponent(h)}/keywords`, keywords, {
       headers: { "Content-Type": "application/json", Accept: "application/json" },
     });
     out.keywords = keywords;
+  }
+
+  if (patch.groups != null) {
+    const groups = normalizeGroupsList(patch.groups);
+    // MetadataApi expects a JSON string body (same as name/tool). Groups are
+    // preferably set at upload via missionupload `Groups` query params; this
+    // path is for edit/retry.
+    await client.put(
+      `/Marti/api/sync/metadata/${encodeURIComponent(h)}/groups`,
+      groupsMetadataValue(groups),
+      metadataStringPutConfig()
+    );
+    out.groups = groups;
+  }
+
+  const title = String(patch.title || patch.name || patch.filename || "").trim();
+  if (title) {
+    // Resource exposes both name and filename; set both for TAK UI consistency.
+    await client.put(
+      `/Marti/api/sync/metadata/${encodeURIComponent(h)}/name`,
+      title,
+      metadataStringPutConfig()
+    );
+    try {
+      await client.put(
+        `/Marti/api/sync/metadata/${encodeURIComponent(h)}/filename`,
+        title,
+        metadataStringPutConfig()
+      );
+    } catch (_) {
+      /* some TAK builds only accept name */
+    }
+    out.title = title;
+    out.name = title;
+    out.filename = title;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(patch, "expiration")) {
+    const expirationMs = parseExpirationMillis(patch.expiration);
+    if (expirationMs != null) {
+      await client.put(`/Marti/api/sync/metadata/${encodeURIComponent(h)}/expiration`, null, {
+        params: { expiration: expirationMs },
+        headers: { Accept: "application/json" },
+      });
+      out.expiration = expirationMs;
+    }
   }
 
   // OTS-specific flags; if endpoint/build does not support it we continue.
@@ -596,6 +974,17 @@ module.exports = {
   uploadDataPackage,
   getDataPackageMetadata,
   updateDataPackageMetadata,
+  normalizeGroupsList,
+  normalizeKeywordList,
+  groupsMetadataValue,
+  buildMissionUploadParams,
+  metadataStringPutConfig,
+  parseExpirationMillis,
+  extractUploadHash,
+  packageNamesEqual,
+  packageRecordTitle,
+  pickPackageRecord,
+  planContentAddressedDelete,
   zipDownloadFilename,
   safeFilename,
 };

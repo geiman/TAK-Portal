@@ -9,6 +9,7 @@ const groupsService = require("../services/groups.service");
 const directoryRepo = require("../services/directoryRepo.service");
 const auditSvc = require("../services/auditLog.service");
 const agencyAbbrevRenameSvc = require("../services/agencyAbbrevRename.service");
+const agencyUsernameTokenRenameSvc = require("../services/agencyUsernameTokenRename.service");
 const agencyNameRenameSvc = require("../services/agencyNameRename.service");
 const countyNameRenameSvc = require("../services/countyNameRename.service");
 const stateCodeRenameSvc = require("../services/stateCodeRename.service");
@@ -17,54 +18,15 @@ const agencyDeleteSvc = require("../services/agencyDelete.service");
 const userRequestsSvc = require("../services/userRequests.service");
 const autoCreateGroupsSvc = require("../services/autoCreateGroups.service");
 const autoCreateDataSyncSvc = require("../services/autoCreateDataSync.service");
+const agencyAdminGroupSvc = require("../services/agencyAdminGroup.service");
 const upload = multer({ storage: multer.memoryStorage() });
 
 function getAgencyAdminGroupName(agency) {
-  const abbr = store.normalizeGroupPrefix(agency?.groupPrefix);
-  const countyAbbrev = String(agency?.countyAbbrev || "").trim().toUpperCase();
-  if (!abbr) return null;
-  if (countyAbbrev) {
-    return `authentik-${countyAbbrev}-${abbr}-AgencyAdmin`;
-  }
-  // Legacy pattern (no county abbreviation stored yet)
-  return `authentik-${abbr}-AgencyAdmin`;
+  return agencyAdminGroupSvc.getAgencyAdminGroupName(agency);
 }
 
 async function ensureAgencyAdminGroupExists(agency) {
-  const name = getAgencyAdminGroupName(agency);
-  if (!name) throw new Error("Agency abbreviation / short name is required");
-
-  // Create (idempotent-ish): if the group already exists, Authentik will reject.
-  // We treat "already exists" as success.
-  const attributes = {
-    created_at: new Date().toISOString(),
-    created_type: "Agency",
-    created_type_detail: String(agency?.name || agency?.groupPrefix || "").trim() || null,
-    description: `Agency admin group for ${String(agency?.name || agency?.groupPrefix || "").trim()}`,
-  };
-
-  try {
-    await groupsService.createGroup(name, { attributes });
-    return { created: true, name };
-  } catch (err) {
-    const msg = String(err?.response?.data?.detail || err?.response?.data || err?.message || "");
-    // Common Authentik duplicate patterns include "unique" / "already exists".
-    const lower = msg.toLowerCase();
-    if (lower.includes("already") || lower.includes("exists") || lower.includes("unique")) {
-      try {
-        const existing = await getGroupByNameUnfiltered(name);
-        if (existing && store.isAgencyOwnedGroup(existing, agency)) {
-          return { created: false, name };
-        }
-      } catch (_) {
-        // fall through
-      }
-      throw new Error(
-        `Authentik group "${name}" already exists and is not owned by this agency`
-      );
-    }
-    throw err;
-  }
+  return agencyAdminGroupSvc.ensureAgencyAdminGroupExists(agency);
 }
 
 // Hidden prefixes (often including "authentik-") apply to paged /api/groups search.
@@ -138,6 +100,11 @@ function validateAgency(a) {
   if (!a.name) return "Name is required";
   if (!a.state) return "State is required";
   if (!a.suffix) return "Username suffix is required";
+  const suffixErr = accessSvc.validateTakUsernameToken(
+    a.suffix,
+    "Username Agency Identifier"
+  );
+  if (suffixErr) return suffixErr;
   const gpErr = store.validateGroupPrefix(a.groupPrefix);
   if (gpErr) return gpErr;
   if (!a.color) return "Agency color is required";
@@ -225,6 +192,7 @@ router.get("/with-counts", async (req, res) => {
         id,
         _id: id,
         autoApproveRequests: a.autoApproveRequests === true,
+        hideFromRequestAccess: a.hideFromRequestAccess === true,
         hasDefaultTemplate: store.agencyHasDefaultTemplate(a?.suffix),
       };
     });
@@ -241,9 +209,11 @@ function csvEscapeCell(value) {
   return s;
 }
 
+const MAX_IMPORT_CSV_LINES = 20000;
+
 /** Minimal CSV line parser (supports quotes / escaped quotes). */
 function parseCsvLine(line) {
-  const raw = String(line ?? "");
+  const raw = String(line ?? "").slice(0, 20000);
   const out = [];
   let cur = "";
   let inQuotes = false;
@@ -427,6 +397,34 @@ router.get("/:index/admin-group", async (req, res) => {
     return res.json({ group: g });
   } catch (err) {
     return res.status(500).json({ error: err?.response?.data || err?.message || "Failed to resolve admin group" });
+  }
+});
+
+// Create the AgencyAdmin Authentik group when missing (idempotent).
+// Edit-agency Save uses field-specific endpoints and does not hit PUT /:index,
+// so the UI calls this explicitly on every Save Changes.
+router.post("/:index/ensure-admin-group", async (req, res) => {
+  try {
+    const idx = Number(req.params.index);
+    const agencies = store.load();
+    if (!Number.isInteger(idx) || !agencies[idx]) {
+      return res.status(404).json({ error: "Not found" });
+    }
+
+    const a = agencies[idx];
+    if (!accessSvc.isSuffixAllowed(req.authentikUser, a.suffix)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const result = await ensureAgencyAdminGroupExists(a);
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    return res.status(400).json({
+      error:
+        err?.response?.data ||
+        err?.message ||
+        "Failed to ensure agency admin group",
+    });
   }
 });
 
@@ -762,7 +760,8 @@ router.post("/import-csv", upload.single("file"), async (req, res) => {
     const skipped = [];
     const failed = [];
 
-    for (let i = 1; i < lines.length; i++) {
+    const lineLimit = Math.min(lines.length, MAX_IMPORT_CSV_LINES);
+    for (let i = 1; i < lineLimit; i++) {
       const parts = parseCsvLine(lines[i]);
       const line = i + 1;
 
@@ -795,11 +794,6 @@ router.post("/import-csv", upload.single("file"), async (req, res) => {
       const rowErrors = [];
       const baseErr = validateAgency(candidate);
       if (baseErr) rowErrors.push(baseErr);
-      if (candidate.suffix && !/^[a-z0-9_-]+$/.test(candidate.suffix)) {
-        rowErrors.push(
-          "Username identifier can only contain lowercase letters, numbers, dashes, and underscores"
-        );
-      }
       if (candidate.state && !ALLOWED_STATES.has(candidate.state)) {
         rowErrors.push(`Invalid state "${candidate.state}"`);
       }
@@ -1280,6 +1274,93 @@ router.post("/:index/rename-group-prefix", async (req, res) => {
   }
 });
 
+router.post("/:index/rename-username-token", async (req, res) => {
+  try {
+    const idx = Number(req.params.index);
+    const agencies = store.load();
+    if (!Number.isInteger(idx) || !agencies[idx]) {
+      return res.status(404).json({ error: "Not found" });
+    }
+
+    const agency = agencies[idx];
+    if (!accessSvc.isSuffixAllowed(req.authentikUser, agency.suffix)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const scope = String(req.body?.scope || "").trim().toLowerCase();
+    if (scope !== "future" && scope !== "existing") {
+      return res.status(400).json({ error: 'scope must be "future" or "existing"' });
+    }
+
+    const validationErr = agencyUsernameTokenRenameSvc.validateNewUsernameToken(
+      req.body?.suffix != null ? req.body.suffix : agency.suffix
+    );
+    if (validationErr) {
+      return res.status(400).json({ error: validationErr });
+    }
+
+    const result = await agencyUsernameTokenRenameSvc.renameAgencyUsernameToken(idx, {
+      suffix: req.body?.suffix,
+      usernameTokenPlacement: req.body?.usernameTokenPlacement,
+      scope,
+    });
+
+    auditSvc.logEvent({
+      actor: req.authentikUser || null,
+      request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
+      action: "RENAME_AGENCY_USERNAME_TOKEN",
+      targetType: "agency",
+      targetId: String(result.newSuffix || agency.suffix || ""),
+      details: {
+        agencyName: result.agencyName || agency.name,
+        scope: result.scope,
+        before: {
+          suffix: result.oldSuffix,
+          usernameTokenPlacement: result.oldPlacement,
+        },
+        after: {
+          suffix: result.newSuffix,
+          usernameTokenPlacement: result.newPlacement,
+        },
+        usersMatched: result.usersMatched,
+        usersUpdated: result.usersUpdated,
+        usersRenamed: result.usersRenamed,
+        templatesUpdated: result.templatesUpdated,
+        requestsUpdated: result.requestsUpdated,
+        emailsSent: result.emailsSent,
+        skipped: !!result.skipped,
+      },
+    });
+
+    return res.json({
+      success: true,
+      skipped: !!result.skipped,
+      scope: result.scope,
+      oldSuffix: result.oldSuffix,
+      newSuffix: result.newSuffix,
+      oldPlacement: result.oldPlacement,
+      newPlacement: result.newPlacement,
+      usersMatched: result.usersMatched,
+      usersUpdated: result.usersUpdated,
+      usersRenamed: result.usersRenamed,
+      templatesUpdated: result.templatesUpdated,
+      requestsUpdated: result.requestsUpdated,
+      emailsSent: result.emailsSent,
+      emailFailures: result.emailFailures || [],
+    });
+  } catch (err) {
+    const msg =
+      err?.response?.data?.detail ||
+      err?.response?.data ||
+      err?.message ||
+      "Failed to rename agency username identifier";
+    const status = /already exists|required|must be|collision|locked|badge/i.test(String(msg))
+      ? 400
+      : 500;
+    return res.status(status).json({ error: msg });
+  }
+});
+
 router.put("/:index", async (req, res) => {
   const idx = Number(req.params.index);
   const agencies = store.load();
@@ -1295,6 +1376,7 @@ router.put("/:index", async (req, res) => {
   if (!("lookupEnabled" in body)) a.lookupEnabled = existing.lookupEnabled;
   if (!("lookupDomain" in body)) a.lookupDomain = existing.lookupDomain;
   if (!("autoApproveRequests" in body)) a.autoApproveRequests = existing.autoApproveRequests === true;
+  if (!("hideFromRequestAccess" in body)) a.hideFromRequestAccess = existing.hideFromRequestAccess === true;
   if (!("isActive" in body)) a.isActive = existing.isActive;
   if (!("usernameTokenPlacement" in body) && !("usernameSuffixPlacement" in body)) {
     a.usernameTokenPlacement = accessSvc.normalizeUsernameTokenPlacement(
@@ -1337,6 +1419,7 @@ router.put("/:index", async (req, res) => {
   }
 
   const before = agencies[idx];
+  store.syncAutoApproveForMissingDomains(a);
   agencies[idx] = a;
   store.save(agencies);
 
@@ -1739,6 +1822,7 @@ router.post("/:index/lookup/domain", (req, res) => {
   const agency = agencies[idx];
   const beforeDomain = String(agency.lookupDomain || "");
   agencies[idx].lookupDomain = normalized;
+  const autoApproveCleared = store.syncAutoApproveForMissingDomains(agencies[idx]);
 
   store.save(agencies);
 
@@ -1752,10 +1836,15 @@ router.post("/:index/lookup/domain", (req, res) => {
       beforeDomain,
       afterDomain: normalized,
       lookupEnabled: agency.lookupEnabled === true,
+      autoApproveCleared: autoApproveCleared === true,
     },
   });
 
-  return res.json({ success: true, lookupDomain: normalized });
+  return res.json({
+    success: true,
+    lookupDomain: normalized,
+    autoApproveRequests: agencies[idx].autoApproveRequests === true,
+  });
 });
 
 // Enable Lookup (by index). Domains from body.lookupDomain or legacy body.domain (comma-separated).
@@ -1847,7 +1936,7 @@ router.post("/:index/lookup/disable", (req, res) => {
 });
 
 
-// Enable auto-approve of matching Request Access submissions (requires a default template).
+// Enable auto-approve of matching Request Access submissions (requires domains + default template).
 router.post("/:index/auto-approve/enable", (req, res) => {
   const idx = Number(req.params.index);
   if (!Number.isInteger(idx)) {
@@ -1914,6 +2003,68 @@ router.post("/:index/auto-approve/disable", (req, res) => {
   });
 
   return res.json({ success: true, autoApproveRequests: false });
+});
+
+
+// Hide agency from the public Request Access dropdown.
+router.post("/:index/hide-from-request-access/enable", (req, res) => {
+  const idx = Number(req.params.index);
+  if (!Number.isInteger(idx)) {
+    return res.status(400).json({ error: "Invalid agency index" });
+  }
+
+  const agencies = store.load();
+  if (!agencies[idx]) {
+    return res.status(404).json({ error: "Agency not found" });
+  }
+
+  const agency = agencies[idx];
+  agencies[idx].hideFromRequestAccess = true;
+  store.save(agencies);
+
+  auditSvc.logEvent({
+    actor: req.authentikUser || null,
+    request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
+    action: "ENABLE_AGENCY_HIDE_FROM_REQUEST_ACCESS",
+    targetType: "agency",
+    targetId: String(agency?.suffix || ""),
+    details: {
+      summary: `Hid agency ${agency?.name || agency?.suffix || ""} from Request Access.`,
+    },
+  });
+
+  return res.json({ success: true, hideFromRequestAccess: true });
+});
+
+
+// Show agency again on the public Request Access dropdown.
+router.post("/:index/hide-from-request-access/disable", (req, res) => {
+  const idx = Number(req.params.index);
+  if (!Number.isInteger(idx)) {
+    return res.status(400).json({ error: "Invalid agency index" });
+  }
+
+  const agencies = store.load();
+  if (!agencies[idx]) {
+    return res.status(404).json({ error: "Agency not found" });
+  }
+
+  const agency = agencies[idx];
+  agencies[idx].hideFromRequestAccess = false;
+  store.save(agencies);
+
+  auditSvc.logEvent({
+    actor: req.authentikUser || null,
+    request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
+    action: "DISABLE_AGENCY_HIDE_FROM_REQUEST_ACCESS",
+    targetType: "agency",
+    targetId: String(agency?.suffix || ""),
+    details: {
+      summary: `Showed agency ${agency?.name || agency?.suffix || ""} on Request Access.`,
+    },
+  });
+
+  return res.json({ success: true, hideFromRequestAccess: false });
 });
 
 module.exports = router;

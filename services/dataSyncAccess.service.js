@@ -14,10 +14,6 @@ const dataSyncSvc = require("./dataSync.service");
 const dataPackagesSvc = require("./dataPackages.service");
 const packageKind = require("./packageKind.service");
 const mutualAidStore = require("./mutualAid.store");
-const { getString } = require("./env");
-
-/** Authentik / TAK display prefix for MA-created channels (not hidden on Data Sync for global admins). */
-const MUTUAL_AID_GROUP_PREFIX = "ma -";
 
 function canonicalGroupKey(name) {
   let n = String(name || "").trim().toLowerCase();
@@ -48,31 +44,11 @@ function isAuthentikAgencyAdminGroupName(name) {
   return /-AgencyAdmin$/i.test(String(name || "").trim());
 }
 
-function getDataSyncHiddenPrefixes() {
-  return String(getString("GROUPS_HIDDEN_PREFIXES", "") || "")
-    .split(",")
-    .map((p) => String(p || "").trim().toLowerCase())
-    .filter(Boolean)
-    .filter((p) => p !== MUTUAL_AID_GROUP_PREFIX);
-}
-
 /** Match Groups page visibility for global admins; MA channels remain selectable on Data Sync. */
 function filterAuthentikGroupsForGlobalAdminDataSync(authUser, allGroups) {
+  const portalHidden = require("./portalHidden.util");
   let filtered = accessSvc.filterGroupsForUser(authUser, allGroups);
-
-  const hiddenPrefixes = getDataSyncHiddenPrefixes();
-
-  if (hiddenPrefixes.length) {
-    filtered = filtered.filter((g) => {
-      const raw = String(g?.name || "").trim().toLowerCase();
-      const withoutTak = raw.startsWith("tak_") ? raw.slice(4) : raw;
-      return !hiddenPrefixes.some(
-        (prefix) => raw.startsWith(prefix) || withoutTak.startsWith(prefix)
-      );
-    });
-  }
-
-  return filtered;
+  return filtered.filter((g) => !portalHidden.isGroupHidden(g, { includeMutualAid: true }));
 }
 
 /**
@@ -101,7 +77,7 @@ async function getGlobalAdminGroupDisplayNames(authUser) {
 }
 
 /** Ensure every group referenced by mutual aid appears in the global-admin Data Sync dropdown. */
-function mergeMutualAidGroupNames(byKey, takByKey) {
+function mergeMutualAidGroupNames(byKey) {
   const seenNames = new Set();
   for (const item of mutualAidStore.load()) {
     const name = String(item?.groupName || "").trim();
@@ -112,8 +88,7 @@ function mergeMutualAidGroupNames(byKey, takByKey) {
 
     const k = canonicalGroupKey(name);
     if (!k || byKey.has(k)) continue;
-    const display = takByKey.get(k) || takDisplayName(name) || name;
-    byKey.set(k, display);
+    byKey.set(k, takDisplayName(name) || name);
   }
 }
 
@@ -159,6 +134,49 @@ function resolveMutualAidAllowedGroups(userGroupNames, maRecords) {
 
 function getMutualAidAllowedGroupsForUser(authUser) {
   return resolveMutualAidAllowedGroups(authUser?.groups, mutualAidStore.load());
+}
+
+/**
+ * Unique MA channel groups from records the caller may manage (owner or delegated).
+ * @param {Array} maRecords
+ * @param {(item: object) => boolean} isManaged
+ * @returns {Array<{ authentikName, takDisplayName, canonicalKey, agencySuffix, groupPrefix, mutualAid, managed }>}
+ */
+function resolveManagedMutualAidGroups(maRecords, isManaged) {
+  const byKey = new Map();
+  const predicate = typeof isManaged === "function" ? isManaged : () => false;
+  for (const item of Array.isArray(maRecords) ? maRecords : []) {
+    if (!predicate(item)) continue;
+    const name = String(item?.groupName || "").trim();
+    if (!name) continue;
+    const canonicalKey = canonicalGroupKey(name);
+    if (!canonicalKey || byKey.has(canonicalKey)) continue;
+    byKey.set(canonicalKey, {
+      authentikName: name,
+      takDisplayName: takDisplayName(name),
+      canonicalKey,
+      agencySuffix: null,
+      groupPrefix: null,
+      mutualAid: true,
+      managed: true,
+    });
+  }
+  return Array.from(byKey.values());
+}
+
+/**
+ * MA channels an agency / multi-agency admin owns or has been delegated —
+ * used for Data Sync dropdown + mission access (admins are not group members).
+ */
+function getManagedMutualAidGroupsForUser(authUser) {
+  if (!authUser) return [];
+  const access = accessSvc.getAgencyAccess(authUser);
+  if (access.isGlobalAdmin) return [];
+  // Lazy require avoids circular load with mutualAid.service.
+  const mutualAidSvc = require("./mutualAid.service");
+  return resolveManagedMutualAidGroups(mutualAidStore.load(), (item) =>
+    mutualAidSvc.canViewMutualAid(authUser, item)
+  );
 }
 
 function entryToGroupName(entry) {
@@ -233,9 +251,30 @@ function resolveAssignmentMetaForGroup(rawGroupName) {
 
 function enrichMissionAssignmentMeta(mission) {
   if (!mission || typeof mission !== "object") return mission;
-  const groupName = missionSingleGroupName(mission);
-  if (!groupName) return mission;
-  return { ...mission, ...resolveAssignmentMetaForGroup(groupName) };
+  const groupNames = extractMissionGroupNames(mission);
+  if (!groupNames.length) return mission;
+
+  // Resolve through rename aliases so Channels column tracks Authentik renames
+  // even when Marti still holds a prior CN briefly (or after a missed propagate).
+  let aliasResolve = (n) => takDisplayName(n) || n;
+  try {
+    const groupRenameAlias = require("./groupRenameAlias.store");
+    aliasResolve = (n) => {
+      const resolved = groupRenameAlias.resolve(n);
+      return takDisplayName(resolved) || resolved || n;
+    };
+  } catch (_) {}
+
+  const assignedGroups = groupNames.map((n) => aliasResolve(n)).filter(Boolean);
+  const displayNames = groupNames.map((n) => aliasResolve(n));
+  const single =
+    displayNames.length === 1 ? resolveAssignmentMetaForGroup(displayNames[0]) : null;
+  return {
+    ...mission,
+    assignedGroups,
+    assignedGroup: single ? single.assignedGroup : null,
+    assignedAgencyName: single ? single.assignedAgencyName : null,
+  };
 }
 
 function enrichMissionListAssignmentMeta(list) {
@@ -326,6 +365,11 @@ async function getAllowedCanonicalKeySet(authUser, options = {}) {
   const allowed = await buildAgencyAllowedGroups(authUser);
   if (allowed === null) return null;
   const keys = new Set(allowed.map((g) => g.canonicalKey));
+  // Owner / delegated MA channels (Data Sync + mission CRUD for agency admins).
+  for (const ma of getManagedMutualAidGroupsForUser(authUser)) {
+    keys.add(ma.canonicalKey);
+  }
+  // Optional: MA channels the user belongs to (map overlay).
   if (options.includeMutualAid) {
     for (const ma of getMutualAidAllowedGroupsForUser(authUser)) {
       keys.add(ma.canonicalKey);
@@ -341,7 +385,8 @@ async function getAllowedTakGroupNameSet(authUser) {
 
 /**
  * Group names for the create/edit dropdown.
- * Agency admins: agency-specific groups; prefer TAK server spelling when present.
+ * Authentik is the source of truth for labels (Groups page spelling).
+ * Optional TAK payload is diagnostics-only and must not override Authentik names.
  */
 async function resolveGroupsForUser(authUser, takPayload) {
   const access = accessSvc.getAgencyAccess(authUser);
@@ -359,17 +404,11 @@ async function resolveGroupsForUser(authUser, takPayload) {
     for (const name of authentikNames) {
       const k = canonicalGroupKey(name);
       if (!k) continue;
-      byKey.set(k, takByKey.get(k) || name);
-    }
-
-    // Include any TAK-only groups not mirrored in Authentik (exclude _ / tak_ raw names).
-    for (const t of filterGlobalAdminGroupNames(takNames)) {
-      const k = canonicalGroupKey(t);
-      if (k && !byKey.has(k)) byKey.set(k, t);
+      byKey.set(k, name);
     }
 
     const beforeMaMerge = byKey.size;
-    mergeMutualAidGroupNames(byKey, takByKey);
+    mergeMutualAidGroupNames(byKey);
 
     const groups = Array.from(byKey.values())
       .filter((n) => !String(n || "").trim().toLowerCase().startsWith("cn="))
@@ -378,8 +417,13 @@ async function resolveGroupsForUser(authUser, takPayload) {
       groups,
       debug: {
         scope: "global",
+        sourceOfTruth: "authentik",
         authentikGroupCount: authentikNames.length,
         takGroupCount: takNames.length,
+        takOnlyIgnoredCount: filterGlobalAdminGroupNames(takNames).filter((t) => {
+          const k = canonicalGroupKey(t);
+          return k && !byKey.has(k);
+        }).length,
         mutualAidGroupsAdded: byKey.size - beforeMaMerge,
         visibleGroupCount: groups.length,
       },
@@ -387,23 +431,34 @@ async function resolveGroupsForUser(authUser, takPayload) {
   }
 
   const allowed = await buildAgencyAllowedGroups(authUser);
+  const managedMa = getManagedMutualAidGroupsForUser(authUser);
   const resolved = [];
   const matchDetails = [];
+  const seenKeys = new Set();
 
-  for (const ag of allowed) {
-    const fromTak = takByKey.get(ag.canonicalKey);
-    const chosen = fromTak || ag.takDisplayName;
+  const pushGroup = (entry, source) => {
+    const chosen = entry.takDisplayName;
+    if (!entry.canonicalKey || seenKeys.has(entry.canonicalKey) || !chosen) return;
+    seenKeys.add(entry.canonicalKey);
     resolved.push(chosen);
     matchDetails.push({
-      authentikName: ag.authentikName,
-      takDisplayName: ag.takDisplayName,
-      canonicalKey: ag.canonicalKey,
-      matchedTakName: fromTak || null,
+      authentikName: entry.authentikName,
+      takDisplayName: entry.takDisplayName,
+      canonicalKey: entry.canonicalKey,
+      matchedTakName: takByKey.get(entry.canonicalKey) || null,
       chosenForUi: chosen,
+      source,
     });
+  };
+
+  for (const ag of allowed) {
+    pushGroup(ag, "agency");
+  }
+  for (const ma of managedMa) {
+    pushGroup(ma, "mutual_aid");
   }
 
-  const groups = [...new Set(resolved)]
+  const groups = resolved
     .filter((n) => !String(n || "").trim().toLowerCase().startsWith("cn="))
     .sort((a, b) => a.localeCompare(b));
 
@@ -411,8 +466,10 @@ async function resolveGroupsForUser(authUser, takPayload) {
     groups,
     debug: {
       scope: "agency",
+      sourceOfTruth: "authentik",
       allowedAgencySuffixes: access.allowedAgencySuffixes || [],
       authentikAllowedCount: allowed.length,
+      managedMutualAidCount: managedMa.length,
       takGroupCount: takNames.length,
       takSample: takNames.slice(0, 12),
       resolvedGroupCount: groups.length,
@@ -466,15 +523,6 @@ function filterMissionsPayload(payload, allowedKeySet) {
     return { ...payload, data: filterMissionsForAccess(payload.data, allowedKeySet) };
   }
   return payload;
-}
-
-function assertSingleGroupBody(body) {
-  const groups = Array.isArray(body?.groups) ? body.groups : [];
-  if (groups.length > 1) {
-    const err = new Error("Only one group is allowed per Data Sync mission.");
-    err.code = "MULTIPLE_GROUPS";
-    throw err;
-  }
 }
 
 function assertGroupAllowed(body, allowedKeySet) {
@@ -543,10 +591,29 @@ function filterFileSyncPackagesForAccess(packages, allowedKeySet) {
   });
 }
 
+/** Data Package Manager rows (excludes Data Sync archive/mission file-sync). */
+function filterDataPackagesForAccess(packages, allowedKeySet) {
+  const list = Array.isArray(packages) ? packages : [];
+  return list.filter((pkg) => {
+    if (!packageKind.isDataPackageRecord(pkg)) return false;
+    return packageAllowedForAccess(pkg, allowedKeySet);
+  });
+}
+
 async function listFileSyncPackagesForUser(authUser) {
   const allowedKeySet = await getAllowedCanonicalKeySet(authUser);
   const data = await dataPackagesSvc.listDataPackages({});
   const items = filterFileSyncPackagesForAccess(data.items || [], allowedKeySet);
+  return {
+    items,
+    source: data.source || "marti_files_metadata",
+  };
+}
+
+async function listDataPackagesForUser(authUser) {
+  const allowedKeySet = await getAllowedCanonicalKeySet(authUser);
+  const data = await dataPackagesSvc.listDataPackages({});
+  const items = filterDataPackagesForAccess(data.items || [], allowedKeySet);
   return {
     items,
     source: data.source || "marti_files_metadata",
@@ -564,6 +631,29 @@ async function assertFileSyncPackageAllowed(authUser, hash) {
   const record = (data.items || []).find(
     (x) => String(x.hash || "").trim().toLowerCase() === h.toLowerCase()
   );
+  if (!record) {
+    const err = new Error("Forbidden");
+    err.code = "FORBIDDEN";
+    throw err;
+  }
+  return record;
+}
+
+async function assertDataPackageAllowed(authUser, hash, options = {}) {
+  const h = String(hash || "").trim();
+  if (!h) {
+    const err = new Error("Forbidden");
+    err.code = "FORBIDDEN";
+    throw err;
+  }
+  const nameHint = String(
+    options.name || options.filename || options.fileName || options.title || ""
+  ).trim();
+  const data = await listDataPackagesForUser(authUser);
+  const record = dataPackagesSvc.pickPackageRecord(data.items || [], {
+    hash: h,
+    name: nameHint,
+  });
   if (!record) {
     const err = new Error("Forbidden");
     err.code = "FORBIDDEN";
@@ -628,24 +718,12 @@ function isPermanentDeleteFileSyncRecord(record) {
   );
 }
 
+/** Exact name match only (case-insensitive, optional .zip). No prefix/includes. */
 function fileSyncNameMatchesMission(missionName, filename) {
   const want = normalizeArchiveName(missionName);
   const fileKey = normalizeArchiveName(filename);
   if (!want || !fileKey) return false;
-  if (fileKey === want) return true;
-  if (fileKey.startsWith(want) || want.startsWith(fileKey)) return true;
-  const rawWant = String(missionName || "")
-    .trim()
-    .replace(/\.zip$/i, "")
-    .toLowerCase();
-  const rawFile = String(filename || "")
-    .trim()
-    .replace(/\.zip$/i, "")
-    .toLowerCase();
-  if (rawWant && rawFile && (rawFile.includes(rawWant) || rawWant.includes(rawFile))) {
-    return true;
-  }
-  return false;
+  return fileKey === want;
 }
 
 function findMatchingFileSyncPackagesForMission(missionName, mission, packages, allowedKeySet, opts) {
@@ -837,6 +915,7 @@ async function buildAccessDebug(authUser) {
   const allowedKeySet = allowed === null ? null : new Set(allowed.map((g) => g.canonicalKey));
   const mapMissionKeySet = await getAllowedCanonicalKeySet(authUser, MAP_MISSION_ACCESS);
   const mutualAidAllowed = getMutualAidAllowedGroupsForUser(authUser);
+  const mutualAidManaged = getManagedMutualAidGroupsForUser(authUser);
   const resolved = await resolveGroupsForUser(authUser, takGroupsRaw);
 
   const missionFilterPreview = missionsRaw.map((m) => ({
@@ -859,6 +938,7 @@ async function buildAccessDebug(authUser) {
     },
     authentikAllowedGroups: allowed,
     mutualAidAllowedGroups: mutualAidAllowed,
+    mutualAidManagedGroups: mutualAidManaged,
     resolvedUiGroups: resolved.groups,
     resolvedDebug: resolved.debug,
     missions: {
@@ -885,6 +965,8 @@ module.exports = {
   MAP_MISSION_ACCESS,
   getMutualAidAllowedGroupsForUser,
   resolveMutualAidAllowedGroups,
+  getManagedMutualAidGroupsForUser,
+  resolveManagedMutualAidGroups,
   getAllowedTakGroupNameSet,
   getAllowedCanonicalKeySet,
   resolveGroupsForUser,
@@ -892,13 +974,15 @@ module.exports = {
   filterGroupsPayload,
   filterMissionsPayload,
   filterFileSyncPackagesForAccess,
+  filterDataPackagesForAccess,
   listFileSyncPackagesForUser,
+  listDataPackagesForUser,
   assertFileSyncPackageAllowed,
+  assertDataPackageAllowed,
   permanentlyDeleteMission,
   permanentlyDeleteMissionForUser,
   detachMissionFromGeofences,
   extractPackageGroupNames,
-  assertSingleGroupBody,
   assertGroupAllowed,
   assertMissionReadable,
   unwrapMission,
@@ -906,4 +990,7 @@ module.exports = {
   buildAccessDebug,
   isHiddenGlobalAdminGroupName,
   filterGlobalAdminGroupNames,
+  normalizeArchiveName,
+  fileSyncNameMatchesMission,
+  findMatchingFileSyncPackagesForMission,
 };

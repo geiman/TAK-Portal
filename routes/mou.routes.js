@@ -1,7 +1,7 @@
 const path = require("path");
 const express = require("express");
 const multer = require("multer");
-const archiver = require("archiver");
+const { createZipArchive } = require("../services/zipArchive");
 const mouService = require("../services/mouService");
 const mouScheduler = require("../services/mouScheduler");
 const auditSvc = require("../services/auditLog.service");
@@ -13,6 +13,7 @@ const { getBool } = require("../services/env");
 const {
   USER_AGREEMENT_SESSION_COOKIE,
   buildAgreementSessionValue,
+  recordAgreementAcceptance,
 } = require("../services/userAgreementSession.service");
 
 const router = express.Router();
@@ -357,12 +358,15 @@ function buildMoUSignPageUrls(stream, versionRecord, agencySuffix) {
   };
 }
 
+const RESERVED_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function parseAgencySigningPayload(body, agencySuffixes) {
-  const agencySigning = {};
+  // No prototype: keys come from request-controlled agency suffixes.
+  const agencySigning = Object.create(null);
   const suffixes = Array.isArray(agencySuffixes) ? agencySuffixes : [];
   for (const suffix of suffixes) {
     const safeSuffix = String(suffix || "").trim().toLowerCase();
-    if (!safeSuffix) continue;
+    if (!safeSuffix || RESERVED_OBJECT_KEYS.has(safeSuffix)) continue;
     const modeRaw = String(body?.[`signingMode_${safeSuffix}`] || "")
       .trim()
       .toLowerCase();
@@ -702,7 +706,7 @@ router.get("/mou", requireMouEnabled, requireMouPermission, async (req, res) => 
       buildContentDisposition("attachment", "mou-signed-documents.zip")
     );
 
-    const archive = archiver("zip", { zlib: { level: 9 } });
+    const archive = createZipArchive({ zlib: { level: 9 } });
     archive.on("error", (err) => {
       console.error("MOU signature zip export error:", err);
       if (!res.headersSent) {
@@ -1555,6 +1559,8 @@ router.post("/api/mou/user-agreement/accept", requireMouEnabled, (req, res) => {
       return res.json({ success: true });
     }
     const agreement = mouService.getCurrentUserAgreement().current;
+    // Persist so CloudTAK bridge / Locator plugin calls (no browser cookie) also clear the gate.
+    recordAgreementAcceptance(req.authentikUser, agreement, { source: "portal-ui" });
     res.cookie(USER_AGREEMENT_SESSION_COOKIE, buildAgreementSessionValue(req, req.authentikUser, agreement), {
       httpOnly: true,
       sameSite: "lax",
@@ -1628,7 +1634,7 @@ router.get("/admin/mou/:mouId/history.zip", requireMouEnabled, requireMouPermiss
         buildContentDisposition("attachment", `${baseName}-${agencyId}-signed-history.zip`)
       );
 
-      const archive = archiver("zip", { zlib: { level: 9 } });
+      const archive = createZipArchive({ zlib: { level: 9 } });
       archive.on("error", (err) => {
         console.error("MOU history zip export error:", err);
         if (!res.headersSent) {
@@ -1978,7 +1984,7 @@ router.get("/admin/mou/archive/:archiveId/view", requireMouEnabled, requireMouPe
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     return res.send(out.html || "<p>Signed document not found.</p>");
   } catch (err) {
-    return res.status(404).send(err?.message || "Archived document not found.");
+    return sendPlainError(res, 404, err?.message || "Archived document not found.");
   }
 });
 
@@ -1995,7 +2001,7 @@ router.get("/admin/mou/archive/:archiveId/pdf", requireMouEnabled, requireMouPer
     );
     return res.send(pdf.buffer);
   } catch (err) {
-    return res.status(404).send(err?.message || "Archived signed PDF not found.");
+    return sendPlainError(res, 404, err?.message || "Archived signed PDF not found.");
   }
 });
 
@@ -2028,7 +2034,7 @@ router.get("/admin/mou/archive/:archiveId/document", requireMouEnabled, requireM
     }
     return res.send(out.html);
   } catch (err) {
-    return res.status(404).send(err?.message || "Archived document not found.");
+    return sendPlainError(res, 404, err?.message || "Archived document not found.");
   }
 });
 
@@ -2484,14 +2490,37 @@ router.get("/admin/mou/compliance", requireMouEnabled, requireMouPermission, (re
   return res.redirect("/mou");
 });
 
+/**
+ * Only a short single-line message reaches the browser; stack frames, file paths and
+ * multi-line details stay in the server log.
+ */
+/** Error text is sent as text/plain so a message that echoes request input can never render as HTML. */
+function sendPlainError(res, status, message) {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.type("text/plain");
+  // Fixed text per status: the caller's message (which can echo request input) is not sent.
+  void message;
+  const text = status === 404 ? "Not found." : status === 403 ? "Forbidden." : "Request could not be completed.";
+  return res.status(status).send(text);
+}
+
+function clientSafeErrorMessage(message) {
+  const m = String(message || "");
+  if (m.length > 200 || /\n|\bat\s+\S+\s+\(|[\\/][\w.-]+\.(js|ts|ejs)\b|node_modules/i.test(m)) {
+    return "Unable to open this sign link. Please try again or contact the sender.";
+  }
+  return m;
+}
+
 function renderExternalSignError(res, err, token) {
   const message = err?.message || String(err || "Unable to open sign link.");
+  if (err && err.stack) console.warn("[mou] external sign error: %s", String(err.stack));
   const linkUnavailable =
     /already been used|confirmation link|sign link not found|no longer valid|no longer accepts|not available|expired|invalid/i.test(
       message
     );
   return res.status(linkUnavailable ? 410 : 400).render("mou_external_sign", {
-    error: linkUnavailable ? "" : message,
+    error: linkUnavailable ? "" : clientSafeErrorMessage(message),
     success: "",
     token: token || "",
     stream: null,
@@ -2587,7 +2616,7 @@ router.get("/request-access/mou/:token/file", requireMouEnabled, (req, res) => {
     }
     return res.send(content.html);
   } catch (err) {
-    return res.status(404).send(err?.message || "Not found");
+    return sendPlainError(res, 404, err?.message || "Not found");
   }
 });
 
@@ -2729,7 +2758,7 @@ router.get(
       );
       return res.send(pdf.buffer);
     } catch (err) {
-      return res.status(404).send(err?.message || "Not found");
+      return sendPlainError(res, 404, err?.message || "Not found");
     }
   }
 );

@@ -1,4 +1,5 @@
 "use strict";
+const { escapeRegExp } = require("./safeRegex");
 
 const DIRECTIVE_HEADER =
   /^(route|handle|handle_path|handle_errors|redir|respond|reverse_proxy|forward_auth|basicauth|request_body|import|encode|header|uri|rewrite|root|file_server|php_fastcgi|log|tls|bind|metrics|map|vars)\b/;
@@ -93,7 +94,7 @@ function skipHeredoc(text, i) {
   if (!match) return i;
   const marker = match[1];
   const after = i + match[0].length;
-  const end = text.slice(after).search(new RegExp(`(?:^|\\n)[ \\t]*${marker}(?=\\s|$)`));
+  const end = text.slice(after).search(new RegExp(`(?:^|\\n)[ \\t]*${escapeRegExp(marker)}(?=\\s|$)`));
   if (end < 0) return text.length;
   return after + end + text.slice(after + end).indexOf(marker) + marker.length;
 }
@@ -524,6 +525,8 @@ HOST_PATH=${JSON.stringify(hostPath)}
 VIA=${JSON.stringify(via)}
 VALIDATE=${JSON.stringify(validateCmd)}
 RELOAD=${JSON.stringify(reloadCmd)}
+HELPER="\${CTAK_MARKETPLACE_HELPER:-/usr/local/libexec/tak-portal/marketplace-helper}"
+PRIV="\${CTAK_PRIV:-sudo}"
 case "\$HOST_PATH" in
   *Caddyfile*|*caddy*|*Caddy*) ;;
   *) echo "Refusing to edit \$HOST_PATH" >&2; exit 1 ;;
@@ -534,34 +537,108 @@ BAK="\${HOST_PATH}.bak-marketplace"
 cleanup() { rm -f "\$NEW"; }
 trap cleanup EXIT
 printf '%s' ${JSON.stringify(b64)} | base64 -d > "\$NEW" || { echo "Could not decode the updated Caddyfile" >&2; exit 1; }
+
+# Prefer fixed-verb marketplace-helper for host/systemd Caddy (/etc/caddy/…).
+# takwerx (infra-TAK) has NOPASSWD for the helper only — not for raw sudo cp.
+helper_can_run() {
+  [ -x "\$HELPER" ] || return 1
+  if "\$PRIV" -n "\$HELPER" version >/dev/null 2>&1; then return 0; fi
+  if [ -n "\${CTAK_SUDO_PASS:-}" ]; then
+    if printf '%s\\n' "\$CTAK_SUDO_PASS" | "\$PRIV" -S -p '' "\$HELPER" version >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  return 1
+}
+helper_apply_caddyfile() {
+  helper_can_run || return 1
+  case "\$HOST_PATH" in
+    /etc/caddy/Caddyfile|/etc/caddy/*/Caddyfile) ;;
+    *) return 1 ;;
+  esac
+  echo "elevate: marketplace-helper apply-caddyfile \$HOST_PATH"
+  if "\$PRIV" -n "\$HELPER" version >/dev/null 2>&1; then
+    "\$PRIV" -n "\$HELPER" apply-caddyfile "\$HOST_PATH" < "\$NEW"
+    return \$?
+  fi
+  printf '%s\\n' "\$CTAK_SUDO_PASS" | "\$PRIV" -S -p '' "\$HELPER" apply-caddyfile "\$HOST_PATH" < "\$NEW"
+  return \$?
+}
+if [ "\$VIA" != "docker" ] && helper_apply_caddyfile; then
+  exit 0
+fi
+
 copy_over() {
   local src="\$1" dest="\$2"
   if cp "\$src" "\$dest" 2>/dev/null; then return 0; fi
-  if sudo -n cp "\$src" "\$dest" 2>/dev/null; then return 0; fi
+  if "\$PRIV" -n cp "\$src" "\$dest" 2>/dev/null; then return 0; fi
   return 1
 }
 run_cmd() {
   local cmd="\$1"
   [ -n "\$cmd" ] || return 0
   if bash -lc "\$cmd"; then return 0; fi
-  if sudo -n bash -lc "\$cmd"; then return 0; fi
+  if "\$PRIV" -n bash -lc "\$cmd" 2>/dev/null; then return 0; fi
   return 1
 }
-cp -a "\$HOST_PATH" "\$BAK" 2>/dev/null || sudo -n cp -a "\$HOST_PATH" "\$BAK" || { echo "Could not back up \$HOST_PATH" >&2; exit 1; }
+# BEGIN caddy_validate_permission_inconclusive
+# Return 0 when every error/fatal line is permission-denied on a Caddy log or
+# data path. Info/warn lines are ignored. Any other error returns 1 (#76, #81).
+caddy_validate_permission_inconclusive() {
+  local out="\${1-}"
+  local filtered
+  filtered=\$(printf '%s\\n' "\$out" | grep -Ei '"level"[[:space:]]*:[[:space:]]*"(error|fatal)"|^[[:space:]]*error' || true)
+  [ -n "\$filtered" ] || return 1
+  if printf '%s\\n' "\$filtered" | grep -Eiv 'permission denied|EACCES|operation not permitted' >/dev/null; then
+    return 1
+  fi
+  if printf '%s\\n' "\$filtered" | grep -Eiv '/var/log/caddy|/var/lib/caddy' >/dev/null; then
+    return 1
+  fi
+  return 0
+}
+# END caddy_validate_permission_inconclusive
+# caddy validate provisions config and may open log/data paths owned by the caddy user.
+# Info/warn lines ("using config from file", "adapted config to JSON", "Caddyfile
+# input is not formatted") are not errors. Continue only when every error line is
+# permission-denied on /var/log/caddy or /var/lib/caddy. Syntax errors and
+# permission errors on other paths (import /etc/shadow) still reject.
+caddy_validate_ok() {
+  local cmd="\$1" out rc=0
+  [ -n "\$cmd" ] || return 0
+  out=\$(bash -lc "\$cmd" 2>&1) || rc=\$?
+  if [ "\$rc" -eq 0 ]; then return 0; fi
+  if "\$PRIV" -n bash -lc "\$cmd" >/dev/null 2>&1; then return 0; fi
+  if caddy_validate_permission_inconclusive "\$out"; then
+    echo "Caddy validate inconclusive (permission denied on log/data paths); continuing." >&2
+    return 0
+  fi
+  printf '%s\\n' "\$out" >&2
+  return 1
+}
+cp -a "\$HOST_PATH" "\$BAK" 2>/dev/null || "\$PRIV" -n cp -a "\$HOST_PATH" "\$BAK" 2>/dev/null || {
+  echo "Could not back up \$HOST_PATH" >&2
+  echo "Host Caddyfile is root-owned; install/grant /usr/local/libexec/tak-portal/marketplace-helper (apply-caddyfile) for takwerx/infra-TAK, or run Deploy To Caddy as a user with write access." >&2
+  exit 1
+}
 if [ "\$VIA" != "docker" ] && [ -n "\$VALIDATE" ]; then
   CHECK=\${VALIDATE}
   case "\$CHECK" in
     *"\$HOST_PATH"*) CHECK=\${CHECK//"\$HOST_PATH"/"\$NEW"} ;;
     *) CHECK="\$CHECK \$NEW" ;;
   esac
-  if ! run_cmd "\$CHECK"; then
+  if ! caddy_validate_ok "\$CHECK"; then
     echo "Caddy rejected the updated file. The original was left in place." >&2
     exit 1
   fi
 fi
-copy_over "\$NEW" "\$HOST_PATH" || { echo "Could not write \$HOST_PATH" >&2; exit 1; }
+copy_over "\$NEW" "\$HOST_PATH" || {
+  echo "Could not write \$HOST_PATH" >&2
+  echo "Install/grant marketplace-helper apply-caddyfile for non-root SSH users (takwerx)." >&2
+  exit 1
+}
 if [ "\$VIA" = "docker" ] && [ -n "\$VALIDATE" ]; then
-  if ! run_cmd "\$VALIDATE"; then
+  if ! caddy_validate_ok "\$VALIDATE"; then
     copy_over "\$BAK" "\$HOST_PATH" || true
     echo "Caddy rejected the updated file. The original was restored." >&2
     exit 1
@@ -602,6 +679,30 @@ function containerUpstreamsFromSnippets(snippets) {
     }
   }
   return names;
+}
+
+/**
+ * Host/systemd (or bare-file) Caddy cannot resolve compose service DNS names.
+ * Rewrite reverse_proxy cloudtak-print:5010 → reverse_proxy 127.0.0.1:5010.
+ * Docker Caddy keeps catalog snippets unchanged. Existing named snippets are
+ * still preserved by placeNamedSnippet (infra-TAK loopback blocks stay put).
+ */
+function rewriteSnippetUpstreamToLoopback(snippet) {
+  return String(snippet || "").replace(
+    /(^|\n)([ \t]*reverse_proxy[ \t]+)([A-Za-z0-9][A-Za-z0-9_-]*)(:\d+)\b/g,
+    (match, lead, prefix, host, port) => {
+      if (host === "localhost") return match;
+      if (host.includes(".")) return match;
+      return `${lead}${prefix}127.0.0.1${port}`;
+    }
+  );
+}
+
+function snippetsForCaddyVia(snippets, via) {
+  const mode = String(via || "").trim().toLowerCase();
+  const list = (Array.isArray(snippets) ? snippets : []).map((s) => String(s || ""));
+  if (mode !== "systemd" && mode !== "file") return list;
+  return list.map(rewriteSnippetUpstreamToLoopback);
 }
 
 /**
@@ -763,6 +864,8 @@ module.exports = {
   discoverScript,
   applyScript,
   containerUpstreamsFromSnippets,
+  rewriteSnippetUpstreamToLoopback,
+  snippetsForCaddyVia,
   ensureSharedNetworkScript,
   parseNetworkResult,
 };

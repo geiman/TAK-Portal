@@ -104,7 +104,29 @@ try {
     /was not found/
   );
 
-  console.log("accessAllAgencies.test.js passed");
 } finally {
   agenciesStore.load = originalLoad;
 }
+
+(async () => {
+  const directoryRepo = require("../services/directoryRepo.service");
+  const groupsSvc = require("../services/groups.service");
+  const { ATTR_KEY, isTruthyHiddenAttr } = require("../services/portalHidden.util");
+  const origGet = directoryRepo.getGroupsByNames;
+  const origCreate = groupsSvc.createGroup;
+  let created = null;
+  directoryRepo.getGroupsByNames = async () => [];
+  groupsSvc.createGroup = async (name, opts) => (created = { name, ...opts });
+  try {
+    await accessSvc.ensureAllAgenciesAdminGroup();
+    assert.strictEqual(created.name, accessSvc.ALL_AGENCIES_ADMIN_GROUP_NAME);
+    assert.ok(isTruthyHiddenAttr(created.attributes[ATTR_KEY]), "all-agencies admin group must be portal-hidden");
+  } finally {
+    directoryRepo.getGroupsByNames = origGet;
+    groupsSvc.createGroup = origCreate;
+  }
+  console.log("accessAllAgencies.test.js passed");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

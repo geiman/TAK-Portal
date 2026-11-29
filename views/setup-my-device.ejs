@@ -30,6 +30,7 @@
     const showTakTracker = allowedClientBool("ALLOWED_CLIENT_TAK_TRACKER", true);
     const showITakLinks = allowedClientBool("SHOW_ITAK_LINKS", false);
     const showAtak = allowedClientBool("ALLOWED_CLIENT_ATAK", true);
+    const showTakBeacon = allowedClientBool("ALLOWED_CLIENT_TAK_BEACON", false);
     const liveMapGloballyEnabled = allowedClientBool("LIVE_MAP_ENABLED", true);
     const showLiveMap =
       liveMapGloballyEnabled && allowedClientBool("ALLOWED_CLIENT_LIVE_MAP", true);
@@ -41,10 +42,20 @@
     const sshConfiguredForClients = typeof sshConfigured !== "undefined" && !!sshConfigured;
     const showDataPackage =
       allowedClientBool("ALLOWED_CLIENT_DATA_PACKAGE", false) && sshConfiguredForClients;
-    const showIosPlatform = showTakAware || showTakTracker || showITakLinks;
-    const showAndroidPlatform = showAtak;
-    const showWebPlatform = showLiveMap || showCloudTak;
-    const showPcPlatform = showDataPackage;
+    const customAll = (typeof customClients !== "undefined" && Array.isArray(customClients))
+      ? customClients.filter((c) => c && c.enabled)
+      : [];
+    const customIos = customAll.filter((c) => c.platform === "ios");
+    const customAndroid = customAll.filter((c) => c.platform === "android");
+    const customWeb = customAll.filter((c) => c.platform === "web");
+    const customPc = customAll.filter((c) => c.platform === "pc");
+    function customNames(list) {
+      return list.map((c) => c.name).join(", ");
+    }
+    const showIosPlatform = showTakAware || showTakTracker || showITakLinks || customIos.length > 0;
+    const showAndroidPlatform = showAtak || showTakBeacon || customAndroid.length > 0;
+    const showWebPlatform = showLiveMap || showCloudTak || customWeb.length > 0;
+    const showPcPlatform = showDataPackage || customPc.length > 0;
     const platformCount =
       (showIosPlatform ? 1 : 0) +
       (showAndroidPlatform ? 1 : 0) +
@@ -58,14 +69,23 @@
     const iosAppCount =
       (showTakAware ? 1 : 0) +
       (showTakTracker ? 1 : 0) +
-      (showITakLinks ? 1 : 0);
+      (showITakLinks ? 1 : 0) +
+      customIos.length;
     const iosGridClass =
       iosAppCount >= 3 ? "iosSetupGrid--three" :
       iosAppCount === 2 ? "iosSetupGrid--two" :
       "iosSetupGrid--one";
+    const androidAppCount =
+      (showAtak ? 1 : 0) +
+      (showTakBeacon ? 1 : 0) +
+      customAndroid.length;
+    const androidGridClass =
+      androidAppCount >= 2 ? "iosSetupGrid--two" :
+      "iosSetupGrid--one";
     const webAppCount =
       (showLiveMap ? 1 : 0) +
-      (showCloudTak ? 1 : 0);
+      (showCloudTak ? 1 : 0) +
+      customWeb.length;
     const webGridClass =
       webAppCount >= 2 ? "iosSetupGrid--two" :
       "iosSetupGrid--one";
@@ -84,46 +104,91 @@
     const recommendTakTracker = recommendedIos === "tak_tracker";
     const recommendITak = recommendedIos === "itak";
     const recommendAtak = recommendedAndroid === "atak";
+    const recommendTakBeacon = recommendedAndroid === "tak_beacon";
     const recommendLiveMap = recommendedWeb === "live_map";
     const recommendCloudTak = recommendedWeb === "cloudtak";
     const recommendDataPackage = recommendedPc === "data_package";
     const webPlatformDesc =
-      showLiveMap && showCloudTak
+      !showLiveMap && !showCloudTak
+        ? "Use " + customNames(customWeb) + " in a web browser."
+        : showLiveMap && showCloudTak
         ? "Use TAK Portal Live Map or CloudTAK in a web browser."
         : showLiveMap
           ? "Use TAK Portal Live Map in a web browser."
           : "Use CloudTAK on web browsers.";
+    const androidPlatformDesc =
+      !showAtak && !showTakBeacon
+        ? "Use " + customNames(customAndroid) + " on Android devices."
+        : showAtak && showTakBeacon
+        ? "Use ATAK or TAK Beacon on Android devices."
+        : showTakBeacon
+          ? "Use TAK Beacon on Android devices."
+          : "Use ATAK on Android devices.";
 
-    function parseClientOrder(key, defaults, insertMissingAtStart) {
+    function customIdsFor(list) {
+      return list.map((c) => "custom:" + c.id);
+    }
+    const customByAppId = {};
+    customAll.forEach((c) => { customByAppId["custom:" + c.id] = c; });
+    const recommendedByPlatform = {
+      ios: recommendedIos, android: recommendedAndroid, web: recommendedWeb, pc: recommendedPc,
+    };
+    // The star set in Settings picks the recommended client, built-in or custom.
+    function customCardData(c) {
+      return Object.assign({}, c, { recommended: recommendedByPlatform[c.platform] === "custom:" + c.id });
+    }
+    function parseClientOrder(key, defaults, insertMissingAtStart, extraIds) {
+      const extra = extraIds || [];
       const known = defaults.slice();
-      const knownSet = new Set(known);
+      const knownSet = new Set(known.concat(extra));
       const raw = (settings && typeof settings[key] === "string") ? settings[key] : "";
       const parsed = String(raw)
         .split(",")
         .map((s) => s.trim())
         .filter((id) => id && knownSet.has(id));
       const missing = known.filter((id) => !parsed.includes(id));
-      return insertMissingAtStart ? missing.concat(parsed) : parsed.concat(missing);
+      const base = insertMissingAtStart ? missing.concat(parsed) : parsed.concat(missing);
+      return base.concat(extra.filter((id) => !base.includes(id)));
     }
     const iosOrder = parseClientOrder(
       "ALLOWED_CLIENT_ORDER_IOS",
-      ["tak_aware", "tak_tracker", "itak"]
+      ["tak_aware", "tak_tracker", "itak"],
+      false,
+      customIdsFor(customIos)
     ).filter((id) =>
       (id === "tak_aware" && showTakAware) ||
       (id === "tak_tracker" && showTakTracker) ||
-      (id === "itak" && showITakLinks)
+      (id === "itak" && showITakLinks) ||
+      !!customByAppId[id]
     );
     const androidOrder = parseClientOrder(
       "ALLOWED_CLIENT_ORDER_ANDROID",
-      ["atak"]
-    ).filter((id) => id === "atak" && showAtak);
+      ["atak", "tak_beacon"],
+      false,
+      customIdsFor(customAndroid)
+    ).filter((id) =>
+      (id === "atak" && showAtak) ||
+      (id === "tak_beacon" && showTakBeacon) ||
+      !!customByAppId[id]
+    );
     const webOrder = parseClientOrder(
       "ALLOWED_CLIENT_ORDER_WEB",
       ["live_map", "cloudtak"],
-      true
+      true,
+      customIdsFor(customWeb)
     ).filter((id) =>
       (id === "live_map" && showLiveMap) ||
-      (id === "cloudtak" && showCloudTak)
+      (id === "cloudtak" && showCloudTak) ||
+      !!customByAppId[id]
+    );
+    const pcOrder = parseClientOrder(
+      "ALLOWED_CLIENT_ORDER_PC",
+      ["data_package"],
+      false,
+      customIdsFor(customPc)
+    ).filter((id) =>
+      (id === "data_package" && showDataPackage) ||
+      !!customByAppId[id]
     );
   %>
 
@@ -138,14 +203,14 @@
       <% if (showIosPlatform) { %>
       <button type="button" class="btn tile deviceTile deviceTile-ios" id="selectIOS">
         <span class="title">Apple (iPhone / iPad)</span>
-        <span class="desc">Use TAK Aware or TAK Tracker on iOS devices.</span>
+        <span class="desc"><%= (!showTakAware && !showTakTracker && !showITakLinks) ? "Use " + customNames(customIos) + " on iOS devices." : "Use TAK Aware or TAK Tracker on iOS devices." %></span>
       </button>
       <% } %>
 
       <% if (showAndroidPlatform) { %>
       <button type="button" class="btn tile deviceTile deviceTile-android" id="selectAndroid">
         <span class="title">Android (Phone / Tablet)</span>
-        <span class="desc">Use ATAK on Android devices.</span>
+        <span class="desc"><%= androidPlatformDesc %></span>
       </button>
       <% } %>
 
@@ -159,7 +224,7 @@
       <% if (showPcPlatform) { %>
         <button type="button" class="btn tile deviceTile deviceTile-pc" id="selectPC">
           <span class="title">PC</span>
-          <span class="desc">Use a TAK data package on Windows.</span>
+          <span class="desc"><%= !showDataPackage ? "Use " + customNames(customPc) + " on PC." : "Use a TAK data package on Windows." %></span>
         </button>
       <% } %>
     </div>
@@ -280,18 +345,21 @@
             </div>
           </section>
         </div>
+        <% } else if (customByAppId[appId]) { %>
+        <%- include("partials/custom_client_card", { c: customCardData(customByAppId[appId]) }) %>
         <% } %>
       <% }); %>
     </div>
   </div>
   <% } %>
 
-  <!-- Android flow: ATAK steps stacked vertically (same pattern as iOS) -->
+  <!-- Android flow: one card per app (same pattern as iOS) -->
   <% if (showAndroidPlatform) { %>
   <div id="androidFlow" style="display:none;">
+    <div class="iosSetupGrid <%= androidGridClass %>" style="margin-top: 0.5rem;">
     <% androidOrder.forEach(function (appId) { %>
       <% if (appId === "atak") { %>
-    <div class="card iosAppGroup" style="margin-top: 0.5rem;">
+    <div class="card iosAppGroup">
       <h2 class="iosAppGroupTitle">ATAK</h2>
 
       <section class="iosStep">
@@ -359,8 +427,34 @@
         </a>
       </section>
     </div>
+      <% } else if (appId === "tak_beacon") { %>
+    <div class="card iosAppGroup">
+      <h2 class="iosAppGroupTitle">TAK Beacon</h2>
+
+      <section class="iosStep">
+        <h3 class="iosStepHeading">Step 1: Download TAK Beacon</h3>
+        <a
+          href="/api/tak-beacon/download"
+          class="btn tile<%= recommendTakBeacon ? ' success' : '' %>"
+        >
+          <span class="title">Android - TAK Beacon<%= recommendTakBeacon ? ' (Recommended)' : '' %></span>
+          <span class="desc">Download the latest standalone TAK Beacon app APK for Android devices.</span>
+        </a>
+      </section>
+
+      <section class="iosStep">
+        <h3 class="iosStepHeading">Step 2: Enroll your device</h3>
+        <button type="button" class="btn tile" id="scanQrBtnTakBeacon">
+          <span class="title">Open In App or Scan QR (Recommended)</span>
+          <span class="desc">Scan an enrollment QR code to automatically connect TAK Beacon.</span>
+        </button>
+      </section>
+    </div>
+      <% } else if (customByAppId[appId]) { %>
+    <%- include("partials/custom_client_card", { c: customCardData(customByAppId[appId]) }) %>
       <% } %>
     <% }); %>
+    </div>
   </div>
   <% } %>
 
@@ -398,6 +492,8 @@
           </a>
         </section>
       </div>
+        <% } else if (customByAppId[appId]) { %>
+        <%- include("partials/custom_client_card", { c: customCardData(customByAppId[appId]) }) %>
         <% } %>
       <% }); %>
     </div>
@@ -406,6 +502,8 @@
 
   <% if (showPcPlatform) { %>
   <div id="pcFlow" style="display:none;">
+    <% pcOrder.forEach(function (appId) { %>
+    <% if (appId === "data_package") { %>
     <div class="card iosAppGroup" style="margin-top: 0.5rem;">
       <h2 class="iosAppGroupTitle">Data Package</h2>
       <section class="iosStep">
@@ -420,6 +518,10 @@
         </a>
       </section>
     </div>
+    <% } else if (customByAppId[appId]) { %>
+    <%- include("partials/custom_client_card", { c: customCardData(customByAppId[appId]) }) %>
+    <% } %>
+    <% }); %>
   </div>
   <% } %>
 </main>
@@ -528,7 +630,10 @@
   const showTakAware = <%- JSON.stringify(showTakAware) %>;
   const showTakTracker = <%- JSON.stringify(showTakTracker) %>;
   const showAtak = <%- JSON.stringify(showAtak) %>;
+  const showTakBeacon = <%- JSON.stringify(showTakBeacon) %>;
   const iosOrder = <%- JSON.stringify(iosOrder) %>;
+  const customClientsData = <%- JSON.stringify(customAll).replace(/</g, "\\u003c") %>;
+  let activeCustom = null;
 
   // --- device selection UI (NO persistence; forgets on reload) ---
   const iosFlow = document.getElementById("iosFlow");
@@ -566,7 +671,7 @@
     if (!androidFlow) return;
     hideDeviceFlows();
     androidFlow.style.display = "block";
-    setScanInstructions("atak");
+    if (showAtak || showTakBeacon) setScanInstructions("atak");
     androidFlow.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -598,6 +703,7 @@
   const scanQrBtnTakAware = document.getElementById("scanQrBtnTakAware");
   const scanQrBtnTakTracker = document.getElementById("scanQrBtnTakTracker");
   const scanQrBtnAtak = document.getElementById("scanQrBtnAtak");
+  const scanQrBtnTakBeacon = document.getElementById("scanQrBtnTakBeacon");
   const scanQrBtnITak = document.getElementById("scanQrBtnITak");
   const manualLoginBtnITak = document.getElementById("manualLoginBtnITak");
   const overlay = document.getElementById("setupQrOverlay");
@@ -763,7 +869,7 @@
         "When prompted, allow Location access and set it to 'Always Allow'.",
         "Tap 'Connect to a TAK Server', then choose 'Certificate Enrollment'.",
         "Enter the hostname: <strong><%= takHost || 'your TAK server hostname' %></strong>",
-        `Enter your username and password: <strong>${CURRENT_USERNAME}</strong>`,
+        `Enter your username and password: <strong>${escapeHtml(CURRENT_USERNAME)}</strong>`,
         "Tap 'Start Enrollment', if successful, you should see 'Status: Succeeded'.",
         "You can then tap 'Close'."
       ];
@@ -784,7 +890,7 @@
         "Select Role and select: <strong>" + r + "</strong>",
         "Tap 'Connect to a TAK Server', then choose 'Certificate Enrollment'.",
         "Enter the hostname: <strong><%= takHost || 'your TAK server hostname' %></strong>",
-        `Enter your username and password: <strong>${CURRENT_USERNAME}</strong>`,
+        `Enter your username and password: <strong>${escapeHtml(CURRENT_USERNAME)}</strong>`,
         "Tap 'Start Enrollment', if successful, you should see 'Status: Succeeded'.",
         "You can then tap 'Close'."
       ];
@@ -798,7 +904,7 @@
           "When prompted, allow Location access and set it to 'Always Allow'.",
           "Tap 'Connect to a TAK Server', then choose 'Certificate Enrollment'.",
           "Enter the hostname: <strong><%= takHost || 'your TAK server hostname' %></strong>",
-          `Enter your username and password: <strong>${CURRENT_USERNAME}</strong>`,
+          `Enter your username and password: <strong>${escapeHtml(CURRENT_USERNAME)}</strong>`,
           "Tap 'Start Enrollment', if successful, you should see 'Status: Succeeded'.",
           "You can then tap 'Close'."
         ]
@@ -809,7 +915,7 @@
           "Enter your assigned Call Sign / Team / Role (per your welcome email).",
           "Tap 'Connect to a TAK Server', then choose 'Certificate Enrollment'.",
           "Enter the hostname: <strong><%= takHost || 'your TAK server hostname' %></strong>",
-          `Enter your username and password: <strong>${CURRENT_USERNAME}</strong>`,
+          `Enter your username and password: <strong>${escapeHtml(CURRENT_USERNAME)}</strong>`,
           "Tap 'Start Enrollment', if successful, you should see 'Status: Succeeded'.",
           "You can then tap 'Close'."
         ]
@@ -819,7 +925,7 @@
           "Select 'Network Preferences' and select 'TAK Servers'.",
           "Tap the three lines in the top right and select 'Add'.",
           "Enter the address: <strong><%= takHost || 'your TAK server hostname' %></strong>",
-          `Select 'Use Authentication' and enter your username and password: <strong>${CURRENT_USERNAME}</strong>`,
+          `Select 'Use Authentication' and enter your username and password: <strong>${escapeHtml(CURRENT_USERNAME)}</strong>`,
           "Select 'Enroll for Client Certificate' and <strong>DESELECT</strong> 'Enroll with Preconfigured Trust'.",
           "Select 'Ok' and you should see 'TAK Server registration succeeded'."
         ];
@@ -985,16 +1091,26 @@
     details.innerHTML = chips.join(" ");
   }
 
+  function buildCustomOpenUrl(c, obj) {
+    if (!c || !c.urlScheme) return "";
+    const vars = { host: obj.host || "", username: obj.username || "", token: obj.token || "" };
+    return String(c.urlScheme).replace(/\{(host|username|token)\}/g, (_, k) => encodeURIComponent(vars[k]));
+  }
+
   function syncQrActionButtons(mode, obj) {
-    const isItak = mode === "itak";
+    const isCustom = mode === "custom" && !!activeCustom;
+    const isItak = mode === "itak" || (isCustom && activeCustom.enrollQr === "itak");
     let url = (obj.enrollUrl && String(obj.enrollUrl).trim()) || "";
     if (isItak && obj.itakPayload) {
       url = String(obj.itakPayload).trim();
     }
     if (enrollUrlHolder) enrollUrlHolder.dataset.enrollUrl = url;
 
+    const customOpenUrl = isCustom ? buildCustomOpenUrl(activeCustom, obj) : "";
+    if (enrollUrlHolder) enrollUrlHolder.dataset.openUrl = customOpenUrl;
     if (openUrlBtn) {
-      openUrlBtn.disabled = isItak || !url;
+      // A custom client opens only through its own URL scheme, never another TAK app.
+      openUrlBtn.disabled = isCustom ? !customOpenUrl : (isItak || !url);
     }
     copyBtn.disabled = !url;
   }
@@ -1015,7 +1131,7 @@
     return "atak";
   }
 
-  async function fetchAndShowQr(app) {
+  async function fetchAndShowQr(app, customClientId) {
     app = resolveEnrollApp(app);
     const isItak = app === "itak";
     // UI reset
@@ -1031,7 +1147,7 @@
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(isItak ? { app } : {})
+      body: JSON.stringify(Object.assign({}, isItak ? { app } : {}, customClientId ? { customClientId } : {}))
     });
 
     const rawText = await res.text();
@@ -1046,6 +1162,7 @@
 
     const obj = {
       username: data.username,
+      host: data.host,
       tokenIdentifier: data.tokenIdentifier,
       token: data.token,
       expiresAt: data.expiresAt,
@@ -1070,6 +1187,7 @@
   }
 
   async function handleScanClick(mode) {
+    activeCustom = null;
     setScanInstructions(mode);
     setMsg(msg, "", true);
 
@@ -1083,6 +1201,33 @@
       if (mode === "takaware" || mode === "taktracker" || mode === "itak") {
         await applyIosQrEnrollmentPreferences(mode);
       }
+    } catch (err) {
+      setMsg(msg, err?.message || String(err), false);
+      openModal();
+    }
+  }
+
+  function findCustomClient(id) {
+    return customClientsData.find((c) => c && c.id === id) || null;
+  }
+
+  async function handleCustomScanClick(id) {
+    const c = findCustomClient(id);
+    if (!c) return;
+    activeCustom = c;
+    scanMode = "custom";
+    instructionsTitle.textContent = c.name + ": How to Scan";
+    const steps = [
+      "Open " + escapeHtml(c.name) + " on your device.",
+      c.urlScheme
+        ? "Tap Open In App, or scan this QR code from inside " + escapeHtml(c.name) + "."
+        : "Scan this QR code from inside " + escapeHtml(c.name) + "."
+    ];
+    if (c.instructions) steps.push(escapeHtml(c.instructions));
+    instructionsList.innerHTML = steps.map(s => `<li>${s}</li>`).join("");
+    setMsg(msg, "", true);
+    try {
+      await fetchAndShowQr(c.enrollQr === "itak" ? "itak" : "atak", c.id);
     } catch (err) {
       setMsg(msg, err?.message || String(err), false);
       openModal();
@@ -1189,7 +1334,18 @@
   }
 
   function setPreferenceConfigMode(mode) {
-    preferenceConfigMode = mode === "takaware" ? "takaware" : "atak";
+    preferenceConfigMode = mode === "takaware" ? "takaware" : mode === "custom" ? "custom" : "atak";
+    if (preferenceConfigMode === "custom" && activeCustom) {
+      if (preferenceQrTitle) preferenceQrTitle.textContent = "Configure " + activeCustom.name + " Preferences";
+      if (preferenceQrInstructions) {
+        preferenceQrInstructions.innerHTML = [
+          "Open the camera on your device.",
+          "Point your camera at the QR code and select the notification to open the link.",
+          "Accept the preference configuration inside " + escapeHtml(activeCustom.name) + " when prompted."
+        ].map(function (s) { return "<li>" + s + "</li>"; }).join("");
+      }
+      return;
+    }
     if (preferenceQrTitle) {
       preferenceQrTitle.textContent = preferenceConfigMode === "takaware"
         ? "Configure TAK Aware Preferences"
@@ -1233,6 +1389,7 @@
       if (data.callsign) lines.push(`<div><strong>Callsign:</strong> ${escapeHtml(data.callsign)}</div>`);
       if (data.teamLabel) lines.push(`<div><strong>Team:</strong> ${escapeHtml(data.teamLabel)}</div>`);
       if (data.roleLabel) lines.push(`<div><strong>Role:</strong> ${escapeHtml(data.roleLabel)}</div>`);
+      if (data.phone) lines.push(`<div><strong>Phone:</strong> ${escapeHtml(data.phone)}</div>`);
       preferenceQrDetails.innerHTML = lines.length ? lines.join("") : "";
       const url = (data.preferenceUrl && String(data.preferenceUrl).trim()) || "";
       preferenceQrOpenBtn.disabled = !url;
@@ -1244,9 +1401,9 @@
   }
 
   function escapeHtml(s) {
-    const div = document.createElement("div");
-    div.textContent = s;
-    return div.innerHTML;
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
   async function handlePreferenceManualClick(mode) {
@@ -1314,6 +1471,7 @@
   if (showTakAware && scanQrBtnTakAware) scanQrBtnTakAware.addEventListener("click", () => handleScanClick("takaware"));
   if (showTakTracker && scanQrBtnTakTracker) scanQrBtnTakTracker.addEventListener("click", () => handleScanClick("taktracker"));
   if (showAtak && scanQrBtnAtak) scanQrBtnAtak.addEventListener("click", () => handleScanClick("atak"));
+  if (showTakBeacon && scanQrBtnTakBeacon) scanQrBtnTakBeacon.addEventListener("click", () => handleScanClick("atak"));
   if (showTakAware && manualLoginBtnTakAware) manualLoginBtnTakAware.addEventListener("click", () => handleManualLoginClick("takaware"));
   if (showTakTracker && manualLoginBtnTakTracker) manualLoginBtnTakTracker.addEventListener("click", () => handleManualLoginClick("taktracker"));
   if (showAtak && manualLoginBtnAtak) manualLoginBtnAtak.addEventListener("click", () => handleManualLoginClick("atak"));
@@ -1323,6 +1481,16 @@
   if (showITakLinks && manualLoginBtnITak) {
     manualLoginBtnITak.addEventListener("click", () => handleManualLoginClick("itak"));
   }
+
+  document.querySelectorAll("[data-custom-enroll]").forEach((b) => {
+    b.addEventListener("click", () => handleCustomScanClick(b.getAttribute("data-custom-enroll")));
+  });
+  document.querySelectorAll("[data-custom-pref]").forEach((b) => {
+    b.addEventListener("click", () => {
+      activeCustom = findCustomClient(b.getAttribute("data-custom-pref"));
+      handlePreferenceScanClick("custom");
+    });
+  });
 
   closeBtn.addEventListener("click", closeModal);
   overlay.addEventListener("click", (e) => {
@@ -1344,7 +1512,7 @@
   });
 
   openUrlBtn.addEventListener("click", () => {
-    var url = getCurrentEnrollUrl();
+    var url = (enrollUrlHolder && enrollUrlHolder.dataset.openUrl) || getCurrentEnrollUrl();
     if (!url) return;
     var a = document.createElement("a");
     a.href = url;

@@ -9,6 +9,8 @@
   }) %>
   <%
     const usernamePrefixLabel = String((settings && settings.USERNAME_PREFIX_LABEL) || "").trim() || "Badge Number / Username";
+    const userPhoneFieldEnabled =
+      String((settings && settings.USER_PHONE_NUMBER_FIELD_ENABLED) || "").toLowerCase() === "true";
     const isSingleAgencyUsersAdmin =
       !isGlobalAdmin &&
       isAgencyAdmin &&
@@ -61,8 +63,8 @@
           type="text"
           name="badge"
           placeholder="Enter <%= usernamePrefixLabel %>"
-          pattern="[A-Za-z0-9._-]+"
-          title="Use letters, numbers, periods, dashes, and underscores only."
+          pattern="[A-Za-z0-9._\-]+"
+          title="Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens."
           required
           autocorrect="off"
           autocapitalize="off"
@@ -83,7 +85,7 @@
         <input name="lastName" placeholder="Doe" required />
       </label>
 
-      <div class="createEmailPwdRow">
+      <div class="createEmailPwdRow<%= userPhoneFieldEnabled ? ' hasPhone' : '' %>">
         <label>Email (optional)
           <input name="email" type="email" placeholder="example@agency.gov" />
         </label>
@@ -114,6 +116,12 @@
         <label>Radio Callsign (optional)
           <input name="radioCallsign" type="text" placeholder="ex. T05 or C10 or B01G" autocomplete="off" />
         </label>
+
+        <% if (userPhoneFieldEnabled) { %>
+        <label>Phone (optional)
+          <input name="phone" type="tel" placeholder="ex. 555-555-0123" autocomplete="off" maxlength="40" />
+        </label>
+        <% } %>
       </div>
 
       <div class="createFinalRow">
@@ -323,8 +331,17 @@
               <label>Email</label>
               <div class="row editTopPanelEmailRow">
                 <input id="emailInput" type="email" />
+                <% if (!userPhoneFieldEnabled) { %>
+                <button class="btn" id="saveUserDetailsBtn" type="button">Update User Details</button>
+                <% } %>
+              </div>
+              <% if (userPhoneFieldEnabled) { %>
+              <label class="editTopPanelPhoneLabel" for="phoneInput">Phone</label>
+              <div class="row editTopPanelPhoneRow">
+                <input id="phoneInput" type="tel" placeholder="Optional" autocomplete="off" maxlength="40" />
                 <button class="btn" id="saveUserDetailsBtn" type="button">Update User Details</button>
               </div>
+              <% } %>
               <span class="msg" id="nameMsg"></span>
             </div>
           </div>
@@ -538,10 +555,44 @@
 
 <script src="/managed-agencies-picker.js"></script>
 <script>
+// Shared with the edit-modal script below (must stay outside the create-form IIFE).
+const PASSWORD_POLICY = <%- JSON.stringify((typeof passwordPolicy !== "undefined" && passwordPolicy && passwordPolicy.client) ? passwordPolicy.client : {
+  minLength: 12,
+  requireUppercase: true,
+  uppercaseCount: 1,
+  requireLowercase: true,
+  lowercaseCount: 1,
+  requireNumber: true,
+  numberCount: 1,
+  requireSymbol: true,
+  symbolCount: 1,
+  errorOptional: "Password must be at least 12 characters and include uppercase, lowercase, number, and symbol, or be left blank.",
+  errorRequired: "Password must be at least 12 characters and include uppercase, lowercase, number, and symbol."
+}) %>;
+
+function passwordPolicyCount(pwd, re) {
+  return (String(pwd || "").match(re) || []).length;
+}
+
+function isValidPassword(pwd) {
+  if (!pwd) return true;
+  const p = String(pwd);
+  const pol = PASSWORD_POLICY || {};
+  if (p.length < (pol.minLength || 12)) return false;
+  if (pol.requireLowercase && passwordPolicyCount(p, /[a-z]/g) < (pol.lowercaseCount || 1)) return false;
+  if (pol.requireUppercase && passwordPolicyCount(p, /[A-Z]/g) < (pol.uppercaseCount || 1)) return false;
+  if (pol.requireNumber && passwordPolicyCount(p, /[0-9]/g) < (pol.numberCount || 1)) return false;
+  if (pol.requireSymbol && passwordPolicyCount(p, /[^A-Za-z0-9]/g) < (pol.symbolCount || 1)) return false;
+  return true;
+}
+
 (function(){
 const IS_GLOBAL_ADMIN = <%- JSON.stringify(!!isGlobalAdmin) %>;
 const IS_AGENCY_ADMIN = <%- JSON.stringify(!!isAgencyAdmin) %>;
 const ALLOWED_AGENCY_SUFFIXES = <%- JSON.stringify(allowedAgencySuffixes || []) %>;
+const VIEWER_AGENCY_SUFFIX = <%- JSON.stringify(
+  String(typeof viewerAgencySuffix !== "undefined" ? viewerAgencySuffix : "").trim().toLowerCase()
+) %>;
 const USERNAME_PREFIX_LABEL = <%- JSON.stringify(usernamePrefixLabel) %>;
 
 const agencySelect = document.getElementById("createAgencySelect");
@@ -703,39 +754,32 @@ function esc(s) {
     .replaceAll("'", "&#39;");
 }
 
-// ----- Password validator (from Settings → Password Policy) -----
-const PASSWORD_POLICY = <%- JSON.stringify((typeof passwordPolicy !== "undefined" && passwordPolicy && passwordPolicy.client) ? passwordPolicy.client : {
-  minLength: 12,
-  requireUppercase: true,
-  uppercaseCount: 1,
-  requireLowercase: true,
-  lowercaseCount: 1,
-  requireNumber: true,
-  numberCount: 1,
-  requireSymbol: true,
-  symbolCount: 1,
-  errorOptional: "Password must be at least 12 characters and include uppercase, lowercase, number, and symbol, or be left blank.",
-  errorRequired: "Password must be at least 12 characters and include uppercase, lowercase, number, and symbol."
-}) %>;
-
-function passwordPolicyCount(pwd, re) {
-  return (String(pwd || "").match(re) || []).length;
-}
-
-function isValidPassword(pwd) {
-  if (!pwd) return true;
-  const p = String(pwd);
-  const pol = PASSWORD_POLICY || {};
-  if (p.length < (pol.minLength || 12)) return false;
-  if (pol.requireLowercase && passwordPolicyCount(p, /[a-z]/g) < (pol.lowercaseCount || 1)) return false;
-  if (pol.requireUppercase && passwordPolicyCount(p, /[A-Z]/g) < (pol.uppercaseCount || 1)) return false;
-  if (pol.requireNumber && passwordPolicyCount(p, /[0-9]/g) < (pol.numberCount || 1)) return false;
-  if (pol.requireSymbol && passwordPolicyCount(p, /[^A-Za-z0-9]/g) < (pol.symbolCount || 1)) return false;
-  return true;
-}
+const TAK_USERNAME_INVALID_MSG =
+  "Username is invalid. Username requirements: minimum of 4 characters and contains only letters, numbers, dots, underscores and hyphens.";
 
 function isValidBadgeOrUsername(value) {
   return /^[A-Za-z0-9._-]+$/.test(String(value || "").trim());
+}
+
+function buildPreviewUsername(badge, agencyOrSuffix) {
+  const b = String(badge || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "");
+  const agency =
+    agencyOrSuffix && typeof agencyOrSuffix === "object" ? agencyOrSuffix : null;
+  const sfx = String(agency ? agency.suffix : agencyOrSuffix || "")
+    .trim()
+    .toLowerCase();
+  if (!b || !sfx) return "";
+  const isPrefix =
+    String(agency?.usernameTokenPlacement || "suffix").toLowerCase() === "prefix";
+  return isPrefix ? sfx + b : b + sfx;
+}
+
+function isValidTakUsername(username) {
+  const u = String(username || "").trim();
+  return u.length >= 4 && /^[A-Za-z0-9._-]+$/.test(u);
 }
 
 // -------------------- Agencies --------------------
@@ -774,6 +818,20 @@ async function loadAgencies() {
       .join("");
   }
 
+  // Global / multi-agency admins: default create agency to the viewer's home agency.
+  if (
+    IS_GLOBAL_ADMIN ||
+    (IS_AGENCY_ADMIN && ALLOWED_AGENCY_SUFFIXES.length > 1)
+  ) {
+    const preferred = String(VIEWER_AGENCY_SUFFIX || "").trim().toLowerCase();
+    if (preferred) {
+      const match = Array.from(agencySelect.options).find(
+        (o) => String(o.value || "").trim().toLowerCase() === preferred
+      );
+      if (match) agencySelect.value = match.value;
+    }
+  }
+
   // Agency filter for results table (global admin or multi-agency admin).
   if (filterAgencySelect) {
     const prevVal = String(filterAgencySelect.value || "");
@@ -807,13 +865,25 @@ async function loadAgencies() {
 }
 
 // -------------------- Templates + manual group list (single /api/users/meta call) --------------------
+function isCreateFormHiddenGroup(g) {
+  if (!g || typeof g !== "object") return false;
+  if (g.tak_portal_hidden === true) return true;
+  const attrs = g.attributes && typeof g.attributes === "object" ? g.attributes : null;
+  if (!attrs) return false;
+  const v = attrs.tak_portal_hidden;
+  if (v === true) return true;
+  const s = String(v == null ? "" : v).trim().toLowerCase();
+  return s === "true" || s === "1" || s === "yes";
+}
+
 async function searchPortalGroups() {
   if (groupsFullyLoaded) return groupsCache;
   const res = await fetch("/api/groups");
   const out = await res.json();
-  groupsCache = res.ok
+  const raw = res.ok
     ? (Array.isArray(out) ? out : (Array.isArray(out.groups) ? out.groups : []))
     : [];
+  groupsCache = raw.filter((g) => !isCreateFormHiddenGroup(g));
   if (res.ok) groupsFullyLoaded = true;
   return groupsCache;
 }
@@ -998,10 +1068,19 @@ form.onsubmit = async (e) => {
   payload.permissions = permVal || "user";
 
   if (!isValidBadgeOrUsername(payload.badge)) {
-    setMsg(
-      "Badge / Username can only contain letters, numbers, periods, dashes, and underscores.",
-      false
-    );
+    setMsg(TAK_USERNAME_INVALID_MSG, false);
+    return;
+  }
+
+  const agencyForUsername =
+    (Array.isArray(allAgenciesCache) ? allAgenciesCache : []).find(
+      (a) =>
+        String(a?.suffix || "").toLowerCase() ===
+        String(payload.agencySuffix || "").trim().toLowerCase()
+    ) || { suffix: payload.agencySuffix };
+  const previewUsername = buildPreviewUsername(payload.badge, agencyForUsername);
+  if (!isValidTakUsername(previewUsername)) {
+    setMsg(TAK_USERNAME_INVALID_MSG, false);
     return;
   }
 
@@ -1315,6 +1394,8 @@ if (csvBtn && csvFileInput) {
 </script>
 
 <script>
+const USER_PHONE_FIELD_ENABLED = <%- JSON.stringify(!!userPhoneFieldEnabled) %>;
+
 const msg = document.getElementById("msg");
 const actionMsg = document.getElementById("actionMsg");
 const tbody = document.getElementById("tbody");
@@ -1362,6 +1443,7 @@ function setEditUserModalTitle(user) {
 const usernameSpan = document.getElementById("usernameSpan");
 
 const emailInput = document.getElementById("emailInput");
+const phoneInput = document.getElementById("phoneInput");
 const saveUserDetailsBtn = document.getElementById("saveUserDetailsBtn");
 const pw1 = document.getElementById("pw1");
 const pw2 = document.getElementById("pw2");
@@ -1695,6 +1777,11 @@ function isEditingOwnAccount(user) {
   return !!(me && them && me === them);
 }
 
+/** Agency admins (incl. multi-agency) cannot disable/delete themselves. */
+function isSelfDestructiveLocked(user) {
+  return isEditingOwnAccount(user) && IS_AGENCY_ADMIN && !IS_GLOBAL_ADMIN;
+}
+
 // Global admin groups (loaded from settings.json via server render)
 const PORTAL_GLOBAL_ADMIN_GROUPS_RAW = <%- JSON.stringify(
   (settings && settings.PORTAL_AUTH_REQUIRED_GROUP) || ""
@@ -1704,6 +1791,52 @@ const PORTAL_GLOBAL_ADMIN_GROUP_NAMES = String(PORTAL_GLOBAL_ADMIN_GROUPS_RAW ||
   .split(",")
   .map(s => String(s || "").trim())
   .filter(Boolean);
+
+const PORTAL_GLOBAL_ADMIN_GROUP_NAMES_LOWER = PORTAL_GLOBAL_ADMIN_GROUP_NAMES.map((n) =>
+  String(n || "").trim().toLowerCase()
+).filter(Boolean);
+
+/** Authentik portal-auth / agency-admin groups — never show in edit-modal chips or checkbox grid. */
+function isInternalAuthGroupName(name) {
+  const raw = String(name || "").trim().toLowerCase();
+  if (!raw) return true;
+  const withoutTak = raw.startsWith("tak_") ? raw.slice(4) : raw;
+  if (withoutTak.startsWith("authentik")) return true;
+  // AgencyAdmin variants: authentik-*-AgencyAdmin, *-AgencyAdmin, *_agencyadmin, etc.
+  if (withoutTak.includes("agencyadmin")) return true;
+  // Global admin even when PORTAL_AUTH_REQUIRED_GROUP is empty/mismatched.
+  if (/global[\s_-]*admin/.test(raw) || /global[\s_-]*admin/.test(withoutTak)) return true;
+  if (PORTAL_GLOBAL_ADMIN_GROUP_NAMES_LOWER.includes(raw)) return true;
+  if (PORTAL_GLOBAL_ADMIN_GROUP_NAMES_LOWER.includes(withoutTak)) return true;
+  return false;
+}
+
+/** True when this group id is a known AgencyAdmin / global-admin membership (name may be missing). */
+function isInternalAuthGroupId(id) {
+  const key = String(id || "").trim();
+  if (!key) return false;
+  if (Array.isArray(globalAdminGroupIdsCache) && globalAdminGroupIdsCache.some((x) => String(x) === key)) {
+    return true;
+  }
+  if (agencyAdminGroupIdIndexByAbbr instanceof Map) {
+    for (const ids of agencyAdminGroupIdIndexByAbbr.values()) {
+      if ((ids || []).some((x) => String(x) === key)) return true;
+    }
+  }
+  return false;
+}
+
+function shouldOmitFromGroupChips(name, id, detail) {
+  // Chips are only portal-visible picker groups. Hidden memberships
+  // (AgencyAdmin / authentik* / global-admin / tak_portal_hidden) stay on
+  // the user for permissions but must never render above the checkbox grid.
+  if (!visibleGroupIds.has(String(id))) return true;
+  if (detail && isPortalHiddenGroupClient(detail)) return true;
+  if (isInternalAuthGroupId(id)) return true;
+  if (name && isInternalAuthGroupName(name)) return true;
+  return false;
+}
+
 function userActionsLocked(username) {
   const u = String(username || "").trim().toLowerCase();
   if (!u) return false;
@@ -1958,6 +2091,7 @@ function renderUserPrefQr(obj) {
   if (obj.callsign) prefLines.push(`<div><strong>Callsign:</strong> ${escapeHtml(obj.callsign)}</div>`);
   if (obj.teamLabel) prefLines.push(`<div><strong>Team:</strong> ${escapeHtml(obj.teamLabel)}</div>`);
   if (obj.roleLabel) prefLines.push(`<div><strong>Role:</strong> ${escapeHtml(obj.roleLabel)}</div>`);
+  if (obj.phone) prefLines.push(`<div><strong>Phone:</strong> ${escapeHtml(obj.phone)}</div>`);
   if (userPrefQrDetails) {
     userPrefQrDetails.innerHTML = prefLines.length
       ? prefLines.join("")
@@ -2016,6 +2150,7 @@ async function fetchUserPreferenceQrData(userId) {
     callsign: data.callsign || "",
     teamLabel: data.teamLabel || "",
     roleLabel: data.roleLabel || "",
+    phone: data.phone || "",
     preferenceUrl: data.preferenceUrl || "",
     qrCode: data.qrCode || "",
   };
@@ -2171,7 +2306,20 @@ function userStatusLabel(user) {
   if (user.takCertsKnown === true && !user.hasActiveTakCert && !user.hasAuthentikLogin) {
     return `${role} - No Logins`;
   }
+  if (user.takCertsKnown === true && !user.hasActiveTakCert && user.hasAuthentikLogin) {
+    return `${role} - Web Only`;
+  }
   return role;
+}
+
+/** Keep " - No Logins" / " - Web Only" when only the permission role changes. */
+function statusLabelAfterPermissionChange(user, permissionLabel) {
+  const role = String(permissionLabel || "User").trim() || "User";
+  const prev = String(user?.statusLabel || "").trim();
+  if (/ - No Logins$/i.test(prev)) return `${role} - No Logins`;
+  if (/ - Web Only$/i.test(prev)) return `${role} - Web Only`;
+  const next = { ...user, permissionLabel: role, portal_role: role, statusLabel: "" };
+  return userStatusLabel(next);
 }
 
 function applyActiveFlip(row, userPk, newState) {
@@ -2223,6 +2371,7 @@ function renderResults(users){
     const toggleLabel = u.is_active ? "Disable" : "Enable";
     const toggleBtnClass = u.is_active ? "btn caution" : "btn";
     const locked = userActionsLocked(u.username);
+    const selfLocked = isSelfDestructiveLocked(u);
     const currentTemplateRaw = String(u?.current_template || u?.attributes?.current_template || "").trim();
     const currentTemplateDisplay = (!currentTemplateRaw || currentTemplateRaw === "Manual Group Selection")
       ? "—"
@@ -2232,17 +2381,22 @@ function renderResults(users){
     const email = escapeHtml(u.email || "");
     const statusLabel = escapeHtml(userStatusLabel(u));
     const noLogins = / - No Logins$/.test(statusLabel);
+    const webOnly = / - Web Only$/.test(statusLabel);
+    const statusMuted = noLogins || webOnly;
+    const selfDisableTitle = u.is_active
+      ? "You cannot disable your own account."
+      : "You cannot change your own account status.";
     return `
-      <tr class="${u.is_active ? "" : "row-disabled"}${noLogins ? " row-no-logins" : ""}">
+      <tr class="${u.is_active ? "" : "row-disabled"}${noLogins ? " row-no-logins" : ""}${webOnly ? " row-web-only" : ""}">
         <td class="userUsernameCell cardTitleCell">
           <div class="userUsernameText cardTitleText">${escapeHtml(u.username)}</div>
-          ${!u.is_active || noLogins ? `<span class="userStatusBadge cardMetaBadge">${statusLabel}</span>` : ""}
+          ${!u.is_active || statusMuted ? `<span class="userStatusBadge cardMetaBadge">${statusLabel}</span>` : ""}
         </td>
         <td class="userAgencyCell" data-label="Agency">${agencyAbbrev}</td>
         <td class="userNameCell" data-label="Name">${displayName || "—"}</td>
         <td class="userTemplateCell" data-label="Template">${escapeHtml(currentTemplateDisplay)}</td>
         <td class="userEmailCell" data-label="Email">${email || "—"}</td>
-        <td class="userStatusCell${noLogins ? " is-no-logins" : ""}" data-label="Status">${statusLabel}</td>
+        <td class="userStatusCell${statusMuted ? " is-no-logins" : ""}" data-label="Status">${statusLabel}</td>
         <td class="userActionsCell cardActionsCell">
           ${locked ? `<span class="muted">Actions Hidden</span>` : `
             <div class="userActionsRow cardActionsRow">
@@ -2255,8 +2409,8 @@ function renderResults(users){
                   data-pk="${pk}" data-username="${escapeHtml(u.username)}"
                   data-name="${escapeHtml(String(u.name || "").trim())}">Pref QR</button>
               ` : ""}
-              <button class="${toggleBtnClass}" onclick="toggleUserFromTable('${pk}')">${toggleLabel}</button>
-              <button class="btn danger" onclick="deleteUserFromTable('${pk}')">Delete</button>
+              <button class="${toggleBtnClass}" onclick="toggleUserFromTable('${pk}')"${selfLocked ? ` disabled title="${selfDisableTitle}"` : ""}>${toggleLabel}</button>
+              <button class="btn danger" onclick="deleteUserFromTable('${pk}')"${selfLocked ? ` disabled title="You cannot delete your own account."` : ""}>Delete</button>
             </div>
           `}
         </td>
@@ -2271,26 +2425,43 @@ function indexUserGroupDetails(user) {
     const id = String(g?.pk || g?.id || "").trim();
     const name = String(g?.name || "").trim();
     if (!id || !name) continue;
+    // Never put portal-hidden / AgencyAdmin / global-admin into groupIndex — that used to
+    // make Current Groups chips show them even when they were absent from the checkbox grid.
+    if (isPortalHiddenGroupClient(g) || isInternalAuthGroupName(name)) continue;
     groupIndex.set(id, name);
   }
 }
 
 function renderGroupChips(user){
+  // Chips = membership ∩ portal picker only. AgencyAdmin / global-admin /
+  // authentik* / tak_portal_hidden stay on the user for permissions but never paint here.
   indexUserGroupDetails(user);
-  const ids = Array.isArray(user.groups)
-    ? user.groups.map(x => String(x))
-    : [];
 
-  const names = ids
-    .map(id => {
-      const key = String(id);
-      if (visibleGroupIds.has(key) || groupIndex.has(key)) {
-        return groupIndex.get(key);
-      }
-      return null;
-    })
-    .filter(Boolean)
-    .sort((a,b)=>String(a).localeCompare(String(b)));
+  const details = Array.isArray(user?.groupDetails) ? user.groupDetails : [];
+  const detailById = new Map();
+  for (const g of details) {
+    const id = String(g?.pk || g?.id || "").trim();
+    if (id) detailById.set(id, g);
+  }
+
+  const sourceIds = Array.isArray(user?.groups) ? user.groups : [];
+  const names = [];
+  const seen = new Set();
+  for (const rawId of sourceIds) {
+    const key = String(rawId);
+    if (!visibleGroupIds.has(key)) continue;
+    const detail = detailById.get(key) || null;
+    const name = String(
+      (detail && detail.name) || groupIndex.get(key) || ""
+    ).trim();
+    if (shouldOmitFromGroupChips(name, key, detail)) continue;
+    if (!name) continue;
+    const dedupe = name.toLowerCase();
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    names.push(name);
+  }
+  names.sort((a, b) => String(a).localeCompare(String(b)));
 
   groupChips.innerHTML = names.length
     ? names.map(n =>
@@ -2705,6 +2876,17 @@ function roleForUser(user){
 
 let portalGroupsLoaded = false;
 
+function isPortalHiddenGroupClient(g) {
+  if (!g || typeof g !== "object") return false;
+  if (g.tak_portal_hidden === true) return true;
+  const attrs = g.attributes && typeof g.attributes === "object" ? g.attributes : null;
+  if (!attrs) return false;
+  const v = attrs.tak_portal_hidden;
+  if (v === true) return true;
+  const s = String(v == null ? "" : v).trim().toLowerCase();
+  return s === "true" || s === "1" || s === "yes";
+}
+
 async function searchPortalGroups() {
   if (portalGroupsLoaded) return;
   const res = await fetch("/api/groups");
@@ -2713,9 +2895,12 @@ async function searchPortalGroups() {
     ? (Array.isArray(out) ? out : (Array.isArray(out.groups) ? out.groups : []))
     : [];
   for (const g of groups) {
+    if (isPortalHiddenGroupClient(g)) continue;
+    const name = g.name || ("Group " + (g.pk || g.id || ""));
+    if (isInternalAuthGroupName(name)) continue;
     const id = String(g.pk || g.id || "");
     if (!id) continue;
-    groupIndex.set(id, g.name || ("Group " + id));
+    groupIndex.set(id, name);
     visibleGroupIds.add(id);
   }
   if (res.ok) portalGroupsLoaded = true;
@@ -2902,12 +3087,11 @@ function syncPickedGroupsToUi() {
 }
 
 function renderGroupsBox(){
-  // Only show "known/portal-visible" groups in the checkbox grid.
-  // We may inject hidden/internal groups into groupIndex so we can render their names
-  // in the "Current Groups" chips, but we don't want admins toggling them here.
+  // Only show portal-visible groups in the checkbox grid (never tak_portal_hidden /
+  // AgencyAdmin / global-admin / authentik*). Membership in those is preserved on save.
   const allGroupsArray = Array.from(groupIndex.entries())
     .map(([id,name]) => ({id: String(id), name}))
-    .filter(g => visibleGroupIds.has(String(g.id)));
+    .filter(g => visibleGroupIds.has(String(g.id)) && !isInternalAuthGroupName(g.name));
 
   const filterText = groupFilter.value.trim().toLowerCase();
   const filteredGroups = filterText
@@ -2918,9 +3102,15 @@ function renderGroupsBox(){
       })
     : allGroupsArray;
 
+  // Checkbox selection is limited to visible groups; membership in hidden groups
+  // is preserved via buildManualGroupIdsForSave / mergeTemplateApplyGroupIds.
+  const visiblePicked = new Set(
+    Array.from(pickedGroupIds).filter((id) => visibleGroupIds.has(String(id)))
+  );
+
   groupsInner.innerHTML = filteredGroups.map(g => {
     const id = String(g.id);
-    const checked = pickedGroupIds.has(id) ? "checked" : "";
+    const checked = visiblePicked.has(id) ? "checked" : "";
     return `
       <label class="groupItem">
         <input type="checkbox" value="${escapeHtml(id)}" ${checked} />
@@ -2997,9 +3187,9 @@ async function resolveGroupIdByName(name){
     const nm = String(out.name || "").trim();
     if (!id || !nm) return null;
 
-    // Cache and also inject into groupIndex so chips can render the proper name
+    // Cache; only inject non-internal names into groupIndex (chips/picker must stay clean).
     groupNameToIdCache.set(key, id);
-    groupIndex.set(id, nm);
+    if (!isInternalAuthGroupName(nm)) groupIndex.set(id, nm);
     return id;
   } catch (e) {
     return null;
@@ -3059,6 +3249,9 @@ window.editUser = async (userPk) => {
     }
 
     if (emailInput) emailInput.value = selectedUser.email || "";
+    if (phoneInput) {
+      phoneInput.value = String(selectedUser?.attributes?.phone || "").trim();
+    }
     if (radioCallsignInput) {
       radioCallsignInput.value = String(selectedUser?.radio_callsign || selectedUser?.attributes?.radio_callsign || "").trim();
     }
@@ -3103,6 +3296,7 @@ window.editUser = async (userPk) => {
   if (firstNameInput) firstNameInput.value = "";
   if (lastNameInput) lastNameInput.value = "";
   if (emailInput) emailInput.value = "";
+  if (phoneInput) phoneInput.value = "";
   if (radioCallsignInput) radioCallsignInput.value = "";
   if (groupChips) groupChips.innerHTML = "";
   if (groupsInner) groupsInner.innerHTML = "";
@@ -3127,6 +3321,8 @@ window.editUser = async (userPk) => {
       })(),
       ensureAgencyAdminIdsForUsers([u]),
       ensureAgencyAdminGroupIdIndex(),
+      // Chips gate on visibleGroupIds — must be loaded before paint.
+      searchPortalGroups(),
     ]);
     const managed = await resolveManagedSuffixesForUser(merged);
     editManagedHomeSuffix = getHomeSuffixForUser(merged);
@@ -3157,6 +3353,8 @@ window.editUser = async (userPk) => {
           if (hasGlobal) {
             permissionsSelect.value = "global_admin";
           }
+          // Re-paint chips now that global-admin group ids are cached for omission.
+          renderGroupChips(selectedUser);
           updatePermissionsSelectLock();
           updateEditManagedAgenciesVisibility();
         })
@@ -3292,6 +3490,13 @@ async function applyPermissionsSelection({ silentSuccess = false } = {}) {
     const out = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(out.error || "Failed to update permissions.");
 
+    // Preserve login suffix from the table row before a fresh fetch can drop it.
+    const priorRow =
+      (window.__lastUsers || []).find((x) => String(x.pk) === String(selectedUser.pk)) ||
+      (allUsers || []).find((x) => String(x.pk) === String(selectedUser.pk)) ||
+      selectedUser;
+    const priorStatusLabel = String(priorRow?.statusLabel || selectedUser.statusLabel || "").trim();
+
     const freshRes = await fetch(`/api/users/${encodeURIComponent(selectedUser.pk)}`);
     const fresh = await freshRes.json().catch(() => ({}));
     if (freshRes.ok && fresh && fresh.pk != null) {
@@ -3321,7 +3526,7 @@ async function applyPermissionsSelection({ silentSuccess = false } = {}) {
     pickedGroupIds = new Set((selectedUser.groups || []).map((x) => String(x)));
     lastConfirmedGroupIds = Array.from(pickedGroupIds);
     selectedUser.__role = roleForUser(selectedUser);
-    selectedUser.permissionLabel =
+    const nextPermissionLabel =
       desired === "global_admin"
         ? "Global Admin"
         : desiredUi === "multi_agency_admin" ||
@@ -3330,8 +3535,12 @@ async function applyPermissionsSelection({ silentSuccess = false } = {}) {
           : desired === "agency_admin"
             ? "Agency Admin"
             : "User";
-    selectedUser.statusLabel = "";
-    selectedUser.statusLabel = userStatusLabel(selectedUser);
+    selectedUser.permissionLabel = nextPermissionLabel;
+    selectedUser.portal_role = nextPermissionLabel;
+    selectedUser.statusLabel = statusLabelAfterPermissionChange(
+      { ...selectedUser, statusLabel: priorStatusLabel },
+      nextPermissionLabel
+    );
     renderGroupChips(selectedUser);
     renderGroupsBox();
     if (permissionsSelect && desired === "agency_admin") {
@@ -3342,23 +3551,17 @@ async function applyPermissionsSelection({ silentSuccess = false } = {}) {
     }
     updateEditManagedAgenciesVisibility();
 
-    const patch = (u) =>
-      String(u.pk) === String(selectedUser.pk)
-        ? {
-            ...u,
-            groups: selectedUser.groups,
-            __role: selectedUser.__role,
-            permissionLabel:
-              desired === "global_admin"
-                ? "Global Admin"
-                : desiredUi === "multi_agency_admin" ||
-                    (desired === "agency_admin" && managedSuffixes.length > 1)
-                  ? "Multi-Agency Admin"
-                  : desired === "agency_admin"
-                    ? "Agency Admin"
-                    : "User",
-          }
-        : u;
+    const patch = (u) => {
+      if (String(u.pk) !== String(selectedUser.pk)) return u;
+      return {
+        ...u,
+        groups: selectedUser.groups,
+        __role: selectedUser.__role,
+        permissionLabel: nextPermissionLabel,
+        portal_role: nextPermissionLabel,
+        statusLabel: statusLabelAfterPermissionChange(u, nextPermissionLabel),
+      };
+    };
     allUsers = (allUsers || []).map(patch);
     const updatedVisible = (window.__lastUsers || []).map(patch);
     window.__lastUsers = updatedVisible.slice();
@@ -3386,6 +3589,11 @@ window.toggleUserFromTable = async (userPk) => {
 
   if (userActionsLocked(u.username)) {
     setMsgEl(msg, `Actions are locked for user ${u.username}.`, false);
+    return;
+  }
+
+  if (isSelfDestructiveLocked(u) && u.is_active) {
+    setMsgEl(msg, "You cannot disable your own account.", false);
     return;
   }
 
@@ -3435,6 +3643,11 @@ window.deleteUserFromTable = async (userPk) => {
 
   if (userActionsLocked(u.username)) {
     setMsgEl(msg, `Actions are locked for user ${u.username}.`, false);
+    return;
+  }
+
+  if (isSelfDestructiveLocked(u)) {
+    setMsgEl(msg, "You cannot delete your own account.", false);
     return;
   }
 
@@ -3773,11 +3986,49 @@ if (saveUserDetailsBtn) {
       );
     }
 
+    if (USER_PHONE_FIELD_ENABLED && phoneInput) {
+      const phone = String(phoneInput.value || "").trim();
+      let phoneRes;
+      try {
+        phoneRes = await fetch(`/api/users/${selectedUser.pk}/phone`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone }),
+        });
+      } catch {
+        return setMsgEl(nameMsg, "Name and email updated, but network error while updating phone.", false);
+      }
+
+      const phoneOut = await readJsonSafe(phoneRes);
+      if (!phoneRes.ok) {
+        return setMsgEl(
+          nameMsg,
+          (phoneOut.json && phoneOut.json.error) || `Phone update failed (HTTP ${phoneRes.status})`,
+          false
+        );
+      }
+
+      const attrs = { ...(selectedUser.attributes || {}) };
+      if (phone) {
+        attrs.phone = phone;
+      } else {
+        delete attrs.phone;
+      }
+      selectedUser.attributes = attrs;
+    }
+
     selectedUser.name = newName;
     selectedUser.email = email;
 
     const patch = (u) =>
-      String(u.pk) === String(selectedUser.pk) ? { ...u, name: newName, email } : u;
+      String(u.pk) === String(selectedUser.pk)
+        ? {
+            ...u,
+            name: newName,
+            email,
+            attributes: selectedUser.attributes || u.attributes,
+          }
+        : u;
 
     allUsers = (allUsers || []).map(patch);
     const updatedVisible = (window.__lastUsers || []).map(patch);
@@ -4479,6 +4730,22 @@ body.noScroll .main{
   min-width: 0;
 }
 
+.editTopPanelPhoneLabel{
+  display: block;
+  margin-top: 8px;
+}
+
+.editTopPanelPhoneRow{
+  gap: 8px;
+  align-items: center;
+  margin-top: 4px;
+}
+
+.editTopPanelPhoneRow input{
+  flex: 1;
+  min-width: 0;
+}
+
 .editTopPanelEmail .msg{
   display: block;
   margin-top: 6px;
@@ -4649,6 +4916,10 @@ th.sortable:hover{
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+}
+
+.createEmailPwdRow.hasPhone{
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .agency-admin-badge-full{
@@ -4849,6 +5120,7 @@ th.sortable:hover{
   }
 
   .createEmailPwdRow,
+  .createEmailPwdRow.hasPhone,
   .createFinalRow{
     grid-template-columns: 1fr;
   }
