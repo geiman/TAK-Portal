@@ -25,6 +25,7 @@ let _cancelRequested = false;
 let _lastBackgroundAt = 0;
 let _uiSnapshot = null;
 let _uiSnapshotAt = 0;
+let _uiSnapshotKey = "";
 /** One-shot: clear queued/running jobs left over from a previous process. */
 let _recoveredInterruptedJobs = false;
 /** Job ids that were queued/running when this process first loaded the store. */
@@ -368,6 +369,22 @@ function pluginRuntimeHints(plugin) {
   };
 }
 
+/**
+ * Catalog `bundle`: { name, asset, minVersion }. `asset` is the exact release asset name
+ * ({version} = tag without a leading v) and is required; without it the plugin has no bundle.
+ * `name` is the manifest/CloudTAK plugin name and defaults to the catalog id.
+ */
+function normalizeBundle(raw, id) {
+  if (!raw || typeof raw !== "object") return null;
+  const asset = String(raw.asset || "").trim();
+  if (!asset || /[/\\]/.test(asset)) return null;
+  return {
+    name: String(raw.name || id || "").trim(),
+    asset,
+    minVersion: String(raw.minVersion || "").trim().replace(/^v/i, ""),
+  };
+}
+
 function normalizeCatalog(doc) {
   const plugins = Array.isArray(doc && doc.plugins) ? doc.plugins : [];
   const out = [];
@@ -403,45 +420,59 @@ function normalizeCatalog(doc) {
       composeFile: String(p.composeFile || "").trim(),
       sidecars: Array.isArray(p.sidecars) ? p.sidecars : [],
       csp: normalizeCsp(p),
-      bundle: p.bundle && typeof p.bundle === "object"
-        ? { asset: String(p.bundle.asset || "").trim(), minVersion: String(p.bundle.minVersion || "").trim().replace(/^v/i, "") }
-        : null,
+      bundle: normalizeBundle(p.bundle, id),
       proxy: p.proxy && typeof p.proxy === "object" ? { origins: cloudtakApi.cleanProxyOrigins(p.proxy.origins) } : null,
     });
   }
   return { version: Number(doc && doc.version) || 1, plugins: out, fetchedAt: doc && doc.fetchedAt ? doc.fetchedAt : null };
 }
 
+/** Same plugin without its host half: no routes, sidecars, compose or install script. */
+function withoutHostHalf(plugin) {
+  return { ...plugin, routes: null, sidecars: [], composeFile: "", composeService: "", installScript: "" };
+}
+
 function mergeCatalogPlugin(seed, remote) {
   if (seed && remote) {
-    return {
-      ...remote,
-      ...seed,
-      web: { ...(remote.web || {}), ...(seed.web || {}) },
-      routes: seed.routes || remote.routes,
-      bundle: seed.bundle || remote.bundle || null,
-      installScript: seed.installScript || remote.installScript,
-      detect: seed.detect && seed.detect.length ? seed.detect : remote.detect,
-      detectAliases: seed.detectAliases && seed.detectAliases.length ? seed.detectAliases : remote.detectAliases,
-      exclude: seed.exclude && seed.exclude.length ? seed.exclude : remote.exclude,
-      additionalActions:
-        seed.additionalActions && seed.additionalActions.length ? seed.additionalActions : remote.additionalActions,
-      sidecars: seed.sidecars && seed.sidecars.length ? seed.sidecars : remote.sidecars,
-      csp:
-        seed.csp && Object.keys(seed.csp).length
-          ? seed.csp
-          : remote.csp && Object.keys(remote.csp).length
-            ? remote.csp
-            : {},
-      notes: seed.notes || remote.notes,
-      description: seed.description || remote.description,
-      name: seed.name || remote.name,
-      maintainer: seed.maintainer || remote.maintainer,
-      // Bundled catalog owns temporary marketplace visibility (e.g. broken upstream).
-      hidden: seed.hidden === true || remote.hidden === true,
-    };
+    const merged = mergeSeedFirst(seed, remote);
+    // The bundled entry wins field by field, so an older Portal would keep `routes` the
+    // downloaded catalog has removed. When the downloaded entry says the plugin is API-only
+    // now, follow it. This override only strips host fields; it never adds any.
+    if (cloudtakBundle.installPath(remote) === "api" && cloudtakBundle.installPath(merged) !== "api") {
+      return { ...withoutHostHalf(merged), bundle: remote.bundle };
+    }
+    return merged;
   }
   return seed || remote;
+}
+
+function mergeSeedFirst(seed, remote) {
+  return {
+    ...remote,
+    ...seed,
+    web: { ...(remote.web || {}), ...(seed.web || {}) },
+    routes: seed.routes || remote.routes,
+    bundle: seed.bundle || remote.bundle || null,
+    installScript: seed.installScript || remote.installScript,
+    detect: seed.detect && seed.detect.length ? seed.detect : remote.detect,
+    detectAliases: seed.detectAliases && seed.detectAliases.length ? seed.detectAliases : remote.detectAliases,
+    exclude: seed.exclude && seed.exclude.length ? seed.exclude : remote.exclude,
+    additionalActions:
+      seed.additionalActions && seed.additionalActions.length ? seed.additionalActions : remote.additionalActions,
+    sidecars: seed.sidecars && seed.sidecars.length ? seed.sidecars : remote.sidecars,
+    csp:
+      seed.csp && Object.keys(seed.csp).length
+        ? seed.csp
+        : remote.csp && Object.keys(remote.csp).length
+          ? remote.csp
+          : {},
+    notes: seed.notes || remote.notes,
+    description: seed.description || remote.description,
+    name: seed.name || remote.name,
+    maintainer: seed.maintainer || remote.maintainer,
+    // Bundled catalog owns temporary marketplace visibility (e.g. broken upstream).
+    hidden: seed.hidden === true || remote.hidden === true,
+  };
 }
 
 function loadCatalog() {
@@ -818,7 +849,19 @@ function pluginLayoutBash() {
   ].join("\n");
 }
 
+/**
+ * Sudo password for the host the Marketplace SSHes into. A dedicated CloudTAK SSH connection
+ * uses only the CloudTAK password saved by its own setup; the TAK Server password belongs to a
+ * different host and user, and trying it there only produces "incorrect password" mail to root.
+ */
 function marketplaceSudoPassword() {
+  let cfg = null;
+  try {
+    cfg = ssh.getConnectConfig();
+  } catch (_) {
+    cfg = null;
+  }
+  if (cfg && cfg.source === "cloudtak") return String(ssh.cloudtakSudoPassword() || "").trim();
   return String(getString("TAK_SSH_SUDO_PASSWORD", "") || "").trim();
 }
 
@@ -999,49 +1042,28 @@ marketplace_helper_write_install_script() {
   chmod 700 "$out"
 }
 
-# Refresh an installed helper from the staged Portal source so new verbs land without an
-# infra-TAK package bump. Narrow grants allow running the helper, not \`cp\` over it, so a
-# refused \`-n cp\` mailed root on every elevate (#178). Now: skip when the files already
-# match (no privilege needed), try at most once per run, and update through the helper's
-# own granted \`self-install\` verb. An older helper without that verb is left alone on
-# infra-TAK (infra-TAK owns it there); elsewhere only a stored password may copy it.
+# Refresh an installed helper from the staged Portal source. Narrow grants allow running
+# the helper, not \`cp\` over it, so a refused \`-n cp\` mailed root on every elevate (#178).
+# Skip when the files already match (no privilege needed) and try at most once per run.
+# The helper cannot replace itself (no self-install verb: that let the SSH user swap the
+# root-run helper). On infra-TAK the installed helper is infra-TAK's pin and is left alone;
+# elsewhere only a stored password may copy it, otherwise the SSH handshake updates it.
 marketplace_refresh_helper() {
-  local err
   [ "\${CTAK_HELPER_REFRESH_TRIED:-0}" = "1" ] && return 0
   CTAK_HELPER_REFRESH_TRIED=1
   [ -f "\${CTAK_MARKETPLACE_HELPER_SRC:-}" ] || return 0
   if cmp -s "$CTAK_MARKETPLACE_HELPER_SRC" "$CTAK_MARKETPLACE_HELPER"; then return 0; fi
-  err=$(mktemp /tmp/ctak-helper-refresh.XXXXXX)
-  if "$CTAK_PRIV" -n "$CTAK_MARKETPLACE_HELPER" self-install "$CTAK_MARKETPLACE_HELPER_SRC" >/dev/null 2>"$err"; then
-    rm -f "$err"
-    echo "elevate: refreshed marketplace helper from staged source (self-install)"
+  if marketplace_is_infratak; then
+    echo "elevate: marketplace helper at $CTAK_MARKETPLACE_HELPER differs from TAK Portal's copy; infra-TAK manages it, so it is left as is (installed helper still used)" >&2
     return 0
   fi
-  if [ -n "\${CTAK_SUDO_PASS:-}" ] && ctak_pass_priv "$CTAK_MARKETPLACE_HELPER" self-install "$CTAK_MARKETPLACE_HELPER_SRC" >/dev/null 2>>"$err"; then
-    rm -f "$err"
-    echo "elevate: refreshed marketplace helper from staged source (self-install, stored password)"
+  if [ -n "\${CTAK_SUDO_PASS:-}" ] \\
+    && ctak_pass_priv cp "$CTAK_MARKETPLACE_HELPER_SRC" "$CTAK_MARKETPLACE_HELPER" >/dev/null 2>&1 \\
+    && ctak_pass_priv chmod 755 "$CTAK_MARKETPLACE_HELPER" >/dev/null 2>&1; then
+    echo "elevate: refreshed marketplace helper from staged source (stored password)"
     return 0
   fi
-  if grep -q 'unknown verb' "$err" 2>/dev/null; then
-    # Helper predates self-install.
-    if marketplace_is_infratak; then
-      rm -f "$err"
-      echo "elevate: marketplace helper at $CTAK_MARKETPLACE_HELPER is older than TAK Portal's copy and cannot update itself; update it through infra-TAK (installed helper still used)" >&2
-      return 0
-    fi
-    if [ -n "\${CTAK_SUDO_PASS:-}" ] \\
-      && ctak_pass_priv cp "$CTAK_MARKETPLACE_HELPER_SRC" "$CTAK_MARKETPLACE_HELPER" >/dev/null 2>&1 \\
-      && ctak_pass_priv chmod 755 "$CTAK_MARKETPLACE_HELPER" >/dev/null 2>&1; then
-      rm -f "$err"
-      echo "elevate: refreshed marketplace helper from staged source (stored password)"
-      return 0
-    fi
-    rm -f "$err"
-    echo "elevate: marketplace helper at $CTAK_MARKETPLACE_HELPER is older than TAK Portal's copy; re-run the TAK Portal SSH handshake to update it (installed helper still used)" >&2
-    return 0
-  fi
-  echo "elevate: marketplace helper refresh failed (installed helper still used): $(head -c 300 "$err" | tr '\\n' ' ')" >&2
-  rm -f "$err"
+  echo "elevate: marketplace helper at $CTAK_MARKETPLACE_HELPER is older than TAK Portal's copy; re-run the TAK Portal SSH handshake to update it (installed helper still used)" >&2
   return 0
 }
 
@@ -1317,7 +1339,7 @@ elevate_run() {
 }
 
 reclaim_cloudtak_plugin_paths() {
-  local me grp owner_u owner_g
+  local me grp owner_u owner_g ids
   me=$(id -un)
   grp=$(id -gn)
   # Root SSH into a takwerx-owned tree (infra-TAK re-home): reclaim as the checkout owner.
@@ -1327,26 +1349,61 @@ reclaim_cloudtak_plugin_paths() {
     me="$owner_u"
     grp="\${owner_g:-\$owner_u}"
   fi
+  # Numeric uid:gid for elevated chown: the docker fallback runs chown inside a container
+  # where the host user and group names do not exist ("chown: unknown user/group").
+  ids="$(id -u "$me" 2>/dev/null):$(getent group "$grp" 2>/dev/null | cut -d: -f3)"
+  case "$ids" in :*|*:) ids="$(id -u "$me" 2>/dev/null):$(id -g "$me" 2>/dev/null)" ;; esac
+  case "$ids" in :*|*:) ids="$me:$grp" ;; esac
   echo "Reclaiming CloudTAK plugin paths for $me — fixes root-owned leftovers from prior SSH users"
   # Install helper (takwerx) before stripping leftover NOPASSWD: ALL.
   ensure_marketplace_sudoers || true
   mkdir -p "$HOME/.cache/cloudtak-marketplace" 2>/dev/null || true
   if marketplace_helper_run reclaim "$CT" "$me" "$grp"; then
     chown -R "$me:$grp" "$HOME/.cache/cloudtak-marketplace" 2>/dev/null || \\
-      elevate_run "chown -R $(printf '%q' "$me:$grp") $(printf '%q' "$HOME/.cache/cloudtak-marketplace")" || true
+      elevate_run "chown -R $(printf '%q' "$ids") $(printf '%q' "$HOME/.cache/cloudtak-marketplace")" || true
     echo "Reclaim complete (marketplace-helper)"
     return 0
   fi
-  # Include cloudtak-marketplace-plugins (runtime persist) and plugin compose overlays —
-  # prior root SSH installs leave those root-owned and break takwerx rm/cp.
-  # Also reclaim api/*/lib + api/test — Replay install.sh copies server files there
-  # (routes alone is not enough; Permission denied on replay-player.ts is common).
-  # Only mkdir plugin subdirs under an already-verified checkout (never fabricate api/).
-  if ! elevate_run "mkdir -p '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/api/stateless/lib' '$CT/api/stateful/lib' '$CT/api/test' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && chown -R '$me:$grp' '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/api/stateless/lib' '$CT/api/stateful/lib' '$CT/api/test' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && chmod -R u+rwX '$CT/app/plugins' '$CT/api/web/plugins' '$CT/app/src/plugins' '$CT/api/web/src/plugins' '$CT/api/stateless/routes' '$CT/api/stateless/lib' '$CT/api/stateful/lib' '$CT/api/test' '$CT/cloudtak-marketplace-plugins' '$HOME/.cache/cloudtak-marketplace' && { chown '$me:$grp' '$CT'/docker-compose.plugin-*.yml '$CT'/docker-compose.marketplace.yml 2>/dev/null || true; }"; then
-    echo "WARNING: could not reclaim plugin paths; continuing and elevating per-operation" >&2
-    return 0
+  # Paths the Marketplace writes to. Include cloudtak-marketplace-plugins (runtime persist) and
+  # api/*/lib + api/test (Replay install.sh copies server files there; Permission denied on
+  # replay-player.ts is common). Prior root SSH installs leave these root-owned.
+  local -a paths=(
+    "$CT/app/plugins" "$CT/api/web/plugins" "$CT/app/src/plugins" "$CT/api/web/src/plugins"
+    "$CT/api/stateless/routes" "$CT/api/stateless/lib" "$CT/api/stateful/lib" "$CT/api/test"
+    "$CT/cloudtak-marketplace-plugins" "$HOME/.cache/cloudtak-marketplace"
+  )
+  local -a fix=()
+  local p q
+  # Missing folders are created as this user, never as root, and only under a parent that already
+  # exists. A root-created folder in the checkout (e.g. app/src/plugins) blocks the operator's own
+  # git pull once CloudTAK ships files there ("cannot create directory ... Permission denied").
+  reclaim_mkdir_missing_as_user "\${paths[@]}"
+  # Root is used only to hand back existing paths that are not owned by this user.
+  for p in "\${paths[@]}" "$CT"/docker-compose.plugin-*.yml "$CT/docker-compose.marketplace.yml"; do
+    [ -e "$p" ] || continue
+    if [ -n "$(find "$p" ! -user "$me" -print -quit 2>/dev/null)" ]; then fix+=("$p"); fi
+  done
+  if [ "\${#fix[@]}" -gt 0 ]; then
+    q=$(printf '%q ' "\${fix[@]}")
+    if ! elevate_run "chown -R $(printf '%q' "$ids") $q && chmod -R u+rwX $q"; then
+      echo "WARNING: could not reclaim plugin paths; continuing and elevating per-operation" >&2
+      return 0
+    fi
+    # Parents handed back above may now let this user create the rest.
+    reclaim_mkdir_missing_as_user "\${paths[@]}"
   fi
   echo "Reclaim complete"
+  return 0
+}
+
+# Create each missing folder as the current user when its parent exists. Never elevates.
+reclaim_mkdir_missing_as_user() {
+  local p
+  for p in "$@"; do
+    [ -e "$p" ] || [ -L "$p" ] && continue
+    [ -d "$(dirname "$p")" ] || continue
+    mkdir "$p" 2>/dev/null || true
+  done
   return 0
 }
 `.trim();
@@ -2190,6 +2247,112 @@ async function remoteShaForPlugin(plugin) {
   return String(result.stdout || "").trim().split(/\s+/)[0] || "";
 }
 
+/** Repo paths that make up a hybrid plugin's host half: server routes, install script, compose file, sidecar dirs. */
+function hostInputPaths(plugin) {
+  const paths = [];
+  const add = (p) => {
+    const s = String(p || "").trim().replace(/^\.\/+/, "").replace(/\/+$/, "");
+    if (s && s !== "." && !s.split("/").includes("..") && !paths.includes(s)) paths.push(s);
+  };
+  if (plugin && plugin.routes && plugin.routes.source) add(plugin.routes.source);
+  add((plugin && plugin.installScript) || "install.sh");
+  add(plugin && plugin.composeFile);
+  for (const sc of (plugin && Array.isArray(plugin.sidecars) && plugin.sidecars) || []) {
+    if (sc && typeof sc === "object") {
+      add(sc.dir || sc.path);
+      add(sc.file);
+    }
+  }
+  return paths;
+}
+
+const remoteHostShaCache = new Map();
+
+/**
+ * Fingerprint of a hybrid plugin's host half at the catalog ref: the newest commit touching
+ * each host input path (GitHub commits?path=), joined. "" when any lookup fails, so the
+ * caller treats it as unknown and installs the host half (the safe choice).
+ */
+async function remoteHostShaForPlugin(plugin, deps = {}) {
+  const gh = plugin && parseGitHubRepo(plugin.repo);
+  if (!gh) return "";
+  const ref = String(plugin.ref || "main").trim() || "main";
+  const paths = hostInputPaths(plugin);
+  const key = gh.owner + "/" + gh.repo + "@" + ref + ":" + paths.join(",");
+  const now = Date.now();
+  const hit = remoteHostShaCache.get(key);
+  if (hit && now - hit.at < REMOTE_VERSION_TTL_MS && !deps.noCache) return hit.sha;
+  const get = deps.get || ((url, cfg) => guardedAxios(axios).get(url, cfg));
+  const parts = [];
+  try {
+    for (const p of paths) {
+      const url =
+        `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits?per_page=1&sha=${encodeURIComponent(ref)}&path=${encodeURIComponent(p)}`;
+      const res = await get(url, { timeout: 10000, headers: githubHeaders() });
+      const first = Array.isArray(res && res.data) ? res.data[0] : null;
+      parts.push(p + "=" + String((first && first.sha) || "none"));
+    }
+  } catch (_) {
+    return "";
+  }
+  const sha = parts.join(",");
+  remoteHostShaCache.set(key, { at: now, sha });
+  return sha;
+}
+
+/** repo@tag:paths -> { tag, paths } (host half gone) or null (still there). A tag's tree does not change. */
+const hostGoneCache = new Map();
+
+/**
+ * Auto-detect a hybrid plugin whose developer moved it to API-only: at the release that
+ * carries the catalog bundle asset, none of the host inputs (routes source, install
+ * script, compose/sidecar paths; see hostInputPaths) exist any more. Returns
+ * { tag, paths } when they are all gone, otherwise null.
+ *
+ * Only moves toward API-only, only for catalog-hybrid plugins, and only on a clear
+ * answer: any lookup that is not 200 or 404 returns null (keep the catalog path) and
+ * is not cached, so it is retried later.
+ */
+async function hostHalfGoneAtRelease(plugin, deps = {}) {
+  if (cloudtakBundle.installPath(plugin) !== "hybrid") return null;
+  const gh = parseGitHubRepo(plugin.repo);
+  if (!gh) return null;
+  const rel = await cloudtakBundle.findReleaseBundle(plugin, deps.bundleDeps).catch(() => null);
+  if (!rel || !rel.tag) return null;
+  const paths = hostInputPaths(plugin);
+  if (!paths.length) return null;
+  const key = gh.owner + "/" + gh.repo + "@" + rel.tag + ":" + paths.join(",");
+  if (hostGoneCache.has(key)) return hostGoneCache.get(key);
+  const get = deps.get || ((url, cfg) => guardedAxios(axios).get(url, cfg));
+  for (const p of paths) {
+    const url =
+      `https://api.github.com/repos/${gh.owner}/${gh.repo}/contents/` +
+      p.split("/").map(encodeURIComponent).join("/") + `?ref=${encodeURIComponent(rel.tag)}`;
+    try {
+      await get(url, { timeout: 10000, headers: githubHeaders() });
+      hostGoneCache.set(key, null); // still present at this release: stays hybrid
+      return null;
+    } catch (err) {
+      const status = err && err.response && err.response.status;
+      if (status !== 404) return null; // unknown: keep the catalog path, retry later
+    }
+  }
+  const value = { tag: rel.tag, paths };
+  hostGoneCache.set(key, value);
+  return value;
+}
+
+/**
+ * The plugin as Marketplace should treat it right now: the catalog entry, or the same entry
+ * without its host half when the latest release shows the developer moved it to API-only.
+ * Never throws. The result carries `autoApi: { tag, paths }` when it was detected.
+ */
+async function effectivePlugin(plugin) {
+  if (!plugin || cloudtakBundle.installPath(plugin) !== "hybrid") return plugin;
+  const gone = await hostHalfGoneAtRelease(plugin).catch(() => null);
+  return gone ? { ...withoutHostHalf(plugin), autoApi: gone } : plugin;
+}
+
 /** True when installed.json shows a successful install (not error-only leftovers). */
 function isMarketplaceInstalledRecord(rec) {
   return !!(rec && (rec.installedAt || rec.sha));
@@ -2245,7 +2408,10 @@ function pluginArchitecture({ rec, bundle }) {
   return bundle ? "mobile" : "legacy";
 }
 
-async function enrichUpdateShas(uiPlugins, serverVersion) {
+async function enrichUpdateShas(rows, serverVersion) {
+  // Judge each row by its effective path (a hybrid that went API-only upstream is offered the migration).
+  const uiPlugins = [];
+  for (const r of rows) uiPlugins.push(r && r.catalog ? { ...r, catalog: await effectivePlugin(r.catalog) } : r);
   const installed = store.readInstalled();
   const scanCache = store.readScanCache();
   const apiVer = serverVersion ? "" : await apiServerVersion();
@@ -2258,7 +2424,7 @@ async function enrichUpdateShas(uiPlugins, serverVersion) {
     apiOn && row.installed && row.catalog && installed.plugins && installed.plugins[row.id] &&
     (installed.plugins[row.id].installMethod === "api" ||
       // Declares a bundle and needs nothing else: judged by bundle, even if an old SSH install left it recorded as SSH.
-      (row.catalog.bundle && cloudtakBundle.isBundleOnlyLayout(row.catalog)));
+      cloudtakBundle.installPath(row.catalog) === "api");
   let serverPlugins = null;
   if (uiPlugins.some(isApiRow)) {
     try {
@@ -2272,7 +2438,7 @@ async function enrichUpdateShas(uiPlugins, serverVersion) {
     if (isApiRow(row)) {
       const rec = installed.plugins[row.id];
       const bundle = await cloudtakBundle.findReleaseBundle(row.catalog);
-      const want = String(rec.bundleName || "").trim().toLowerCase();
+      const want = String(rec.bundleName || (row.catalog.bundle && row.catalog.bundle.name) || "").trim().toLowerCase();
       const onServer = serverPlugins && want
         ? serverPlugins.find((p) => String((p && p.name) || "").trim().toLowerCase() === want)
         : null;
@@ -2293,6 +2459,11 @@ async function enrichUpdateShas(uiPlugins, serverVersion) {
         (bundle && serverPlugins && want && !onServer) || // removed from CloudTAK outside TAK Portal: republish
         (newer && bundleReady)
       );
+      // Still recorded as an SSH install: the update moves it to the API and cleans up the old files.
+      if (rec.installMethod !== "api" && bundle) {
+        next.updateAvailable = true;
+        next.migratesToApi = true;
+      }
       next.bundlePending = newer && !bundleReady ? "v" + targetVer + " is in the repo; waiting for its phone bundle (release)" : "";
       next.minCloudtak = await remoteMinCloudtakForPlugin(row.catalog);
       next.updateBlocked = updateBlockedMessage(serverVer, next.minCloudtak);
@@ -2333,10 +2504,17 @@ async function enrichUpdateShas(uiPlugins, serverVersion) {
       // moves it to the API and cleans up the old files.
       if (
         row.installed && !next.updateBlocked && bundle &&
-        cloudtakBundle.isBundleOnlyLayout(row.catalog) && !(rec && rec.installMethod === "api")
+        cloudtakBundle.installPath(row.catalog) === "api" && !(rec && rec.installMethod === "api")
       ) {
         next.updateAvailable = true;
         next.migratesToApi = true;
+      }
+      // Hybrid: a newer UI bundle is an update even when the commit SHA check missed it.
+      if (
+        row.installed && !next.updateBlocked && bundle && rec && rec.bundleVersion &&
+        compareCloudtakVersions(cleanPluginVersion(bundle.version), cleanPluginVersion(rec.bundleVersion)) > 0
+      ) {
+        next.updateAvailable = true;
       }
     }
     next.installedVersion = cleanPluginVersion(row.installedVersion);
@@ -2487,12 +2665,23 @@ function buildUiPlugins(options = {}) {
   }
   const destListed = (dest) =>
     [...byId.values()].some((row) => String(row.dest || "").toLowerCase() === String(dest || "").toLowerCase());
-  const hostOnlyPlugin = ({ id, dest, repo, scan }) => {
+  // A plugin the Marketplace installed (or the scan matched to a catalog id) whose entry has since
+  // been removed from the catalog: no Install, "no longer supported", and an Uninstall that stays
+  // until every file is gone (the installed.json row is cleared by uninstall; the scan shows disk).
+  const catalogIds = new Set(catalog.plugins.map((p) => p.id));
+  const removedName = (id) => {
+    const rec = installedRec.plugins && installedRec.plugins[id];
+    return String((rec && rec.name) || "").trim();
+  };
+  const hostOnlyPlugin = ({ id, dest, repo, scan, removed = false }) => {
     const errorMessage = pluginErrorMessage(installedRec, id, dest);
     return {
       id,
-      name: dest,
-      description: "Installed on this CloudTAK host. Not in the marketplace catalog.",
+      name: (removed && removedName(id)) || dest,
+      removed,
+      description: removed
+        ? "No longer supported in the CloudTAK Plugin Marketplace. Uninstall it to remove its files from CloudTAK."
+        : "Installed on this CloudTAK host. Not in the marketplace catalog.",
       maintainer: "",
       repo: repo || "",
       ref: "",
@@ -2532,14 +2721,17 @@ function buildUiPlugins(options = {}) {
       continue;
     }
     const id = s.catalogId || `unknown:${s.dest}`;
-    byId.set(id, hostOnlyPlugin({ id, dest: s.dest, repo: s.gitRemote || "", scan: s }));
+    const removed = !!s.catalogId && !catalogIds.has(s.catalogId);
+    byId.set(id, hostOnlyPlugin({ id, dest: s.dest, repo: s.gitRemote || "", scan: s, removed }));
   }
   for (const [id, rec] of Object.entries(installedRec.plugins || {})) {
     if (byId.has(id)) continue;
     if (!isMarketplaceInstalledRecord(rec)) continue;
     const dest = String((rec && rec.dest) || "").trim();
     if (!dest || !safeDestName(dest) || destListed(dest)) continue;
-    byId.set(id, hostOnlyPlugin({ id, dest, repo: (rec && rec.repo) || "", scan: null }));
+    // Recorded by the Marketplace but gone from the catalog (API-only plugins have no files on disk,
+    // so this row is what keeps their card until Uninstall deletes the bundle from CloudTAK).
+    byId.set(id, hostOnlyPlugin({ id, dest, repo: (rec && rec.repo) || "", scan: null, removed: !catalogIds.has(id) }));
   }
 
   const shaCache = store.readShaCache();
@@ -2631,14 +2823,34 @@ function refreshUiSnapshot() {
   }
   _uiSnapshot = buildUiPlugins({ skipRemoteSha: true });
   _uiSnapshotAt = Date.now();
+  _uiSnapshotKey = uiStateKey();
   return _uiSnapshot;
 }
 
 const UI_SNAPSHOT_MS = 20 * 1000;
 
+/**
+ * What the UI snapshot is built from. Jobs run in the worker process, so the web process's
+ * cached snapshot is rebuilt as soon as the worker writes a new scan, update cache or
+ * installed record, instead of up to UI_SNAPSHOT_MS later.
+ */
+function uiStateKey() {
+  try {
+    const sha = store.readShaCache();
+    const scan = store.readScanCache();
+    return [
+      (sha && sha.updatedAt) || "",
+      (scan && scan.scannedAt) || "",
+      JSON.stringify(store.readInstalled().plugins || {}),
+    ].join("|");
+  } catch (_) {
+    return "";
+  }
+}
+
 function uiSnapshot() {
   if (!isEnabled()) return buildUiPlugins({ skipRemoteSha: true });
-  if (_uiSnapshot && Date.now() - _uiSnapshotAt < UI_SNAPSHOT_MS) return _uiSnapshot;
+  if (_uiSnapshot && Date.now() - _uiSnapshotAt < UI_SNAPSHOT_MS && uiStateKey() === _uiSnapshotKey) return _uiSnapshot;
   return refreshUiSnapshot();
 }
 
@@ -3264,7 +3476,10 @@ function assertMarketplaceInstallAllowed(kind, pluginId) {
   const id = String(pluginId || "").trim();
   if (!id) return null;
   const plugin = pluginById(id);
-  if (!plugin || !plugin.hidden) return null;
+  if (!plugin) {
+    return { ok: false, error: `${id} is no longer in the CloudTAK Plugin Marketplace. It can only be uninstalled.` };
+  }
+  if (!plugin.hidden) return null;
   return {
     ok: false,
     error: `${plugin.name || id} is temporarily unavailable in the marketplace.`,
@@ -3613,9 +3828,35 @@ function pluginCspBash() {
 
 function pluginRuntimeCleanupBash() {
   return [
+    // Remove containers of the plugin's declared compose services in this CloudTAK stack, found by
+    // compose labels (project working dir + service), so a container left running after its overlay
+    // was deleted still goes away. CloudTAK's own services are never touched.
+    "remove_declared_plugin_containers() {",
+    '  local stack="$1" svcs="$2" svc cids cid img',
+    '  [ -n "$stack" ] && [ -n "$svcs" ] || return 0',
+    "  command -v docker >/dev/null 2>&1 || declare -F docker >/dev/null 2>&1 || return 0",
+    "  for svc in $svcs; do",
+    '    case "$svc" in',
+    "      api|events|media|store|postgis|tiles|db|caddy|cloudtak-api|cloudtak-events|cloudtak-media|cloudtak-store|cloudtak-postgis|cloudtak-tiles) continue ;;",
+    "    esac",
+    '    case "$svc" in *[!A-Za-z0-9._-]*|"") continue ;; esac',
+    '    cids=$(docker ps -a -q --filter "label=com.docker.compose.project.working_dir=$stack" --filter "label=com.docker.compose.service=$svc" 2>/dev/null || true)',
+    "    for cid in $cids; do",
+    '      [ -n "$cid" ] || continue',
+    "      img=$(docker inspect -f '{{.Image}}' \"$cid\" 2>/dev/null || true)",
+    '      echo "Removing plugin container $svc ($cid)"',
+    '      docker rm -f "$cid" >/dev/null 2>&1 || echo "WARNING: could not remove plugin container $svc ($cid)" >&2',
+    '      if [ -n "$img" ]; then docker rmi "$img" >/dev/null 2>&1 || true; fi',
+    "    done",
+    "  done",
+    "  return 0",
+    "}",
     "cleanup_plugin_runtime() {",
     '  local plugin_id="$1"',
     '  local target_ct="$2"',
+    // Optional: the plugin's own compose services from the catalog (e.g. cloudtak-print). Their
+    // containers are removed even when the overlay file is already gone (orphaned container).
+    '  local declared_svcs="${3:-}"',
     '  [ -n "$plugin_id" ] || return 0',
     "  local d STACK CF OVERRIDE SVCS svc cids cid img IMGS",
     '  STACK=""',
@@ -3633,6 +3874,7 @@ function pluginRuntimeCleanupBash() {
     "  done",
     '  OVERRIDE="$STACK/docker-compose.plugin-$plugin_id.yml"',
     '  PERSIST_DIR="$STACK/cloudtak-marketplace-plugins/$plugin_id"',
+    '  remove_declared_plugin_containers "$STACK" "$declared_svcs"',
     '  if [ ! -f "$OVERRIDE" ] && [ ! -d "$PERSIST_DIR" ]; then return 0; fi',
     '  echo "Cleaning plugin runtime for $plugin_id"',
     '  if [ -n "$CF" ] && [ -f "$OVERRIDE" ]; then',
@@ -3807,7 +4049,7 @@ function pluginRuntimeExtrasBash() {
     // Child bash does not inherit install-shell docker()/elevate_run — redefine them.
     pluginRuntimePrivilegeBash(),
     pluginRuntimeCleanupBash(),
-    'cleanup_plugin_runtime "$plugin_id" "$target_ct"',
+    'cleanup_plugin_runtime "$plugin_id" "$target_ct" "$compose_svc_hint"',
     "find_stack() {",
     '  local d',
     '  for d in "$target_ct" "$(dirname "$target_ct")"; do',
@@ -5257,6 +5499,21 @@ function guessPluginRouteFiles(pluginId, dest, extra) {
   return files;
 }
 
+/** Compose service names a plugin runs (catalog composeService + sidecar services, or what the install recorded). */
+function pluginComposeServices(plugin, row) {
+  const out = [];
+  const add = (v) => {
+    const s = String(v || "").trim();
+    if (s && !out.includes(s)) out.push(s);
+  };
+  if (plugin) {
+    add(plugin.composeService);
+    for (const sc of Array.isArray(plugin.sidecars) ? plugin.sidecars : []) if (sc && typeof sc === "object") add(sc.service);
+  }
+  for (const svc of (row && Array.isArray(row.composeServices) && row.composeServices) || []) add(svc);
+  return out;
+}
+
 function uninstallRemoteScript(ct, dest, routeFiles, pluginId, options = {}) {
   const destName = String(dest || "").trim();
   const id = String(pluginId || "").trim();
@@ -5265,9 +5522,14 @@ function uninstallRemoteScript(ct, dest, routeFiles, pluginId, options = {}) {
     .map((f) => `remove_plugin_tree "$CT/api/stateless/routes/${f}" || true`)
     .join("\n");
   const apiSvc = String((options && options.composeService) || "api").trim() || "api";
+  // The plugin's own compose services (catalog composeService / sidecars), safe names only.
+  const pluginSvcs = (Array.isArray(options && options.pluginServices) ? options.pluginServices : [])
+    .map((x) => String(x || "").trim())
+    .filter((x) => /^[A-Za-z0-9._-]+$/.test(x));
   return `
 set -euo pipefail
 CT=${ssh.shellQuote(ct)}
+PLUGIN_SVCS=${ssh.shellQuote(pluginSvcs.join(" "))}
 DEST=${ssh.shellQuote(dest)}
 ID=${ssh.shellQuote(id)}
 CT_COMPOSE_SVC=${ssh.shellQuote(apiSvc)}
@@ -5298,7 +5560,7 @@ remove_plugin_copied_routes() {
 }
 UNINSTALL_FAILED=0
 if [ -n "$ID" ]; then
-  cleanup_plugin_runtime "$ID" "$CT" || true
+  cleanup_plugin_runtime "$ID" "$CT" "$PLUGIN_SVCS" || true
   # Overlay update only; api recreate happens with the deferred CloudTAK rebuild (#146).
   apply_plugin_csp "$ID" "$CT" "$CT_COMPOSE_SVC" "" 1 1 || true
   CACHE="$HOME/.cache/cloudtak-marketplace/$ID"
@@ -5704,6 +5966,80 @@ async function stageMarketplaceHelperSource(jobIds) {
   return { ok: true };
 }
 
+/** Bash: print infra-TAK's CloudTAK API file through the helper's `cloudtak-api` verb (fails closed). */
+function infratakApiConnectionScript() {
+  return `
+set +e
+${pluginPrivilegeBash({ composeService: ssh.resolvedComposeService() || "api" })}
+[ -x "$CTAK_MARKETPLACE_HELPER" ] || { echo CTAK_API_IMPORT_NONE; exit 0; }
+out=$("$CTAK_PRIV" -n "$CTAK_MARKETPLACE_HELPER" cloudtak-api 2>/dev/null)
+if [ -z "$out" ] && [ -n "\${CTAK_SUDO_PASS:-}" ]; then
+  out=$(ctak_pass_priv "$CTAK_MARKETPLACE_HELPER" cloudtak-api 2>/dev/null)
+fi
+[ -n "$out" ] || { echo CTAK_API_IMPORT_NONE; exit 0; }
+printf 'CTAK_API_JSON_BEGIN\\n%s\\nCTAK_API_JSON_END\\n' "$out"
+`.trim();
+}
+
+/** Parse the helper's cloudtak-api output. Returns { url, token } or null. */
+function parseInfratakApiConnection(stdout) {
+  const m = String(stdout || "").match(/^CTAK_API_JSON_BEGIN\r?\n([\s\S]*?)\r?\nCTAK_API_JSON_END$/m);
+  if (!m) return null;
+  let data;
+  try {
+    data = JSON.parse(m[1]);
+  } catch (_) {
+    return null;
+  }
+  if (!data || typeof data !== "object") return null;
+  const url = trimTrailingSlashes(String(data.url || "").trim());
+  const token = String(data.token || "").trim().replace(/^Bearer\s+/i, "");
+  if (!/^https?:\/\/[^\s]+$/i.test(url) || !/^etl\.[A-Za-z0-9._-]+$/.test(token)) return null;
+  return { url, token };
+}
+
+function trimTrailingSlashes(s) {
+  let end = s.length;
+  while (end > 0 && s[end - 1] === "/") end -= 1;
+  return s.slice(0, end);
+}
+
+const INFRATAK_IMPORT_RETRY_MS = 10 * 60 * 1000;
+let _infratakImportAt = 0;
+
+/**
+ * infra-TAK writes /etc/infratak/cloudtak-api.json and the helper (v7+) prints it.
+ * When no API token is saved and SSH is set up, read it once (throttled) and save the
+ * URL and token the same way a pasted token is saved. The token is never logged or
+ * returned. Any failure leaves settings unchanged. Returns { imported }.
+ */
+async function importInfratakApiConnection({ force = false } = {}) {
+  if (cloudtakApi.isConfigured()) return { imported: false };
+  if (!ssh.getConnectConfig()) return { imported: false };
+  if (!force && Date.now() - _infratakImportAt < INFRATAK_IMPORT_RETRY_MS) return { imported: false };
+  _infratakImportAt = Date.now();
+  try {
+    const res = await ssh.runBashScript(infratakApiConnectionScript(), 30000);
+    const parsed = parseInfratakApiConnection(res && res.stdout);
+    if (!parsed) return { imported: false };
+    const current = settingsSvc.getSettings() || {};
+    settingsSvc.saveSettings({ ...current, CLOUDTAK_API_URL: parsed.url });
+    try {
+      cloudtakApi.saveToken(parsed.token);
+    } catch (err) {
+      settingsSvc.saveSettings(current);
+      return { imported: false };
+    }
+    return { imported: true };
+  } catch (_) {
+    return { imported: false };
+  }
+}
+
+function resetInfratakImportThrottle() {
+  _infratakImportAt = 0;
+}
+
 /** True when the host scan shows this catalog plugin's files on the CloudTAK checkout. */
 function scanShowsPlugin(plugin) {
   const scan = store.readScanCache();
@@ -5717,57 +6053,85 @@ function scanShowsPlugin(plugin) {
   }));
 }
 
+/** Logged after every API publish: CloudTAK has no "load for everyone". */
+const BUNDLE_LOAD_NOTE =
+  "Users load it in CloudTAK under Settings → Plugins → Load, once on each device (web and phone).";
+
 /**
- * Install or update a plugin entirely over the CloudTAK API when it only needs a
- * runtime bundle (no routes/sidecars/patches) and the server is >= 14.2.0.
- * A plugin previously installed over SSH is migrated: the bundle is published
- * first, then the old compiled-in files are removed. Returns null to fall back
- * to the SSH install (no token, old CloudTAK, no bundle, or other layout).
+ * Install or update an API-only plugin (catalog `bundle`, no routes/sidecars/compose)
+ * entirely over the CloudTAK API. Never falls back to SSH and never rebuilds CloudTAK.
+ * A plugin previously installed over SSH is migrated: the bundle is published first,
+ * then the old compiled-in files are removed. A publish failure stops before any
+ * host change. Returns null for hybrid and legacy plugins.
  */
 async function tryApiInstall(job, plugin) {
-  if (!cloudtakApi.isConfigured() || !cloudtakBundle.isBundleOnlyLayout(plugin)) return null;
+  if (cloudtakBundle.installPath(plugin) !== "api") return null;
+  const name = plugin.name || plugin.id;
+  if (plugin.autoApi) {
+    appendJobLog(
+      job.id,
+      `Detected: ${plugin.autoApi.tag} has no server-side files (${plugin.autoApi.paths.join(", ")} gone), so ${name} now installs over the CloudTAK API only.`
+    );
+  }
+  if (!cloudtakApi.isConfigured()) {
+    throw new Error(
+      `${name} installs over the CloudTAK API. Set the API connection in Settings → CloudTAK Plugin Marketplace first. Nothing was changed.`
+    );
+  }
   let serverVersion = "";
   try {
     serverVersion = await cloudtakApi.getServerVersion();
   } catch (err) {
-    appendJobLog(job.id, `CloudTAK API not available (${err.message}); using SSH.`);
-    return null;
+    throw new Error(`CloudTAK API not available (${err.message}). Nothing was changed.`);
   }
-  if (!cloudtakApi.supportsBundles(serverVersion)) return null;
+  if (!cloudtakApi.supportsBundles(serverVersion)) {
+    throw new Error(
+      `${name} needs CloudTAK v${cloudtakApi.MIN_BUNDLE_CLOUDTAK} or newer (this server runs v${serverVersion || "unknown"}). Nothing was changed.`
+    );
+  }
   const blocked = updateBlockedMessage(serverVersion, await remoteMinCloudtakForPlugin(plugin));
   if (blocked) throw new Error(blocked + ". Nothing was changed.");
   const pub = await cloudtakBundle.publishPlugin(plugin, { serverVersion });
   if (pub.status !== "published" && pub.status !== "already") {
-    // Already API-managed and bundle-only: an SSH source build would rebuild CloudTAK for nothing and move it back to legacy.
-    const cur = store.readInstalled().plugins[plugin.id];
-    // Same when the catalog says the plugin ships a bundle (bundle.minVersion/asset): an SSH build is never the right fallback.
-    if (((cur && cur.installMethod === "api") || plugin.bundle) && (pub.status === "no-bundle" || pub.status === "failed")) {
-      throw new Error((pub.status === "failed" ? "Phone bundle could not be published (" + pub.message + ")" : "No phone bundle exists for the latest version yet") + ". Nothing was changed; no CloudTAK rebuild was started.");
-    }
-    if (pub.status === "failed") appendJobLog(job.id, `Phone bundle could not be published (${pub.message}); using SSH.`);
-    return null;
+    throw new Error(
+      (pub.status === "no-bundle"
+        ? "No phone bundle exists for the latest version yet"
+        : "Phone bundle could not be published (" + (pub.message || pub.status) + ")") +
+        ". Nothing was changed; no CloudTAK rebuild was started."
+    );
   }
   appendJobLog(job.id, `Published ${pub.name} v${pub.version} to CloudTAK over the API (no SSH needed).`);
   if (pub.proxy) appendJobLog(job.id, pub.proxy);
+  appendJobLog(job.id, BUNDLE_LOAD_NOTE);
   const prev = store.readInstalled().plugins[plugin.id];
-  const viaSsh = (prev && prev.installMethod !== "api") || scanShowsPlugin(plugin);
+  // Only a real install counts: a failed attempt leaves an error-only row (lastError, no
+  // installedAt/sha) that must not trigger an SSH "migration" and a CloudTAK rebuild.
+  const viaSsh = (isMarketplaceInstalledRecord(prev) && prev.installMethod !== "api") || scanShowsPlugin(plugin);
   let path = "";
   let composeService = "";
   if (viaSsh) {
     appendJobLog(job.id, "Moving this plugin from the old SSH install to the API: removing the old files.");
     try {
       const loc = await performUninstall(job, plugin.web.dest, plugin, { keepBundle: true });
-      path = loc.path;
-      composeService = loc.composeService;
+      // Rebuild only when the uninstall actually removed something from the checkout.
+      if (loc.changed) {
+        path = loc.path;
+        composeService = loc.composeService;
+      } else {
+        appendJobLog(job.id, "Nothing from the old install was left on the host, so CloudTAK does not need a rebuild.");
+      }
     } catch (err) {
-      appendJobLog(job.id, `Old files could not be removed over SSH (${err.message}). The bundle is published; remove them manually.`);
+      appendJobLog(
+        job.id,
+        `Old files could not be removed over SSH (${err.message}). The bundle is published. Remove the old ${plugin.web.dest} plugin folder from the CloudTAK checkout by hand, then rebuild CloudTAK.`
+      );
     }
   }
-  const sha = (await remoteShaForPlugin(plugin).catch(() => "")) || "";
   const rec = store.readInstalled();
   rec.plugins[plugin.id] = {
-    sha,
+    sha: "",
     dest: plugin.web.dest,
+    name: plugin.name || plugin.id,
     installedAt: new Date().toISOString(),
     repo: plugin.repo,
     ref: plugin.ref,
@@ -5776,7 +6140,57 @@ async function tryApiInstall(job, plugin) {
     bundleVersion: pub.version,
   };
   store.writeInstalled(rec);
-  return { sha, path, composeService, skipRebuild: !path, via: "api" };
+  return { sha: "", path, composeService, skipRebuild: !path, via: "api" };
+}
+
+/**
+ * Hybrid plugins (catalog `bundle` + routes/sidecars/compose): an Update whose host half
+ * did not change only republishes the UI bundle over the API (no SSH, no rebuild).
+ *
+ * Host half unchanged = this is an Update job (not Install/Reinstall), the last install
+ * was a hybrid install that recorded `hostSha`, and the remote fingerprint of the host
+ * inputs (routes source, install script, compose/sidecar paths; see
+ * remoteHostShaForPlugin) is the same. Anything else, including a failed lookup,
+ * returns null so the full SSH install runs.
+ */
+async function tryHybridUiOnlyUpdate(job, plugin) {
+  if (cloudtakBundle.installPath(plugin) !== "hybrid" || !cloudtakApi.isConfigured()) return null;
+  if (!job || (job.kind !== "update" && job.kind !== "update-all") || (job.extra && job.extra.reinstall)) return null;
+  const prev = store.readInstalled().plugins[plugin.id];
+  if (!prev || prev.installMethod !== "hybrid" || !prev.hostSha || prev.lastError) return null;
+  const hostSha = await remoteHostShaForPlugin(plugin).catch(() => "");
+  if (!hostSha || hostSha !== prev.hostSha) return null;
+  let serverVersion = "";
+  try {
+    serverVersion = await cloudtakApi.getServerVersion();
+  } catch (_) {
+    return null;
+  }
+  if (!cloudtakApi.supportsBundles(serverVersion)) return null;
+  const blocked = updateBlockedMessage(serverVersion, await remoteMinCloudtakForPlugin(plugin));
+  if (blocked) throw new Error(blocked + ". Nothing was changed.");
+  const pub = await cloudtakBundle.publishPlugin(plugin, { serverVersion });
+  if (pub.status !== "published" && pub.status !== "already") {
+    appendJobLog(job.id, `Phone bundle could not be published (${pub.message || pub.status}); running the full install.`);
+    return null;
+  }
+  appendJobLog(job.id, `Published ${pub.name} v${pub.version} to CloudTAK over the API. Server routes did not change, so no SSH install or rebuild.`);
+  if (pub.proxy) appendJobLog(job.id, pub.proxy);
+  appendJobLog(job.id, BUNDLE_LOAD_NOTE);
+  const sha = (await remoteShaForPlugin(plugin).catch(() => "")) || prev.sha || "";
+  const rec = store.readInstalled();
+  rec.plugins[plugin.id] = {
+    ...prev,
+    sha,
+    name: plugin.name || plugin.id,
+    installedAt: new Date().toISOString(),
+    repo: plugin.repo,
+    ref: plugin.ref,
+    bundleName: pub.name,
+    bundleVersion: pub.version,
+  };
+  store.writeInstalled(rec);
+  return { sha, path: "", composeService: "", skipRebuild: true, via: "api" };
 }
 
 /** After an SSH install, also publish the phone bundle when there is one (never fails the install). */
@@ -5813,7 +6227,7 @@ async function removeCompiledInWeb(job, plugin, ctPath) {
       appendJobLog(job.id, `Removed the old compiled-in ${plugin.web.dest} web copy. The phone bundle is the plugin's UI now.`);
       return true;
     }
-    appendJobLog(job.id, `Could not remove the old compiled-in ${plugin.web.dest} web copy. Run Clean Up Existing later.`);
+    appendJobLog(job.id, `Could not remove the old compiled-in ${plugin.web.dest} web copy. Remove it from the CloudTAK checkout by hand, then rebuild CloudTAK.`);
   } catch (err) {
     appendJobLog(job.id, `Could not remove the old compiled-in web copy (${err && err.message ? err.message : err}).`);
   }
@@ -5839,10 +6253,29 @@ async function publishBundleAfterSshInstall(job, plugin, ctPath) {
   return false;
 }
 
-async function performInstall(job, plugin) {
-  if (!safeDestName(plugin.web.dest)) throw new Error("Invalid plugin dest folder");
-  const viaApi = await tryApiInstall(job, plugin);
+/**
+ * Install or update one catalog plugin. The path comes from the catalog entry
+ * (cloudtakBundle.installPath; full write-up in docs/cloudtak-marketplace.md):
+ *  0. effectivePlugin: a catalog-hybrid plugin whose latest release has no host files
+ *     left is treated as "api" (hostHalfGoneAtRelease).
+ *  1. "api"    → tryApiInstall: CloudTAK API only. Throws instead of falling back to SSH.
+ *  2. "hybrid" → tryHybridUiOnlyUpdate: an Update whose host half (hostSha) is unchanged
+ *                republishes only the UI bundle. Otherwise continue to 3.
+ *  3. SSH install (hybrid host half or legacy), then publishBundleAfterSshInstall: for
+ *     hybrid plugins, publish the UI bundle, remove the duplicate compiled-in web copy
+ *     and record installMethod "hybrid" + hostSha.
+ * Returns { sha, path, composeService, skipRebuild, via? }. runChangeBatch rebuilds
+ * CloudTAK once per batch when any job returns skipRebuild false with a checkout path.
+ */
+async function performInstall(job, catalogPlugin) {
+  if (!safeDestName(catalogPlugin.web.dest)) throw new Error("Invalid plugin dest folder");
+  // A hybrid plugin whose latest release has no host half any more installs as API-only.
+  const plugin = await effectivePlugin(catalogPlugin);
+  const viaApi = (await tryApiInstall(job, plugin)) || (await tryHybridUiOnlyUpdate(job, plugin));
   if (viaApi) return viaApi;
+  const hybrid = cloudtakBundle.installPath(plugin) === "hybrid";
+  // Read before the host install so the fingerprint matches what gets installed.
+  const hostSha = hybrid ? await remoteHostShaForPlugin(plugin).catch(() => "") : "";
   const loc = await ensureCheckoutPath();
   if (!loc.ok) throw new Error(loc.message || "CloudTAK path not found");
   if (loc.healedFrom) {
@@ -5878,14 +6311,27 @@ async function performInstall(job, plugin) {
   rec.plugins[plugin.id] = {
     sha,
     dest: plugin.web.dest,
+    name: plugin.name || plugin.id,
     installedAt: new Date().toISOString(),
     repo: plugin.repo,
     ref: plugin.ref,
     ...(routeFiles.length ? { routeFiles } : {}),
+    ...(pluginComposeServices(plugin).length ? { composeServices: pluginComposeServices(plugin) } : {}),
   };
   store.writeInstalled(rec);
   const webRemoved = await publishBundleAfterSshInstall(job, plugin, loc.path).catch(() => false);
-  const out = String(result.stdout || "") + "\n" + String(result.stderr || "");
+  if (hybrid) {
+    // Hybrid with its UI on CloudTAK: later Updates can skip the host half while hostSha matches.
+    const after = store.readInstalled();
+    const row = after.plugins[plugin.id];
+    if (row && row.bundleName) {
+      row.installMethod = "hybrid";
+      if (hostSha) row.hostSha = hostSha;
+      store.writeInstalled(after);
+      appendJobLog(job.id, BUNDLE_LOAD_NOTE);
+    }
+  }
+  const out =String(result.stdout || "") + "\n" + String(result.stderr || "");
   // The old web copy is gone from disk, so a rebuild is needed even if the install script built the image.
   const skipRebuild = webRemoved
     ? false
@@ -5901,20 +6347,33 @@ async function performInstall(job, plugin) {
 
 async function performUninstall(job, dest, plugin, opts = {}) {
   if (!safeDestName(dest)) throw new Error("Invalid plugin dest folder");
-  const before = plugin && store.readInstalled().plugins[plugin.id];
-  if (!opts.keepBundle && before && before.bundleName && cloudtakApi.isConfigured()) {
+  // The installed.json row: by catalog id, or (plugin no longer in the catalog) by the job's
+  // plugin id, or by dest. That row is how a removed API-only plugin's bundle is found.
+  const rows = store.readInstalled().plugins || {};
+  const jobPluginId = job && job.pluginId ? String(job.pluginId) : "";
+  const rowId = plugin
+    ? plugin.id
+    : jobPluginId && rows[jobPluginId]
+      ? jobPluginId
+      : Object.keys(rows).find((id) => rows[id] && String(rows[id].dest || "") === dest) || "";
+  // An error-only row (failed attempt) is not an install: keep it only so it gets cleared.
+  const before = rowId && isMarketplaceInstalledRecord(rows[rowId]) ? rows[rowId] : null;
+  const apiOnly = !!plugin && cloudtakBundle.installPath(plugin) === "api";
+  const bundleName = (before && before.bundleName) || (apiOnly && plugin.bundle.name) || "";
+  if (!opts.keepBundle && bundleName && cloudtakApi.isConfigured()) {
     try {
-      await cloudtakBundle.unpublishPlugin(before.bundleName);
-      appendJobLog(job.id, `Removed ${before.bundleName} from CloudTAK over the API.`);
+      await cloudtakBundle.unpublishPlugin(bundleName);
+      appendJobLog(job.id, `Removed ${bundleName} from CloudTAK over the API.`);
     } catch (err) {
       appendJobLog(job.id, `Could not remove the phone bundle (${err.message}).`);
     }
   }
-  if (before && before.installMethod === "api") {
+  // API-only plugins with nothing on the host: no SSH and no rebuild.
+  if ((before && before.installMethod === "api") || (apiOnly && !opts.keepBundle && !before && !scanShowsPlugin(plugin))) {
     const rec = store.readInstalled();
-    delete rec.plugins[plugin.id];
+    if (rowId) delete rec.plugins[rowId];
     store.writeInstalled(rec);
-    return { path: "", composeService: "", via: "api" };
+    return { path: "", composeService: "", via: "api", changed: false };
   }
   const loc = await ensureCheckoutPath();
   if (!loc.ok) throw new Error(loc.message || "CloudTAK path not found");
@@ -5926,28 +6385,46 @@ async function performUninstall(job, dest, plugin, opts = {}) {
   }
   const extraRoutes = job && job.extra && Array.isArray(job.extra.routeFiles) ? job.extra.routeFiles : [];
   const recBefore = store.readInstalled();
-  const installedRow = plugin && recBefore.plugins[plugin.id];
+  const installedRow = rowId ? recBefore.plugins[rowId] : null;
   const installedRoutes =
     installedRow && Array.isArray(installedRow.routeFiles) ? installedRow.routeFiles : [];
-  const runtimeId = (plugin && plugin.id) || dest;
+  const runtimeId = rowId || dest;
   const routeGuess = guessPluginRouteFiles(runtimeId, dest, [...extraRoutes, ...installedRoutes]);
   appendJobLog(job.id, `Removing ${dest} from the CloudTAK plugins directory`);
   await stageMarketplaceHelperSource(job.id);
-  await runLoggedScript(
+  const result = await runLoggedScript(
     job.id,
-    uninstallRemoteScript(loc.path, dest, routeGuess, runtimeId, { composeService: loc.composeService }),
+    uninstallRemoteScript(loc.path, dest, routeGuess, runtimeId, {
+      composeService: loc.composeService,
+      pluginServices: pluginComposeServices(plugin, installedRow),
+    }),
     5 * 60 * 1000
   );
   const rec = store.readInstalled();
-  if (plugin) {
-    delete rec.plugins[plugin.id];
+  if (rowId) {
+    delete rec.plugins[rowId];
   } else {
     for (const [id, row] of Object.entries(rec.plugins || {})) {
       if (row && String(row.dest || "") === dest) delete rec.plugins[id];
     }
   }
   store.writeInstalled(rec);
-  return { path: loc.path, composeService: loc.composeService || ssh.resolvedComposeService() };
+  return {
+    path: loc.path,
+    composeService: loc.composeService || ssh.resolvedComposeService(),
+    changed: uninstallChangedHost(result),
+  };
+}
+
+/**
+ * True when the uninstall script removed or ran something on the host (so the CloudTAK image
+ * must be rebuilt to stop shipping it). "Uninstall: not present" lines alone mean nothing
+ * changed. Unknown output (no stdout) counts as changed, the safe default.
+ */
+function uninstallChangedHost(result) {
+  const out = String((result && result.stdout) || "");
+  if (!out.trim()) return true;
+  return /^(Removed \/|Uninstall: clearing |Removing plugin route |Cleaning plugin runtime|Found install\.sh)/m.test(out);
 }
 
 function rebuildTimeoutMs() {
@@ -6041,6 +6518,8 @@ async function rollbackFailedInstall(job) {
   const plugin = job.pluginId ? pluginById(job.pluginId) : null;
   const dest = (job.extra && job.extra.dest) || (plugin && plugin.web && plugin.web.dest) || "";
   if (!dest) return false;
+  // API-only installs never write host files, so there is nothing partial to remove.
+  if (plugin && cloudtakBundle.installPath(await effectivePlugin(plugin)) === "api") return false;
   try {
     appendJobLog(job.id, `Install failed; removing the partial ${dest} folder so it can be installed again`);
     await performUninstall(job, dest, plugin);
@@ -6055,6 +6534,8 @@ async function rollbackFailedInstall(job) {
 }
 
 async function runChangeBatch(jobs) {
+  // infra-TAK hosts: pick up the CloudTAK API token before deciding API vs SSH (no-op when set).
+  await importInfratakApiConnection().catch(() => ({ imported: false }));
   const expanded = [];
   for (const job of jobs) {
     if (job.kind === "update-all") {
@@ -6105,7 +6586,8 @@ async function runChangeBatch(jobs) {
         const un = await performUninstall(job, dest, plugin);
         // API-only removals need no host rebuild and carry no checkout path.
         if (un && un.path) lastLoc = un;
-        if (!(un && un.via === "api")) needsRebuild = true;
+        // Rebuild only when files actually left the checkout (not for API-only or "not present").
+        if (!(un && un.via === "api") && !(un && un.changed === false)) needsRebuild = true;
       } else if (job.kind === "cleanup") {
         const c = await performCleanup(job);
         if (c && c.path) lastLoc = c;
@@ -6145,6 +6627,9 @@ async function runChangeBatch(jobs) {
   const succeeded = store
     .readJobs()
     .jobs.filter((j) => jobs.some((x) => x.id === j.id) && j.status === "running");
+  // Jobs that worked stay "running" until the rescan below has refreshed the plugin state, so
+  // the page keeps polling and its buttons (Update, Uninstall) match the result without a reload.
+  const toComplete = [];
   if (_cancelRequested) {
     // skip rebuild when cancelled
   } else if (succeeded.length && lastLoc && needsRebuild) {
@@ -6153,11 +6638,7 @@ async function runChangeBatch(jobs) {
       succeeded.forEach((j) => appendJobLog(j.id, msg));
       await performRebuild(succeeded, lastLoc.path, lastLoc.composeService);
       succeeded.forEach((j) => appendJobLog(j.id, "Containers recreated and running."));
-      for (const j of succeeded) {
-        updateJob(j.id, { status: "complete", finishedAt: new Date().toISOString() });
-        appendJobLog(j.id, "Complete. In CloudTAK use Settings → Refresh App.");
-        clearJobInstallError(j);
-      }
+      toComplete.push(...succeeded);
     } catch (err) {
       const cancelled = _cancelRequested || isCancelledError(err);
       if (cancelled) {
@@ -6197,13 +6678,10 @@ async function runChangeBatch(jobs) {
       }
     }
   } else if (succeeded.length) {
-    for (const j of succeeded) {
-      updateJob(j.id, { status: "complete", finishedAt: new Date().toISOString() });
-      appendJobLog(j.id, "Complete. In CloudTAK use Settings → Refresh App.");
-      clearJobInstallError(j);
-    }
+    toComplete.push(...succeeded);
   }
   if (!_cancelRequested) {
+    toComplete.forEach((j) => appendJobLog(j.id, "Refreshing plugin status..."));
     try {
       await scanHost();
       await refreshShaCache();
@@ -6212,6 +6690,11 @@ async function runChangeBatch(jobs) {
     }
   }
   refreshUiSnapshot();
+  for (const j of toComplete) {
+    updateJob(j.id, { status: "complete", finishedAt: new Date().toISOString() });
+    appendJobLog(j.id, "Complete. In CloudTAK use Settings → Refresh App.");
+    clearJobInstallError(j);
+  }
 }
 
 async function claimAndRunJobs() {
@@ -6721,6 +7204,20 @@ module.exports = {
   remoteMinCloudtakForPlugin,
   updateBlockedMessage,
   tryApiInstall,
+  marketplaceSudoPassword,
+  tryHybridUiOnlyUpdate,
+  hostInputPaths,
+  remoteHostShaForPlugin,
+  remoteHostShaCache,
+  hostHalfGoneAtRelease,
+  uninstallChangedHost,
+  hostGoneCache,
+  effectivePlugin,
+  mergeCatalogPlugin,
+  importInfratakApiConnection,
+  resetInfratakImportThrottle,
+  parseInfratakApiConnection,
+  infratakApiConnectionScript,
   enrichUpdateShas,
   performInstall,
   performUninstall,

@@ -316,7 +316,15 @@ assert.strictEqual(udashHidden.hidden, true, "udash hidden while upstream repo 4
   );
   assert.strictEqual(airAware.ref, "main");
   assert.strictEqual(airAware.web.dest, "air-aware");
-  assert.strictEqual(airAware.routes && airAware.routes.source, "server");
+  // Air Aware 3.x has no server route: every request goes through CloudTAK's plugin proxy.
+  assert.strictEqual(airAware.routes, null, "air-aware 3.x has no server route");
+  assert.deepStrictEqual(airAware.proxy.origins, [
+    "https://mapdepot.takwerx.org",
+    "https://tfr.faa.gov",
+    "https://services6.arcgis.com",
+    "https://aviationweather.gov",
+  ]);
+  assert.strictEqual(airAware.bundle.minVersion, "3.0.0", "2.x bundles call the removed server route: never publish them");
   assert.ok(
     !airAware.additionalActions || airAware.additionalActions.length === 0,
     "air-aware has no additionalActions (egress/refresh are not required manual steps)"
@@ -330,6 +338,12 @@ assert.strictEqual(udashHidden.hidden, true, "udash hidden while upstream repo 4
   assert.strictEqual(blockedHello.ok, false);
   assert.match(String(blockedHello.error || ""), /temporarily unavailable/i);
   assert.strictEqual(marketplace.stageJob({ kind: "install", pluginId: "udash", createdBy: "test" }).ok, false);
+  // A plugin removed from the catalog can only be uninstalled.
+  for (const kind of ["install", "update"]) {
+    const gone = marketplace.stageJob({ kind, pluginId: "plugin-removed-from-catalog", createdBy: "test" });
+    assert.strictEqual(gone.ok, false, kind + " of a removed plugin is refused");
+    assert.match(String(gone.error || ""), /no longer in the CloudTAK Plugin Marketplace/);
+  }
 }
 
 // #70: failed clone leaves error-only installed.json; must not count as installed or crash check-updates
@@ -1842,5 +1856,44 @@ assertOnboardValidation()
     assert.match(calls, new RegExp(`stop ${svc}`));
     assert.match(calls, new RegExp(`rm -f ${svc}`));
   }
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// Orphaned plugin container (overlay already gone, e.g. "Found orphan containers (cloudtak-print)"):
+// uninstall removes the catalog's declared service by compose labels; CloudTAK core services never.
+{
+  const { spawnSync } = require("child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ctm-orphan-"));
+  const stack = path.join(tmp, "CloudTAK");
+  fs.mkdirSync(stack);
+  fs.writeFileSync(path.join(stack, "docker-compose.yml"), "services:\n  api:\n    image: x\n");
+  const bin = path.join(tmp, "bin");
+  fs.mkdirSync(bin);
+  const log = path.join(tmp, "cli.log");
+  fs.writeFileSync(
+    path.join(bin, "docker"),
+    `#!/bin/bash\necho "$*" >> "${log}"\ncase "$1" in ps) echo cid-1 ;; inspect) echo sha256:img-1 ;; esac\n`,
+    { mode: 0o755 }
+  );
+  fs.writeFileSync(log, "");
+  const r = spawnSync("bash", ["-c", `${marketplace.pluginRuntimeCleanupBash()}\ncleanup_plugin_runtime print "${stack}" "cloudtak-print api cloudtak-api bad;name"`], {
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    encoding: "utf8",
+  });
+  assert.strictEqual(r.status, 0, r.stderr);
+  const calls = fs.readFileSync(log, "utf8");
+  assert.match(calls, /ps -a -q --filter label=com\.docker\.compose\.project\.working_dir=.* --filter label=com\.docker\.compose\.service=cloudtak-print/);
+  assert.match(calls, /^rm -f cid-1$/m, "orphaned plugin container removed");
+  assert.match(calls, /^rmi sha256:img-1$/m, "its image removed");
+  assert.match(r.stdout, /Removing plugin container cloudtak-print \(cid-1\)/);
+  assert.ok(!/service=(api|cloudtak-api)\b/.test(calls), "CloudTAK core services are never touched");
+  assert.ok(!/bad;name/.test(calls), "unsafe service names are skipped");
+  // Uninstall passes the catalog's declared services; reinstall passes the compose service hint.
+  const un = marketplace.uninstallRemoteScript("/root/CloudTAK", "print", [], "print", { pluginServices: ["cloudtak-print", "x;y"] });
+  assert.match(un, /^PLUGIN_SVCS='cloudtak-print'$/m);
+  assert.match(un, /cleanup_plugin_runtime "\$ID" "\$CT" "\$PLUGIN_SVCS"/);
+  const svcSrc = fs.readFileSync(path.join(__dirname, "..", "services", "cloudtakMarketplace.service.js"), "utf8");
+  assert.match(svcSrc, /'cleanup_plugin_runtime "\$plugin_id" "\$target_ct" "\$compose_svc_hint"'/);
+  assert.match(svcSrc, /pluginServices: pluginComposeServices\(plugin, installedRow\)/);
   fs.rmSync(tmp, { recursive: true, force: true });
 }

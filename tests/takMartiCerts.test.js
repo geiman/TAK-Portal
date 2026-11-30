@@ -21,14 +21,12 @@ const { convertToPem } = require("../services/p12Pem");
 
 /* ---------- tiny CA (root → intermediate → leaf) ---------- */
 
-// 2048 bits: Node 26 (OpenSSL 4) refuses smaller end-entity keys in TLS. Node's
-// native keygen keeps that fast; forge's pure-JS keygen at 2048 is slow.
+// 2048-bit: OpenSSL 3.x (security level 2) refuses 1024-bit TLS keys ("ee key too small").
+// Native keygen is fast; forge's pure-JS 2048-bit keygen would slow the suite.
 function makeKeys() {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
-  return {
-    privateKey: forge.pki.privateKeyFromPem(privateKey.export({ type: "pkcs1", format: "pem" })),
-    publicKey: forge.pki.publicKeyFromPem(publicKey.export({ type: "spki", format: "pem" })),
-  };
+  const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048, publicExponent: 0x10001 });
+  const priv = forge.pki.privateKeyFromPem(privateKey.export({ type: "pkcs1", format: "pem" }));
+  return { privateKey: priv, publicKey: forge.pki.setRsaPublicKey(priv.n, priv.e) };
 }
 function makeCert({ subject, issuer, publicKey, signKey, serial, ca }) {
   const c = forge.pki.createCertificate();
@@ -279,7 +277,23 @@ function certsInP12(p12, password) {
     const leafKeyPem = forge.pki.privateKeyToPem(leafKeys.privateKey);
     const server = tlsMod.createServer({ key: leafKeyPem, cert: pemOf(leafCert) + pemOf(intCert) }, (s) => s.end());
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
-    try {
+    // Some antivirus suites (e.g. Norton Web/Mail Shield) intercept TLS even on 127.0.0.1 and
+    // re-sign the server certificate, so no real verified handshake is possible on that machine.
+    // Skip only this block there, and only when the peer certificate is provably not ours.
+    const peerFingerprint = await new Promise((resolve) => {
+      const probe = tlsMod.connect({ host: "127.0.0.1", port: server.address().port, rejectUnauthorized: false }, () => {
+        const peer = probe.getPeerCertificate();
+        probe.destroy();
+        resolve((peer && peer.fingerprint256) || "");
+      });
+      probe.on("error", () => resolve(""));
+    });
+    const ownFingerprint = new crypto.X509Certificate(pemOf(leafCert)).fingerprint256;
+    const intercepted = peerFingerprint && peerFingerprint !== ownFingerprint;
+    if (intercepted) {
+      console.log("takMartiCerts: skipped the live TLS handshake check (localhost TLS is intercepted on this machine, e.g. by antivirus web shield). CI still runs it.");
+    }
+    if (!intercepted) try {
       let caPem = pemOf(rootCert);
       const origAuth = takSvc.getTakTlsAuth;
       const origBase = takSvc.getTakBaseUrl;
@@ -303,6 +317,7 @@ function certsInP12(p12, password) {
       server.close();
       restore();
     }
+    else server.close();
   }
 
   /* ---------- independent parser: OpenSSL must read what forge wrote ---------- */
