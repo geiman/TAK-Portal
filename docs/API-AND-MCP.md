@@ -249,7 +249,9 @@ User row fields:
 - Required: `badge`, `agency` (suffix, abbreviation or exact name) or `agencySuffix`
   (suffix only), `firstName`, `lastName`, `email`. If `agency` matches more than one
   agency (for example one's suffix and another's abbreviation), use `agencySuffix`.
-- Optional: `template` (defaults to the agency's default template), `radioCallsign`, `role`.
+- Optional: `template` (defaults to the agency's default template), `radioCallsign`,
+  `role` (an ATAK role: Team Member, Team Lead, HQ, Sniper, Medic, Forward Observer, RTO or K9;
+  defaults to the template's role).
 - Not accepted: `password`. A row with one is refused.
 
 A validate response looks like this:

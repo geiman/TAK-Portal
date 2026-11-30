@@ -113,6 +113,14 @@ function buildUserPayload(raw, authUser, agencies) {
     return { error: "The API only creates regular users. Grant admin roles in the portal." };
   }
 
+  // Same ATAK role list CSV import enforces, so a row can't store an unknown role label.
+  // ?? not ||, so a numeric 0 is checked rather than read as "no role".
+  const roleRaw = String(r.role ?? "");
+  const role = users.resolveAllowedTakRoleInput(roleRaw);
+  if (!role.ok) {
+    return { error: `Invalid role "${roleRaw.trim()}". Expected one of: ${users.ALLOWED_TAK_ROLES.join(", ")}` };
+  }
+
   return {
     payload: {
       badge: r.badge ?? r.badgeNumber ?? r.username,
@@ -122,7 +130,7 @@ function buildUserPayload(raw, authUser, agencies) {
       email: r.email,
       radioCallsign: r.radioCallsign,
       templateIndex: template,
-      role: r.role,
+      role: role.role || undefined,
       permissions: "user",
     },
   };

@@ -39,7 +39,7 @@ export const userShape = z.object({
   email: z.string().describe("Required; the user sets their password from the onboarding email."),
   template: z.string().optional().describe("Template name; defaults to the agency's default template."),
   radioCallsign: z.string().optional(),
-  role: z.string().optional().describe("Optional TAK role override; normally the template's role."),
+  role: z.string().optional().describe("Optional TAK role override (Team Member, Team Lead, HQ, Sniper, Medic, Forward Observer, RTO or K9); normally the template's role."),
 });
 
 const agencyShape = {

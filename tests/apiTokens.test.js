@@ -293,7 +293,7 @@ async function request(server, method, path, { token, body } = {}) {
       token: gen.token,
       body: {
         users: [
-          { badge: "1001", agency: "RCSO", firstName: "John", lastName: "Doe", email: "j@x.org" },
+          { badge: "1001", agency: "RCSO", firstName: "John", lastName: "Doe", email: "j@x.org", role: " medic " },
           { badge: "1002", agency: "mvem", firstName: "Jane", lastName: "Smith", email: "jane@x.org" },
           { badge: "1003", agency: "rcso", firstName: "Al", lastName: "Admin", permissions: "agency_admin", email: "al@x.org" },
           { badge: "1004", agency: "rcso", firstName: "Dup", lastName: "Email", email: "J@X.org" },
@@ -301,6 +301,8 @@ async function request(server, method, path, { token, body } = {}) {
           { badge: "1005", agency: "rcso", firstName: "Man", lastName: "Ual", template: "Manual Group Selection", email: "m@x.org" },
           { badge: "1006", agency: "rcso", firstName: "Pass", lastName: "Word", email: "p@x.org", password: "Known1!pass" },
           { badge: "1007", agency: "rcso", firstName: "No", lastName: "Email" },
+          { badge: "1008", agency: "rcso", firstName: "Bad", lastName: "Role", email: "br@x.org", role: "Agency Admin" },
+          { badge: "1009", agency: "rcso", firstName: "Zero", lastName: "Role", email: "zr@x.org", role: 0 },
         ],
       },
     });
@@ -319,6 +321,8 @@ async function request(server, method, path, { token, body } = {}) {
     assert.match(res[5].error, /Manual group selection/);
     assert.match(res[6].error, /does not accept passwords/);
     assert.match(res[7].error, /Email is required/);
+    assert.match(res[8].error, /Invalid role "Agency Admin"/);
+    assert.match(res[9].error, /Invalid role "0"/);
     assert.strictEqual(created.length, 0, "validate writes nothing");
     const usersReq = r.body.requestId;
     assert.strictEqual(store.get(usersReq).payload.users.length, 1, "only passing rows are proposed");
@@ -356,6 +360,7 @@ async function request(server, method, path, { token, body } = {}) {
     assert.strictEqual(r.body.result.ok, 1);
     assert.strictEqual(created.length, 1);
     assert.strictEqual(created[0].payload.permissions, "user");
+    assert.strictEqual(created[0].payload.role, "Medic", "a known role is stored in its canonical form");
     assert.ok(!("password" in created[0].payload));
     assert.strictEqual(created[0].opts.allowAllAgencies, false);
     assert.deepStrictEqual(created[0].opts.allowedAgencySuffixesForAssign, ["rcso"]);

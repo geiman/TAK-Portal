@@ -5077,6 +5077,8 @@ function buildUsersExportCsv(users, options = {}) {
 }
 
 module.exports = {
+  ALLOWED_TAK_ROLES,
+  resolveAllowedTakRoleInput,
   lockAndRecheckNewUser,
   isUserActionLocked,
   isMutualAidUser,
