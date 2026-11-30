@@ -42,9 +42,9 @@ function load() {
 
 function save() {}
 
-async function insertEvent(ev) {
+async function insertEvent(ev, client = null) {
   if (!db.isConfigured()) return;
-  await db.query(
+  const r = await (client || db).query(
     `INSERT INTO audit_events (
       id, timestamp, actor, request, action, target_type, target_id,
       agency_suffix, agency_name, agency_prefix, details
@@ -69,6 +69,13 @@ async function insertEvent(ev) {
     _writesSinceTrim = 0;
     trimIfNeeded().catch(() => {});
   }
+  return r?.rowCount ?? 0;
+}
+
+async function eventExists(id, client = null) {
+  if (!db.isConfigured() || !id) return false;
+  const r = await (client || db).query("SELECT 1 FROM audit_events WHERE id = $1", [String(id)]);
+  return r.rows.length > 0;
 }
 
 function rowToLog(r) {
@@ -227,6 +234,7 @@ module.exports = {
   load,
   save,
   insertEvent,
+  eventExists,
   queryRows,
   listDistinct,
   listDistinctActors,

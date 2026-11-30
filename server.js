@@ -103,8 +103,13 @@ async function refreshAppUpdateLocals() {
   } catch (_) {}
 }
 
-app.use(express.json({ limit: "25mb" }));
-app.use(express.urlencoded({ extended: true }));
+// The token API parses its own (smaller) bodies after authenticating, so an
+// unauthenticated caller can't make the portal parse 25 MB on /api/v1.
+const { apiPathGuard, isApiV1MountPath } = require("./services/apiPathGuard");
+const parseJsonBody = express.json({ limit: "25mb" });
+const parseFormBody = express.urlencoded({ extended: true });
+app.use((req, res, next) => (isApiV1MountPath(req.path) ? next() : parseJsonBody(req, res, next)));
+app.use((req, res, next) => (isApiV1MountPath(req.path) ? next() : parseFormBody(req, res, next)));
 app.use(express.static(path.join(__dirname, "public")));
 // Rate limit every route below (static assets above are exempt).
 app.use(require("./services/rateLimit").createApiRateLimiter());
@@ -268,6 +273,8 @@ function pageTitleForPath(pathname, portalTitle, serverAbbrev) {
     ["/plugin-manager", "Plugin Manager"],
     ["/cloudtak-marketplace", "CloudTAK Plugin Marketplace"],
     ["/access-control", "Access Control"],
+    ["/settings/api-tokens", "API Tokens"],
+    ["/settings/api-requests", "API Requests"],
     ["/settings", "Server Settings"],
     ["/plugins", "ATAK Plugins"],
     ["/map", liveMapTitle],
@@ -350,6 +357,25 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Token-authenticated API for scripts / local AI agents (tools/mcp-server).
+// Mounted before Authentik header auth: identity headers are ignored here and
+// every request must carry a portal API token. See docs/API-AND-MCP.md.
+app.use(
+  "/api/v1",
+  require("./services/apiTokenAuth.middleware"),
+  express.json({ limit: "1mb" }),
+  (err, req, res, next) => {
+    const tooLarge = err?.type === "entity.too.large";
+    res.status(tooLarge ? 413 : 400).json({
+      error: tooLarge ? "Request body too large (1 MB max)." : "Invalid JSON body.",
+    });
+  },
+  require("./routes/apiV1.routes")
+);
+// Refuses encoded / dot-segment / double-slash spellings of /api/v1 that
+// Caddy routes around forward_auth but Express didn't send to the token API.
+app.use(apiPathGuard);
 
 // >>> Enforce optional Authentik/group access control <<<
 // Public paths that must remain reachable without Authentik forward_auth
@@ -754,8 +780,11 @@ app.use(
   requireCloudtakMarketplaceEnabled,
   require("./routes/cloudtakMarketplace.routes")
 );
-app.use("/api/integrations", requirePermission("page.integrations"), require("./routes/integrations.routes"));
-app.use("/api/ssh", requirePermission("page.integrations"), require("./routes/ssh.routes"));
+// Integrations and SSH are global-admin only, whatever the permission
+// overrides say: they run remote commands, hand out integration private keys
+// and put service accounts in any group.
+app.use("/api/integrations", requireGlobalAdminRole, requirePermission("page.integrations"), require("./routes/integrations.routes"));
+app.use("/api/ssh", requireGlobalAdminRole, requirePermission("page.integrations"), require("./routes/ssh.routes"));
 app.use("/api/map", requireMapAccess, requireLiveMapEnabled, require("./routes/map.routes"));
 app.use(
   "/api/channel-patch",
@@ -1036,6 +1065,44 @@ app.use("/dashboard", require("./routes/dashboard.routes"));
 app.get("/access-control", requirePermission("page.access_control"), (req, res) =>
   res.render("access-control")
 );
+// These pages approve API writes and mint tokens with one click, so another
+// site must not be able to frame them and trick an admin into clicking.
+function noFraming(req, res, next) {
+  res.set("X-Frame-Options", "DENY");
+  res.set("Content-Security-Policy", "frame-ancestors 'none'");
+  next();
+}
+app.get("/settings/api-tokens", requireGlobalAdminRole, noFraming, (req, res) => {
+  const agencies = require("./services/agencies.service")
+    .load()
+    .map((a) => ({ name: a.name, suffix: a.suffix, abbreviation: a.groupPrefix || "" }))
+    .sort((x, y) => String(x.name).localeCompare(String(y.name)));
+  res.render("api-tokens", { agencies });
+});
+// Read-only check of existing templates' groups and duplicate emails/group
+// names, run before the token API starts enforcing the stricter rules.
+app.get("/api/settings/api-preflight", requireGlobalAdminRole, async (req, res) => {
+  try {
+    const report = await require("./services/templateGroupReport.service").buildPreflightReport();
+    return res.json(report);
+  } catch (err) {
+    return res.status(500).json({ error: err?.message || "Report failed." });
+  }
+});
+app.get("/settings/api-requests", requireGlobalAdminRole, noFraming, (req, res) => res.render("api-requests"));
+const { requireSameOrigin } = require("./services/sameOrigin.middleware");
+app.use(
+  "/api/settings/api-tokens",
+  requireGlobalAdminRole,
+  requireSameOrigin,
+  require("./routes/apiTokensAdmin.routes")
+);
+app.use(
+  "/api/settings/api-requests",
+  requireGlobalAdminRole,
+  requireSameOrigin,
+  require("./routes/apiRequestsAdmin.routes")
+);
 app.use(
   "/api/access-control",
   requirePermission("page.access_control"),
@@ -1163,7 +1230,7 @@ app.get("/mutual-aid", requirePermission("page.mutual_aid"), (req, res) => {
     atakApk: atakApkSvc.getApkInfo(),
   });
 }); //require Global Admin
-app.get("/integrations", requirePermission("page.integrations"), (req, res) =>
+app.get("/integrations", requireGlobalAdminRole, requirePermission("page.integrations"), (req, res) =>
   res.render("integrations")
 );
 

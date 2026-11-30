@@ -250,16 +250,36 @@ async function persistTemplatesSql(list) {
     for (const t of list || []) {
       await c.query(
         `INSERT INTO agency_templates (name, agency_suffix, color_override, role, groups, is_default, extra)
-         VALUES ($1,$2,$3,$4,$5::jsonb,$6,'{}'::jsonb)`,
-        [t.name || null, t.agencySuffix || null, t.colorOverride || null, t.role || null, JSON.stringify(t.groups || []), !!t.isDefault]
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb)`,
+        [
+          t.name || null,
+          t.agencySuffix || null,
+          t.colorOverride || null,
+          t.role || null,
+          JSON.stringify(t.groups || []),
+          !!t.isDefault,
+          // API-made templates: the group IDs a person approved (see users.service
+          // createUser) and the request that made it (stays through renames).
+          JSON.stringify({
+            ...(Array.isArray(t.approvedGroupIds) ? { approvedGroupIds: t.approvedGroupIds.map(String) } : {}),
+            ...(t.apiRequestId ? { apiRequestId: String(t.apiRequestId) } : {}),
+          }),
+        ]
       );
     }
   });
 }
 
+// Template writes run one at a time and each writes the list as it is when
+// it runs, so the database always ends up with the latest list, whatever
+// order saves started in. Each caller's promise rejects if its write failed.
+let templatesPersistChain = Promise.resolve();
+
 async function replaceTemplates(list) {
   caches.templates = clone(list || []);
-  return persistCatch("templates", () => persistTemplatesSql(caches.templates));
+  const run = templatesPersistChain.then(() => persistTemplatesSql(caches.templates));
+  templatesPersistChain = run.catch(() => {});
+  return persistCatch("templates", () => run);
 }
 
 async function persistRegionsSql(list) {

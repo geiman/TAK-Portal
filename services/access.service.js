@@ -527,6 +527,15 @@ function getAgencyAccess(authUser) {
     };
   }
 
+  // API tokens carry their scope from the token row (apiTokens.service), which
+  // is narrower than what their synthetic admin groups could resolve to.
+  if (authUser && authUser.isApiToken) {
+    const allowed = Array.isArray(authUser.allowedAgencySuffixes)
+      ? authUser.allowedAgencySuffixes.map(normalizeSuffix).filter(Boolean)
+      : [];
+    return { isGlobalAdmin: false, isAgencyAdmin: allowed.length > 0, allowedAgencySuffixes: allowed };
+  }
+
   const groups =
     authUser && Array.isArray(authUser.groups) ? authUser.groups : [];
   const allowedAgencySuffixes = getAllowedAgencySuffixesForGroups(groups);
@@ -775,14 +784,16 @@ function canUserModifyGroup(authUser, group) {
   const access = getAgencyAccess(authUser);
   if (access.isGlobalAdmin) return true;
   if (!group || group.pk == null) return false;
-  const pk = String(group.pk).trim();
+  // A group is known by its Authentik pk or its portal UUID; records (agency
+  // grants, mutual aid) may hold either, so every alias is checked.
+  const ids = [...new Set([group.pk, group.uuid, group.id, group.authentik_pk].map((v) => String(v ?? "").trim()).filter(Boolean))];
   const allowedExtraIds = getAllowedAdminGroupIdsForUser(authUser);
-  if (allowedExtraIds && pk && allowedExtraIds.has(pk)) return true;
+  if (allowedExtraIds && ids.some((id) => allowedExtraIds.has(id))) return true;
   try {
     const mutualAidSvc = require("./mutualAid.service");
     if (
       typeof mutualAidSvc.userCanModifyMutualAidGroup === "function" &&
-      mutualAidSvc.userCanModifyMutualAidGroup(authUser, pk)
+      ids.some((id) => mutualAidSvc.userCanModifyMutualAidGroup(authUser, id))
     ) {
       return true;
     }

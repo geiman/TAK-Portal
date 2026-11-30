@@ -1451,9 +1451,66 @@ router.get("/current-template/backfill-preview.csv", async (req, res) => {
 });
 
 // Overwrite groups
+
+/**
+ * Group changes on the Users page by an agency admin. The user must be in
+ * one of their agencies, and they may only add or remove groups they are
+ * allowed to change (accessSvc.canUserModifyGroup: their agency's groups, ones
+ * granted to the agency, mutual aid groups they manage). On a full replace,
+ * memberships in groups they can't change are kept as they are, since the
+ * page only shows them their own groups. Global admins: unchanged.
+ * Returns the group IDs to pass on, or sends a 403 and returns null.
+ */
+async function scopeUserGroupChange(req, res, { mode, groupIds }) {
+  const authUser = req.authentikUser || null;
+  const requested = (Array.isArray(groupIds) ? groupIds : []).map((x) => String(x).trim()).filter(Boolean);
+  if (accessSvc.getAgencyAccess(authUser).isGlobalAdmin) return requested;
+  const target = await users.getUserById(req.params.userId).catch(() => null);
+  if (!target) {
+    res.status(404).json({ error: "User not found" });
+    return null;
+  }
+  if (!accessSvc.isUserInAllowedAgencies(authUser, target)) {
+    res.status(403).json({ error: "You do not have access to that user." });
+    return null;
+  }
+  const directoryRepo = require("../services/directoryRepo.service");
+  const before = (Array.isArray(target.groups) ? target.groups : []).map(String);
+  const found = await directoryRepo.getGroupsByPks([...new Set([...before, ...requested])]);
+  // One key per group whatever ID form was sent (Authentik pk or portal UUID).
+  const keyOf = new Map();
+  for (const g of found) {
+    for (const id of [g.pk, g.uuid, g.id, g.authentik_pk]) if (id != null) keyOf.set(String(id), String(g.uuid || g.id));
+  }
+  const byKey = new Map(found.map((g) => [String(g.uuid || g.id), g]));
+  const may = (id) => {
+    const g = byKey.get(keyOf.get(id));
+    return !!g && accessSvc.canUserModifyGroup(authUser, g);
+  };
+  const beforeKeys = new Set(before.map((id) => keyOf.get(id)).filter(Boolean));
+  const deny = (ids) => {
+    res.status(403).json({ error: "You do not have permission to change membership of one or more of those groups.", groupIds: ids });
+    return null;
+  };
+  if (mode === "remove") {
+    const bad = requested.filter((id) => !may(id));
+    return bad.length ? deny(bad) : requested;
+  }
+  const added = requested.filter((id) => !beforeKeys.has(keyOf.get(id)));
+  const bad = added.filter((id) => !may(id));
+  if (bad.length) return deny(bad);
+  if (mode === "add") return requested;
+  // replace: memberships in groups they can't change are kept. That is
+  // decided inside the write itself (setUserGroups keepGroups), on the
+  // memberships as they are then, so a change another admin just made stays.
+  req.keepGroupsForReplace = (current) => current.filter((g) => !accessSvc.canUserModifyGroup(authUser, g));
+  return requested;
+}
+
 router.put("/:userId/groups", async (req, res) => {
   try {
-    const groupIds = Array.isArray(req.body?.groupIds) ? req.body.groupIds : [];
+    const groupIds = await scopeUserGroupChange(req, res, { mode: "replace", groupIds: Array.isArray(req.body?.groupIds) ? req.body.groupIds : [] });
+    if (!groupIds) return;
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;
@@ -1466,6 +1523,7 @@ router.put("/:userId/groups", async (req, res) => {
     const writtenIds = await users.setUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
       ...(preserveMutualAidGroups ? { preserveMutualAidGroups: true } : {}),
+      ...(req.keepGroupsForReplace ? { keepGroups: req.keepGroupsForReplace } : {}),
     });
     // Prefer the IDs we actually wrote — Authentik read-after-write can lag.
     const appliedGroupIds = Array.isArray(writtenIds)
@@ -1497,7 +1555,8 @@ router.put("/:userId/groups", async (req, res) => {
 
 router.post("/:userId/groups", async (req, res) => {
   try {
-    const groupIds = Array.isArray(req.body?.groupIds) ? req.body.groupIds : [];
+    const groupIds = await scopeUserGroupChange(req, res, { mode: "replace", groupIds: Array.isArray(req.body?.groupIds) ? req.body.groupIds : [] });
+    if (!groupIds) return;
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;
@@ -1510,6 +1569,7 @@ router.post("/:userId/groups", async (req, res) => {
     const writtenIds = await users.setUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
       ...(preserveMutualAidGroups ? { preserveMutualAidGroups: true } : {}),
+      ...(req.keepGroupsForReplace ? { keepGroups: req.keepGroupsForReplace } : {}),
     });
     // Prefer the IDs we actually wrote — Authentik read-after-write can lag.
     const appliedGroupIds = Array.isArray(writtenIds)
@@ -1541,7 +1601,8 @@ router.post("/:userId/groups", async (req, res) => {
 // Add groups
 router.post("/:userId/groups/add", async (req, res) => {
   try {
-    const groupIds = Array.isArray(req.body?.groupIds) ? req.body.groupIds : [];
+    const groupIds = await scopeUserGroupChange(req, res, { mode: "add", groupIds: Array.isArray(req.body?.groupIds) ? req.body.groupIds : [] });
+    if (!groupIds) return;
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;
@@ -1576,7 +1637,8 @@ router.post("/:userId/groups/add", async (req, res) => {
 // Remove groups
 router.post("/:userId/groups/remove", async (req, res) => {
   try {
-    const groupIds = Array.isArray(req.body?.groupIds) ? req.body.groupIds : [];
+    const groupIds = await scopeUserGroupChange(req, res, { mode: "remove", groupIds: Array.isArray(req.body?.groupIds) ? req.body.groupIds : [] });
+    if (!groupIds) return;
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;

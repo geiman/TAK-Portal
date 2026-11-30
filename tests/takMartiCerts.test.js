@@ -21,8 +21,14 @@ const { convertToPem } = require("../services/p12Pem");
 
 /* ---------- tiny CA (root → intermediate → leaf) ---------- */
 
+// 2048 bits: Node 26 (OpenSSL 4) refuses smaller end-entity keys in TLS. Node's
+// native keygen keeps that fast; forge's pure-JS keygen at 2048 is slow.
 function makeKeys() {
-  return forge.pki.rsa.generateKeyPair({ bits: 1024, e: 0x10001 });
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  return {
+    privateKey: forge.pki.privateKeyFromPem(privateKey.export({ type: "pkcs1", format: "pem" })),
+    publicKey: forge.pki.publicKeyFromPem(publicKey.export({ type: "spki", format: "pem" })),
+  };
 }
 function makeCert({ subject, issuer, publicKey, signKey, serial, ca }) {
   const c = forge.pki.createCertificate();

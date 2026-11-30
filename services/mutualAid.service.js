@@ -1085,6 +1085,46 @@ function assertNotMutualAidChannelGroup(group, { allowMutualAidGroup = false } =
   }
 }
 
+/**
+ * The checks create() makes before writing anything, for the token API's
+ * approval preview. Always a new group with a generated password.
+ */
+async function previewCreate({ type, title, expireEnabled, expireAt } = {}) {
+  const t = String(type || "").trim().toUpperCase();
+  if (!["INCIDENT", "EVENT", "STANDBY"].includes(t)) throw new Error("Type must be INCIDENT, EVENT or STANDBY");
+  const name = sanitizeTitle(title);
+  const groupName = buildGroupName(t, name);
+  const username = buildMutualAidUsername(t, name);
+  if (!username) throw new Error("Name must contain at least one letter/number for username");
+  if (await usersSvc.userExists(username)) throw new Error(`Username already exists: ${username}`);
+  const wantExpire = coerceBool(expireEnabled);
+  const parsedExpireAt = wantExpire ? parseExpireAt(expireAt) : null;
+  if (wantExpire && !parsedExpireAt) {
+    throw new Error("Expiration date/time is required when expiration is enabled");
+  }
+  if (wantExpire && new Date(parsedExpireAt).getTime() <= Date.now()) {
+    throw new Error("Expiration date/time must be in the future");
+  }
+  const directoryRepo = require("./directoryRepo.service");
+  const taken = await directoryRepo.getGroupsByNames([groupName, groupsSvc.ensureTakPrefix(groupName)]);
+  if (taken.length) throw new Error(`A group named ${groupName} already exists`);
+  return mutualAidPlan({ t, name, username, groupName, wantExpire, parsedExpireAt });
+}
+
+// What a new standalone mutual aid entry will be, including the directory
+// folder its login lands in (createDirectoryUser reads AUTHENTIK_USER_PATH).
+function mutualAidPlan({ t, name, username, groupName, wantExpire, parsedExpireAt }) {
+  return {
+    type: t,
+    title: name,
+    username,
+    groupName,
+    expireEnabled: wantExpire,
+    expireAt: parsedExpireAt,
+    userPath: String(getString("AUTHENTIK_USER_PATH", "") || "").trim() || null,
+  };
+}
+
 async function create({
   type,
   title,
@@ -1100,6 +1140,8 @@ async function create({
   authUser = null,
   preserveMissingCreatedBy = false,
   delegatedAgencySuffixes = null,
+  expectedPlan = null,
+  stillRunning = null,
 } = {}) {
   const t = String(type || "").trim().toUpperCase();
   const name = sanitizeTitle(title);
@@ -1124,6 +1166,19 @@ async function create({
   }
   if (wantExpire && new Date(parsedExpireAt).getTime() <= Date.now()) {
     throw new Error("Expiration date/time must be in the future");
+  }
+
+  // Token API: refuse before the first write if this differs from what a
+  // person approved (see previewCreate).
+  if (expectedPlan) {
+    const { canonicalJson } = require("./apiRequests.service");
+    const actual = mutualAidPlan({ t, name, username, groupName: desiredGroupName, wantExpire, parsedExpireAt });
+    if (String(groupMode || "").trim().toLowerCase() === "existing" || canonicalJson(actual) !== canonicalJson(expectedPlan)) {
+      const e = new Error("The mutual aid entry changed since the request was approved. Nothing was created.");
+      e.statusCode = 409;
+      e.code = "PLAN_CHANGED";
+      throw e;
+    }
   }
 
   // Group selection
@@ -1161,6 +1216,15 @@ async function create({
     groupWasCreated = true;
   }
 
+  // Token API: if the request was marked failed while this run was paused,
+  // stop before making the user.
+  if (typeof stillRunning === "function" && !(await stillRunning())) {
+    const e = new Error(`The request was marked failed while it was running. Stopped after creating group ${desiredGroupName}.`);
+    e.statusCode = 409;
+    e.code = "STOPPED";
+    throw e;
+  }
+
   const groupName = String(group?.name || desiredGroupName);
   const existingItems = store.load();
   const requestedMasterId = String(groupMasterId || "").trim();
@@ -1188,11 +1252,19 @@ async function create({
       password: userPassword,
       sendOnboardingEmail: false,
     },
-    { waitForOutbox: true }
+    expectedPlan
+      ? { waitForOutbox: true, frozenPath: expectedPlan.userPath }
+      : { waitForOutbox: true }
   );
   const userPk = user?.authentik_pk ?? user?.pk;
   if (userPk == null) {
     throw new Error("Mutual aid user was created locally but Authentik pk is not available yet.");
+  }
+  if (typeof stillRunning === "function" && !(await stillRunning())) {
+    const e = new Error(`The request was marked failed while it was running. Stopped after creating group ${desiredGroupName} and user ${username}; the mutual aid entry was not saved.`);
+    e.statusCode = 409;
+    e.code = "STOPPED";
+    throw e;
   }
 
   // 4) Persist record (stores password so QR can be regenerated later)
@@ -1747,6 +1819,7 @@ module.exports = {
   listForUser,
   listForUserWithCertStatus,
   getBannerStatsForUser,
+  previewCreate,
   create,
   createLinkedUser,
   createLinkedUsers,

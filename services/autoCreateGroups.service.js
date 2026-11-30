@@ -381,19 +381,30 @@ async function ensureGeoTitleGroup({
  * Ensure configured auto-create groups for a newly created agency.
  * Agency titles use ownership checks. County/State use the provisioned ledger.
  */
-async function ensureAutoCreateGroupsForAgency(agency, actor) {
-  const config = getAutoCreateConfig();
+// opts.config / opts.regionName: a settings snapshot taken before an approved
+// plan was checked, so the groups made are the ones that were approved.
+async function ensureAutoCreateGroupsForAgency(agency, actor, opts = {}) {
+  const config = opts.config || getAutoCreateConfig();
   const results = [];
   const createdGroups = [];
   let mainGroup = null;
   let ledger = loadLedger();
   let ledgerDirty = false;
+  // opts.stillRunning (token API): checked before each group; once false the
+  // rest are skipped and the result says stopped, so the caller can still
+  // audit the groups already made.
+  let stopped = false;
+  const halted = async () => {
+    if (!stopped && typeof opts.stillRunning === "function" && !(await opts.stillRunning())) stopped = true;
+    return stopped;
+  };
 
   if (config.agencyEnabled) {
     const slots = config.agencySlots.length
       ? config.agencySlots
       : [{ title: "Main", behavior: "both", private: "no" }];
     for (const slot of slots) {
+      if (await halted()) break;
       const result = await ensureAgencyTitleGroup(agency, slot, actor);
       results.push(result);
       if (!mainGroup) mainGroup = result;
@@ -410,6 +421,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor) {
     for (const slot of slots) {
       const name = buildCountyGroupName(county, slot.title, slot.behavior);
       if (!name) continue;
+      if (await halted()) break;
       const result = await ensureGeoTitleGroup({
         scope: "county",
         detail: county,
@@ -425,8 +437,10 @@ async function ensureAutoCreateGroupsForAgency(agency, actor) {
     }
   }
 
-  const regionsSvc = require("./regions.service");
-  const regionName = regionsSvc.getRegionName(agency?.regionId);
+  const regionName =
+    "regionName" in opts
+      ? opts.regionName
+      : require("./regions.service").getRegionName(agency?.regionId);
   if (config.regionEnabled && regionName) {
     const slots = config.regionSlots.length
       ? config.regionSlots
@@ -434,6 +448,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor) {
     for (const slot of slots) {
       const name = buildRegionGroupName(regionName, slot.title, slot.behavior);
       if (!name) continue;
+      if (await halted()) break;
       const result = await ensureGeoTitleGroup({
         scope: "region",
         detail: regionName,
@@ -457,6 +472,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor) {
     for (const slot of slots) {
       const name = buildStateGroupName(state, slot.title, slot.behavior);
       if (!name) continue;
+      if (await halted()) break;
       const result = await ensureGeoTitleGroup({
         scope: "state",
         detail: state,
@@ -481,6 +497,7 @@ async function ensureAutoCreateGroupsForAgency(agency, actor) {
     createdGroups,
     results,
     config,
+    stopped,
   };
 }
 

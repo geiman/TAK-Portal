@@ -25,7 +25,7 @@ function restore() {
   };
   assert.strictEqual(await directoryRepo.findUsernameByEmail("  Jane@Example.gov "), "jdoe.efd");
   assert.strictEqual(calls.length, 1);
-  assert.match(calls[0].sql, /lower\(email\) = lower\(\$1\)/);
+  assert.match(calls[0].sql, /lower\(btrim\(email\)\) = lower\(\$1\)/);
   assert.match(calls[0].sql, /pending_delete = false/);
   assert.deepStrictEqual(calls[0].params, ["Jane@Example.gov"]);
   assert.strictEqual(await directoryRepo.findUsernameByEmail("   "), null);

@@ -6,7 +6,8 @@ const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
-if (process.platform === "win32" || typeof process.getuid !== "function") {
+// The helper uses GNU stat (-c), so it only runs on Linux hosts; macOS stat lacks -c.
+if (process.platform !== "linux" || typeof process.getuid !== "function") {
   console.log("marketplaceHelper.cloudtakApi tests skipped (needs Linux)");
   process.exit(0);
 }

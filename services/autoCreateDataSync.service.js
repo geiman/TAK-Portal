@@ -309,13 +309,20 @@ async function ensureGeoMission({
  * After groups are ensured for a new agency, create configured Data Sync missions.
  * Soft errors are returned in results; callers should not fail agency create.
  */
-async function ensureAutoCreateDataSyncForAgency(agency) {
-  const config = getAutoCreateDataSyncConfig();
+async function ensureAutoCreateDataSyncForAgency(agency, opts = {}) {
+  const config = opts.config || getAutoCreateDataSyncConfig();
   const groupsCfg = config.groups;
   const results = [];
   const createdMissions = [];
   let ledger = loadLedger();
   let ledgerDirty = false;
+  // opts.stillRunning (token API): checked before each mission; see
+  // ensureAutoCreateGroupsForAgency.
+  let stopped = false;
+  const halted = async () => {
+    if (!stopped && typeof opts.stillRunning === "function" && !(await opts.stillRunning())) stopped = true;
+    return stopped;
+  };
 
   // Agency
   if (
@@ -333,7 +340,7 @@ async function ensureAutoCreateDataSyncForAgency(agency) {
       config.agency.groupTitle,
       config.agency.groupBehavior
     );
-    if (missionName && groupName) {
+    if (missionName && groupName && !(await halted())) {
       try {
         const result = await createMissionIfMissing(missionName, groupName);
         result.scope = "agency";
@@ -370,7 +377,7 @@ async function ensureAutoCreateDataSyncForAgency(agency) {
       config.county.groupTitle,
       config.county.groupBehavior
     );
-    if (missionName && groupName) {
+    if (missionName && groupName && !(await halted())) {
       try {
         const result = await ensureGeoMission({
           scope: "county",
@@ -412,7 +419,7 @@ async function ensureAutoCreateDataSyncForAgency(agency) {
       config.state.groupTitle,
       config.state.groupBehavior
     );
-    if (missionName && groupName) {
+    if (missionName && groupName && !(await halted())) {
       try {
         const result = await ensureGeoMission({
           scope: "state",
@@ -443,7 +450,7 @@ async function ensureAutoCreateDataSyncForAgency(agency) {
     saveLedger(ledger);
   }
 
-  return { createdMissions, results, config };
+  return { createdMissions, results, config, stopped };
 }
 
 module.exports = {

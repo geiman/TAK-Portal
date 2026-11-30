@@ -7,6 +7,64 @@ const auditSvc = require("../services/auditLog.service");
 const auditDetails = require("../services/auditDetails.service");
 const usersSvc = require("../services/users.service");
 
+/**
+ * Agency admins may only put groups in a template that they could pick on
+ * the Groups page (their agency's groups, or ones granted to the agency on
+ * the Agencies page), and only for their own agencies. Global admins: any.
+ * Throws (status 403) naming the groups that aren't allowed.
+ */
+// Whether this user may act on an existing template at all: global admins
+// any; agency admins only templates of their own agencies (never ones with
+// no agency).
+function canUserManageTemplate(authUser, tpl) {
+  if (accessSvc.getAgencyAccess(authUser).isGlobalAdmin) return true;
+  const sfx = String(tpl?.agencySuffix || "").trim().toLowerCase();
+  return !!sfx && accessSvc.isSuffixAllowed(authUser, sfx);
+}
+
+async function assertTemplateAllowedForUser(authUser, t) {
+  const access = accessSvc.getAgencyAccess(authUser);
+  if (access.isGlobalAdmin) return;
+  if (!t.agencySuffix) {
+    const e = new Error("Only a global admin can save a template without an agency.");
+    e.status = 403;
+    throw e;
+  }
+  await assertGroupsAllowedForUser(authUser, t.groups);
+}
+
+// Visible on the Groups page, or a mutual aid group this admin manages
+// (the Mutual Aid page adds those to templates).
+function templateGroupAllowed(authUser, g) {
+  if (accessSvc.filterGroupsForUser(authUser, [g]).length === 1) return true;
+  try {
+    const mutualAidSvc = require("../services/mutualAid.service");
+    const ids = [g?.pk, g?.uuid, g?.id, g?.authentik_pk].map((v) => String(v ?? "").trim()).filter(Boolean);
+    return ids.some((id) => mutualAidSvc.userCanModifyMutualAidGroup(authUser, id));
+  } catch (_) {
+    return false;
+  }
+}
+
+async function assertGroupsAllowedForUser(authUser, names) {
+  const access = accessSvc.getAgencyAccess(authUser);
+  if (access.isGlobalAdmin) return;
+  const directoryRepo = require("../services/directoryRepo.service");
+  const wanted = (Array.isArray(names) ? names : []).map((n) => String(n || "").trim()).filter(Boolean);
+  const found = await directoryRepo.getGroupsByNames(wanted);
+  // Names aren't unique, and a template is resolved by name later, so every
+  // group with the name must be allowed, not just one of them.
+  const notAllowed = wanted.filter((n) => {
+    const matches = found.filter((g) => String(g?.name || "").trim().toLowerCase() === n.toLowerCase());
+    return !matches.length || !matches.every((g) => templateGroupAllowed(authUser, g));
+  });
+  if (notAllowed.length) {
+    const e = new Error(`You can't use these groups in a template: ${notAllowed.join(", ")}`);
+    e.status = 403;
+    throw e;
+  }
+}
+
 // In-memory progress jobs for bulk template group updates.
 const templateBulkJobs = new Map();
 function newTemplateBulkJobId() {
@@ -30,6 +88,7 @@ async function runBulkTemplateGroupUpdate({
   if (!normalizedGroupName) {
     throw new Error("Group name is required.");
   }
+  if (normalizedAction === "add") await assertGroupsAllowedForUser(authUser, [normalizedGroupName]);
 
   const indices = Array.isArray(templateIndices)
     ? templateIndices
@@ -66,7 +125,7 @@ async function runBulkTemplateGroupUpdate({
     }
 
     const sfx = String(tpl.agencySuffix || "").trim().toLowerCase();
-    if (sfx && !accessSvc.isSuffixAllowed(authUser, sfx)) {
+    if (!canUserManageTemplate(authUser, tpl)) {
       skipped += 1;
       continue;
     }
@@ -98,6 +157,8 @@ async function runBulkTemplateGroupUpdate({
       ...tpl,
       groups: nextGroups,
     };
+    // Groups now chosen by name in the portal, not the ones approved for an API template.
+    delete templates[idx].approvedGroupIds;
     updated += 1;
     touched.push({
       index: idx,
@@ -335,8 +396,7 @@ router.get("/export-csv", (req, res) => {
   }
 });
 
-router.post("/", (req, res) => {
-  const templates = store.load();
+router.post("/", async (req, res) => {
   let t;
   try {
     t = normalizeTemplate(req.body || {});
@@ -359,7 +419,14 @@ router.post("/", (req, res) => {
 
   if (!t.name) return res.status(400).json({ error: "Template name is required" });
   if (!t.groups.length) return res.status(400).json({ error: "At least one group is required" });
+  try {
+    await assertTemplateAllowedForUser(authUser, t);
+  } catch (err) {
+    return res.status(err.status || 403).json({ error: err.message });
+  }
 
+  // Loaded after the await above, so the check-and-save below sees the current list.
+  const templates = store.load();
   const exists = templates.some(x =>
     String(x.name).toLowerCase() === t.name.toLowerCase() &&
     String(x.agencySuffix || "").toLowerCase() === t.agencySuffix
@@ -394,13 +461,13 @@ router.post("/", (req, res) => {
 
 router.put("/:index", async (req, res) => {
   const idx = Number(req.params.index);
-  const templates = store.load();
+  let templates = store.load();
   if (!Number.isInteger(idx) || !templates[idx]) return res.status(404).json({ error: "Not found" });
 
   const existing = templates[idx];
   const authUser = req.authentikUser || null;
 
-  if (existing && existing.agencySuffix && !accessSvc.isSuffixAllowed(authUser, existing.agencySuffix)) {
+  if (!canUserManageTemplate(authUser, existing)) {
     return res.status(403).json({ error: "You do not have access to this template." });
   }
 
@@ -423,9 +490,30 @@ router.put("/:index", async (req, res) => {
   }
   if (!t.name) return res.status(400).json({ error: "Template name is required" });
   if (!t.groups.length) return res.status(400).json({ error: "At least one group is required" });
+  try {
+    // Groups already in the template (perhaps added by a global admin) stay
+    // allowed; only groups this edit adds are checked.
+    const had = new Set((existing?.groups || []).map((g) => String(g || "").trim().toLowerCase()));
+    await assertTemplateAllowedForUser(authUser, { ...t, groups: t.groups.filter((g) => !had.has(g.toLowerCase())) });
+  } catch (err) {
+    return res.status(err.status || 403).json({ error: err.message });
+  }
+  // The list may have changed during the check: edit the same template
+  // (by name and agency) in the current list, or stop if it's gone.
+  const fresh = store.load();
+  const at = fresh.findIndex(
+    (x) =>
+      String(x?.name || "").trim().toLowerCase() === String(existing?.name || "").trim().toLowerCase() &&
+      String(x?.agencySuffix || "").trim().toLowerCase() === String(existing?.agencySuffix || "").trim().toLowerCase()
+  );
+  if (at < 0 || JSON.stringify(fresh[at].groups || []) !== JSON.stringify(existing.groups || [])) {
+    return res.status(409).json({ error: "The template changed while it was being saved. Reload and try again." });
+  }
+  templates = fresh;
+  const editIdx = at;
 
   const exists = templates.some((x, i) =>
-    i !== idx &&
+    i !== editIdx &&
     String(x.name).toLowerCase() === t.name.toLowerCase() &&
     String(x.agencySuffix || "").toLowerCase() === t.agencySuffix
   );
@@ -440,10 +528,12 @@ router.put("/:index", async (req, res) => {
     });
   }
 
-  templates[idx] = {
-    ...templates[idx],
+  templates[editIdx] = {
+    ...templates[editIdx],
     ...t
   };
+  // Groups now chosen by name in the portal, not the ones approved for an API template.
+  delete templates[editIdx].approvedGroupIds;
 
   store.save(templates);
   agenciesSvc.syncAutoApproveForAgencySuffix(existing?.agencySuffix);
@@ -486,10 +576,10 @@ router.put("/:index", async (req, res) => {
     request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
     action: "UPDATE_TEMPLATE",
     targetType: "template",
-    targetId: auditDetails.templateTargetId(templates[idx]?.name, templates[idx]?.agencySuffix),
+    targetId: auditDetails.templateTargetId(templates[editIdx]?.name, templates[editIdx]?.agencySuffix),
     details: auditDetails.buildTemplateUpdateDetails({
       existing,
-      updated: templates[idx],
+      updated: templates[editIdx],
       beforeGroups,
       afterGroups,
       currentTemplateSync,
@@ -508,7 +598,7 @@ router.delete("/:index", async (req, res) => {
   const authUser = req.authentikUser || null;
   const existing = templates[idx];
 
-  if (existing && existing.agencySuffix && !accessSvc.isSuffixAllowed(authUser, existing.agencySuffix)) {
+  if (!canUserManageTemplate(authUser, existing)) {
     return res.status(403).json({ error: "You do not have access to this template." });
   }
 
@@ -529,8 +619,25 @@ router.delete("/:index", async (req, res) => {
     return res.status(500).json({ error: err?.message || "Template delete blocked: current_template sync failed" });
   }
 
-  templates.splice(idx, 1);
-  store.save(templates);
+  // The list may have changed during the await above (another edit, an API
+  // template): find this template again in the current list by name and
+  // agency, and save that list, so no other change is lost.
+  const current = store.load();
+  const at = current.findIndex(
+    (x) =>
+      String(x?.name || "").trim().toLowerCase() === String(existing?.name || "").trim().toLowerCase() &&
+      String(x?.agencySuffix || "").trim().toLowerCase() === String(existing?.agencySuffix || "").trim().toLowerCase()
+  );
+  if (at < 0) {
+    // Renamed, moved or removed while users were being updated: say what
+    // already happened instead of a bare "not found".
+    return res.status(409).json({
+      error: `The template changed while it was being deleted, so it was left as it is. Users on it were already switched to Manual Group Selection (${currentTemplateSync?.updated ?? 0} updated). Reload the Templates page and check it.`,
+      currentTemplateSync,
+    });
+  }
+  current.splice(at, 1);
+  store.save(current);
   agenciesSvc.syncAutoApproveForAgencySuffix(existing?.agencySuffix);
 
   auditSvc.logEvent({
@@ -571,13 +678,18 @@ router.post("/bulk-group-update", async (req, res) => {
       currentTemplateSync: out.currentTemplateSync,
     });
   } catch (err) {
-    return res.status(400).json({ error: err?.message || "Bulk template update failed" });
+    return res.status(err?.status || 400).json({ error: err?.message || "Bulk template update failed" });
   }
 });
 
 router.post("/bulk-group-update/start", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
+    // Refuse before starting a background job, so a denial is a 403 here
+    // rather than a job that fails later.
+    if (String(req.body?.action || "").trim().toLowerCase() === "add") {
+      await assertGroupsAllowedForUser(authUser, [String(req.body?.groupName || "").trim()].filter(Boolean));
+    }
     const payload = req.body || {};
     const templateIndices = Array.isArray(payload.templateIndices) ? payload.templateIndices : [];
     const jobId = newTemplateBulkJobId();
@@ -688,7 +800,7 @@ router.post("/bulk-group-update/start", async (req, res) => {
     setTimeout(() => templateBulkJobs.delete(jobId), 60 * 60 * 1000).unref?.();
     return res.json({ success: true, jobId });
   } catch (err) {
-    return res.status(400).json({ error: err?.message || "Bulk template update failed" });
+    return res.status(err?.status || 400).json({ error: err?.message || "Bulk template update failed" });
   }
 });
 

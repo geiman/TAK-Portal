@@ -1253,6 +1253,7 @@ function getTemplatesForAgency(agencySuffix) {
       ? t.groups.map(g => String(g).trim()).filter(Boolean)
       : [],
     isDefault: !!t.isDefault,
+    ...(Array.isArray(t.approvedGroupIds) ? { approvedGroupIds: t.approvedGroupIds.map(String) } : {}),
   }));
 }
 
@@ -1401,6 +1402,7 @@ async function createUser(
         `A user with this email address already exists (${existingUsername}).`
       );
       err.code = "EMAIL_ALREADY_EXISTS";
+      err.existingUsername = existingUsername;
       throw err;
     }
   }
@@ -1446,7 +1448,8 @@ async function createUser(
       for (const n of accessSvc.getAllAgencyAdminGroupNames(ag) || []) neededNames.push(n);
     }
     if (grantAllAgencies) {
-      await accessSvc.ensureAllAgenciesAdminGroup();
+      // Creating the group is a write; a dry run must not make one.
+      if (opts.dryRun !== true) await accessSvc.ensureAllAgenciesAdminGroup();
       neededNames.push(accessSvc.ALL_AGENCIES_ADMIN_GROUP_NAME);
     }
   }
@@ -1496,6 +1499,32 @@ async function createUser(
     selectedGroups = (selectedTemplate.groups || [])
       .map(n => byNameLower.get(String(n).trim().toLowerCase()))
       .filter(Boolean);
+    // A template made through the token API keeps the group IDs a person
+    // approved. If a name now finds a different group (renamed elsewhere,
+    // a new group took the name, a duplicate came in from Authentik), stop
+    // rather than hand out a group nobody approved. Editing the template in
+    // the portal clears approvedGroupIds.
+    // Every name must still find its group, and the groups found must be
+    // exactly the approved ones; a missing group would quietly give users
+    // fewer groups than were approved.
+    if (Array.isArray(selectedTemplate.approvedGroupIds)) {
+      const approved = new Set(selectedTemplate.approvedGroupIds.map(String));
+      const names = (selectedTemplate.groups || []).map((n) => String(n).trim()).filter(Boolean);
+      const missing = names.filter((n) => !byNameLower.get(n.toLowerCase()));
+      const found = new Set(selectedGroups.map((g) => String(g.pk)));
+      const changed = selectedGroups.filter((g) => !approved.has(String(g.pk)));
+      const sameSet = found.size === approved.size && [...approved].every((id) => found.has(id));
+      if (missing.length || changed.length || !sameSet) {
+        const what = missing.length
+          ? `can't find ${missing.join(", ")}`
+          : changed.length
+            ? `now points at a group that wasn't approved (${changed.map((g) => g.name).join(", ")})`
+            : "no longer matches the groups that were approved";
+        throw new Error(
+          `Template "${templateNameUsed}" ${what}. Open the template in the portal, check its groups and save it.`
+        );
+      }
+    }
   }
 
   let groupsToApply = [...new Map(selectedGroups.map(g => [g.pk, g])).values()];
@@ -1521,12 +1550,15 @@ async function createUser(
       }
       if (grantAllAgencies) {
         const allGroup = byNameLower.get(accessSvc.ALL_AGENCIES_ADMIN_GROUP_NAME.toLowerCase());
-        if (!allGroup) {
+        if (allGroup) {
+          extra.push(allGroup);
+        } else if (opts.dryRun !== true) {
           throw new Error("Cannot assign all agencies: the all-agencies admin group was not found in Authentik.");
         }
-        extra.push(allGroup);
+        // Dry run: the real create makes the group first, so its absence is fine here.
       }
-      if (!extra.length) {
+      // Dry run (token API validate) must not create groups.
+      if (!extra.length && opts.dryRun !== true) {
         // Agencies edit Save used to skip ensure; create the missing admin group(s) now.
         const agencyAdminGroupSvc = require("./agencyAdminGroup.service");
         await agencyAdminGroupSvc.ensureAgencyAdminGroupsForSuffixes(suffixes);
@@ -1629,10 +1661,79 @@ async function createUser(
   const folderRaw = String(getString("AUTHENTIK_USER_PATH", "")).trim();
   if (folderRaw) payload.path = normalizePath(folderRaw);
 
+  // Everything this create would write, minus the timestamp. The token API's
+  // approval binds to this, and the real create refuses to write if it no
+  // longer matches (a template, group or agency changed after approval).
+  const { created_at: _createdAt, ...effectAttributes } = attributes;
+  const effect = {
+    username,
+    email: mail || null,
+    name,
+    path: payload.path || null,
+    attributes: effectAttributes,
+    groupIds: groupsToApply.map((g) => String(g.pk)).sort(),
+    hasPassword: !!pwd,
+  };
+
+  // Validate-only mode (API /api/v1 and the MCP server): every check above has
+  // run, nothing has been written. Report what would be created.
+  if (opts.dryRun === true) {
+    const warnings = [];
+    if (templateNameRaw !== "Manual Group Selection") {
+      const tpl = dynTemplates.find(t =>
+        String(t.name || "").trim().toLowerCase() === templateNameRaw.toLowerCase()
+      );
+      const missing = (tpl?.groups || []).filter(
+        (n) => !byNameLower.has(String(n).trim().toLowerCase())
+      );
+      if (missing.length) {
+        warnings.push(`Template groups not found and will be skipped: ${missing.join(", ")}`);
+      }
+    }
+    if (!mail && !pwd) {
+      warnings.push("No email and no password: the user gets no onboarding email and cannot sign in until a password is set.");
+    }
+    return {
+      dryRun: true,
+      preview: {
+        username,
+        name,
+        email: mail || null,
+        agencySuffix: agency.suffix,
+        agencyName: agency.name,
+        template: templateNameUsed,
+        role: resolvedRole,
+        radioCallsign: radioCall || null,
+        groups: groupsToApply.map((g) => g.name),
+        groupIds: groupsToApply.map((g) => String(g.pk)),
+        password: pwd ? "provided" : mail ? "set by user from onboarding email" : "none",
+      },
+      effect,
+      warnings,
+    };
+  }
+
+  if (opts.expectedEffect) {
+    const { canonicalJson } = require("./apiRequests.service");
+    if (canonicalJson(effect) !== canonicalJson(opts.expectedEffect)) {
+      const err = new Error("This user's details changed since the request was approved (template, groups or agency). Not created.");
+      err.code = "PLAN_CHANGED";
+      throw err;
+    }
+  }
+
   const groupPks = groupsToApply.map((g) => String(g.pk));
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
 
   const outboxId = await db.withTransaction(async (c) => {
+    await lockAndRecheckNewUser(c, {
+      username: payload.username,
+      email: mail,
+      blockDuplicateEmail: isDuplicateEmailBlockEnabled(),
+    });
+    // Token API: a last check of the groups, in the same transaction as the
+    // membership write (see apiActions.groupGuardFor).
+    if (typeof opts.groupGuard === "function") await opts.groupGuard(groupPks, c);
     const local = await directoryRepo.insertLocalUser(
       {
         username: payload.username,
@@ -1645,6 +1746,11 @@ async function createUser(
       c
     );
     await directoryRepo.setUserMemberships(local.uuid || local.id, groupPks, c);
+    // Token API: the audit event is written in this transaction, so a user
+    // never exists without its record (and a failed audit write undoes it).
+    if (typeof opts.auditInTx === "function") {
+      await opts.auditInTx({ user: local, groups: groupsToApply }, c);
+    }
     return authentikOutbox.enqueue(
       {
         kind: "create_user",
@@ -1679,6 +1785,38 @@ async function createUser(
 }
 
 /**
+ * The duplicate checks above run outside the transaction, so two requests
+ * (parallel API rows, two admins, two portal processes) could both pass them.
+ * Postgres advisory locks serialize creates for the same username/email
+ * across processes; the checks are repeated once the locks are held. The
+ * username column is unique only case-sensitively, and email isn't unique at
+ * all (existing duplicates would block an index), hence locks over indexes.
+ */
+async function lockAndRecheckNewUser(c, { username, email, blockDuplicateEmail }) {
+  const u = String(username || "").trim().toLowerCase();
+  const e = String(email || "").trim().toLowerCase();
+  // Sorted so two creates never take the same pair of locks in opposite order.
+  const keys = [`user:${u}`, ...(e ? [`email:${e}`] : [])].sort();
+  for (const k of keys) {
+    await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [k]);
+  }
+  const taken = await c.query("SELECT 1 FROM users WHERE lower(username) = $1 LIMIT 1", [u]);
+  if (taken.rows.length) throw new Error("Username already exists");
+  if (e && blockDuplicateEmail) {
+    const r = await c.query(
+      "SELECT username FROM users WHERE lower(btrim(email)) = $1 AND pending_delete = false ORDER BY username LIMIT 1",
+      [e]
+    );
+    if (r.rows[0]) {
+      const err = new Error(`A user with this email address already exists (${r.rows[0].username}).`);
+      err.code = "EMAIL_ALREADY_EXISTS";
+      err.existingUsername = r.rows[0].username;
+      throw err;
+    }
+  }
+}
+
+/**
  * Insert a local directory user and enqueue create_user for the worker.
  * Used by Mutual Aid (and similar) so the page never live-posts Authentik.
  */
@@ -1700,10 +1838,14 @@ async function createDirectoryUser(
   const displayName = String(name || "").trim();
   if (!displayName) throw new Error("Name is required");
 
+  // opts.frozenPath (null = no folder): a path already approved, used as-is so
+  // a settings change during an earlier await can't move the user elsewhere.
   const folderRaw =
-    pathOverride != null && String(pathOverride).trim()
-      ? String(pathOverride).trim()
-      : String(getString("AUTHENTIK_USER_PATH", "")).trim();
+    "frozenPath" in opts
+      ? String(opts.frozenPath || "").trim()
+      : pathOverride != null && String(pathOverride).trim()
+        ? String(pathOverride).trim()
+        : String(getString("AUTHENTIK_USER_PATH", "")).trim();
   const payloadPath = folderRaw ? normalizePath(folderRaw) : undefined;
   const ids = (Array.isArray(groupPks) ? groupPks : []).map((x) => String(x).trim()).filter(Boolean);
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
@@ -3111,8 +3253,25 @@ async function setUserGroups(userId, groupIds, opts = {}) {
     };
   }
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
+  let writtenPks = groupPks;
   const outboxId = await db.withTransaction(async (c) => {
-    await directoryRepo.setUserMemberships(userBefore.uuid || userBefore.id, groupPks, c);
+    let finalPks = groupPks;
+    // opts.keepGroups(currentGroups) -> groups to keep: decided on the
+    // memberships as they are now, with the user's membership lock held, so a
+    // change another admin made a moment ago isn't undone by this replace.
+    if (typeof opts.keepGroups === "function") {
+      const uid = userBefore.uuid || userBefore.id;
+      await directoryRepo.lockUsersForMembershipChange([String(uid)], c);
+      const cur = await c.query(
+        "SELECT g.* FROM group_members gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = $1 AND g.pending_delete = false",
+        [uid]
+      );
+      const keep = opts.keepGroups(cur.rows.map(directoryRepo.rowToGroup)) || [];
+      const keepPks = keep.map((g) => (g.authentik_pk != null ? String(g.authentik_pk) : null)).filter(Boolean);
+      finalPks = [...new Set([...groupPks.map(String), ...keepPks])];
+    }
+    writtenPks = finalPks;
+    await directoryRepo.setUserMemberships(userBefore.uuid || userBefore.id, finalPks, c);
     if (payload.attributes) {
       await directoryRepo.updateLocalUser(userBefore.uuid || userBefore.id, { attributes: payload.attributes }, c);
     }
@@ -3125,7 +3284,7 @@ async function setUserGroups(userId, groupIds, opts = {}) {
         username: userBefore.username,
         payload: {
           authentikPk: userBefore.authentik_pk,
-          groupPks,
+          groupPks: finalPks,
           patch: payload.attributes ? { attributes: payload.attributes } : undefined,
         },
       },
@@ -3146,7 +3305,7 @@ async function setUserGroups(userId, groupIds, opts = {}) {
     scheduleDebouncedGroupsEmail({
       user: userBefore,
       beforeIds: userBefore?.groups || [],
-      afterIds: groupPks,
+      afterIds: writtenPks,
     });
   } catch (e) {
     console.error(
@@ -3154,7 +3313,7 @@ async function setUserGroups(userId, groupIds, opts = {}) {
       e?.message || e
     );
   }
-  return groupPks;
+  return writtenPks;
 }
 
 async function toggleUserActive(userId, isActive, opts = {}) {
@@ -4918,6 +5077,11 @@ function buildUsersExportCsv(users, options = {}) {
 }
 
 module.exports = {
+  ALLOWED_TAK_ROLES,
+  resolveAllowedTakRoleInput,
+  lockAndRecheckNewUser,
+  isUserActionLocked,
+  isMutualAidUser,
   // meta/template support
   getTemplatesForAgency,
   buildTakPortalBlock,

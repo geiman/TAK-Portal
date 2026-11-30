@@ -438,6 +438,76 @@ function agencyErrorMessage(err, fallback) {
   return err?.message || fallback;
 }
 
+/**
+ * Everything creating this agency would also create, from current settings:
+ * its admin group, auto-created agency/county/region/state groups, and the
+ * Auto Create Data Sync settings that decide which missions are made. Used by
+ * the token API so an approval covers these effects too.
+ */
+// Read once so the plan check and the writes after it use the same settings,
+// even if an admin edits them while a write is in flight.
+function snapshotAgencyCreateSettings(a) {
+  return {
+    config: autoCreateGroupsSvc.getAutoCreateConfig(),
+    regionName: require("../services/regions.service").getRegionName(a?.regionId),
+    dataSyncConfig: autoCreateDataSyncSvc.getAutoCreateDataSyncConfig(),
+  };
+}
+
+function describeAgencyCreateEffects(a, snap = snapshotAgencyCreateSettings(a)) {
+  const config = snap.config;
+  const groups = [];
+  // Same slots and defaults as ensureAutoCreateGroupsForAgency, so the plan a
+  // person approves names exactly the groups the create makes.
+  const slotsOr = (slots, fallback) => (slots && slots.length ? slots : [fallback]);
+  if (config.agencyEnabled) {
+    for (const slot of slotsOr(config.agencySlots, { title: "Main", behavior: "both", private: "no" })) {
+      const n = autoCreateGroupsSvc.buildAgencyGroupName(a.groupPrefix, slot.title, slot.behavior);
+      if (n) groups.push({ scope: "agency", name: n, private: slot.private === "yes" ? "yes" : "no" });
+    }
+  }
+  const county = String(a?.county || "").trim();
+  if (config.countyEnabled && county && !a?.stateFederalAgency) {
+    for (const slot of slotsOr(config.countySlots, { title: "Interop", behavior: "both" })) {
+      const n = autoCreateGroupsSvc.buildCountyGroupName(county, slot.title, slot.behavior);
+      if (n) groups.push({ scope: "county (if missing)", name: n });
+    }
+  }
+  const regionName = snap.regionName;
+  if (config.regionEnabled && regionName) {
+    for (const slot of slotsOr(config.regionSlots, { title: "Interop", behavior: "both" })) {
+      const n = autoCreateGroupsSvc.buildRegionGroupName(regionName, slot.title, slot.behavior);
+      if (n) groups.push({ scope: "region (if missing)", name: n });
+    }
+  }
+  const state = String(a?.state || "").trim().toUpperCase();
+  if (config.stateEnabled && state) {
+    for (const slot of slotsOr(config.stateSlots, { title: "Interop", behavior: "both" })) {
+      const n = autoCreateGroupsSvc.buildStateGroupName(state, slot.title, slot.behavior);
+      if (n) groups.push({ scope: "state (if missing)", name: n });
+    }
+  }
+  return {
+    adminGroup: getAgencyAdminGroupName(a),
+    groups,
+    regionName: regionName || null,
+    dataSyncSettings: snap.dataSyncConfig,
+  };
+}
+
+// Token API runs pass stillRunning; if the request was marked failed while
+// this run was paused, it stops before the next write instead of carrying on.
+async function isStillRunning(opts) {
+  return typeof opts.stillRunning !== "function" || !!(await opts.stillRunning());
+}
+
+function stoppedError(detail) {
+  const e = new Error(`The request was marked failed while it was running. Stopped${detail ? `: ${detail}` : ""}.`);
+  e.statusCode = 409;
+  e.code = "STOPPED";
+  return e;
+}
+
 async function createAgencyFromPayload(body, opts = {}) {
   const actor = opts.actor || null;
   const requestInfo = opts.request || {};
@@ -482,11 +552,35 @@ async function createAgencyFromPayload(body, opts = {}) {
     throw e;
   }
 
+  // Validate-only mode (API /api/v1): all checks passed, nothing written.
+  if (opts.dryRun === true) {
+    return { dryRun: true, preview: a };
+  }
+
+  // Token API: refuse before the first write if the agency or what it would
+  // also create (admin/auto groups, Data Sync settings) differs from what a
+  // person approved.
+  const snap = snapshotAgencyCreateSettings(a);
+  if (opts.expectedPlan) {
+    const { canonicalJson } = require("../services/apiRequests.service");
+    const actual = { agency: a, effects: describeAgencyCreateEffects(a, snap) };
+    if (canonicalJson(actual) !== canonicalJson(opts.expectedPlan)) {
+      const e = new Error("The agency or the groups it would create changed since the request was approved. Nothing was created.");
+      e.statusCode = 409;
+      e.code = "PLAN_CHANGED";
+      throw e;
+    }
+  }
+
+  if (!(await isStillRunning(opts))) throw stoppedError("nothing was created");
+
+  let adminGroupResult = null;
   try {
-    await ensureAgencyAdminGroupExists(a);
+    adminGroupResult = await ensureAgencyAdminGroupExists(a);
     autoCreateResult = await autoCreateGroupsSvc.ensureAutoCreateGroupsForAgency(
       a,
-      actor
+      actor,
+      { config: snap.config, regionName: snap.regionName, stillRunning: opts.stillRunning }
     );
   } catch (groupErr) {
     const e = new Error(
@@ -497,21 +591,33 @@ async function createAgencyFromPayload(body, opts = {}) {
   }
 
   let dsResult = null;
-  try {
-    dsResult = await autoCreateDataSyncSvc.ensureAutoCreateDataSyncForAgency(a);
-  } catch (dsErr) {
-    console.warn(
-      "[agencies] Auto Create Data Sync failed:",
-      dsErr?.message || dsErr
-    );
+  let stopped = !!autoCreateResult?.stopped;
+  if (!stopped) {
+    try {
+      dsResult = await autoCreateDataSyncSvc.ensureAutoCreateDataSyncForAgency(a, {
+        config: snap.dataSyncConfig,
+        stillRunning: opts.stillRunning,
+      });
+    } catch (dsErr) {
+      console.warn(
+        "[agencies] Auto Create Data Sync failed:",
+        dsErr?.message || dsErr
+      );
+    }
+    stopped = !!dsResult?.stopped || !(await isStillRunning(opts));
   }
 
-  agencies.push(a);
-  store.save(agencies);
+  // A stopped run doesn't save the agency, so it can be created again once
+  // someone has looked at what was made; groups/missions it did make are
+  // still audited below.
+  if (!stopped) {
+    agencies.push(a);
+    store.save(agencies);
+  }
 
   const mainGroupResult = autoCreateResult?.mainGroup || null;
 
-  const linkedRequest = sourceUserRequestId
+  const linkedRequest = sourceUserRequestId && !stopped
     ? userRequestsSvc.markAgencyCreated(
         sourceUserRequestId,
         a,
@@ -568,13 +674,36 @@ async function createAgencyFromPayload(body, opts = {}) {
     );
   }
 
+  if (stopped) {
+    // A normal run's CREATE_AGENCY event covers the admin group; a stopped
+    // run has no such event, so a newly made admin group is audited itself.
+    if (adminGroupResult?.created) {
+      auditSvc.logEvent({
+        actor,
+        request: requestInfo,
+        action: "CREATE_GROUP",
+        targetType: "group",
+        targetId: String(adminGroupResult.name || ""),
+        details: {
+          name: adminGroupResult.name,
+          created_type: "Agency",
+          created_type_detail: a.name || null,
+          ...(opts.auditDetails || {}),
+          stopped: true,
+        },
+      });
+    }
+    const made = [adminGroupResult?.created ? adminGroupResult.name : null, ...newlyCreated.map((c) => c.group?.name || c.name), ...createdMissions.map((m) => m.missionName)].filter(Boolean);
+    throw stoppedError(`agency not saved; ${made.length ? `created: ${made.join(", ")}` : "no new groups or missions were created"}`);
+  }
+
   auditSvc.logEvent({
     actor,
     request: requestInfo,
     action: "CREATE_AGENCY",
     targetType: "agency",
     targetId: String(a?.suffix || ""),
-    details: a,
+    details: { ...a, ...(opts.auditDetails || {}) },
   });
 
   const mainGroup = mainGroupResult
@@ -2069,3 +2198,4 @@ router.post("/:index/hide-from-request-access/disable", (req, res) => {
 
 module.exports = router;
 module.exports.createAgencyFromPayload = createAgencyFromPayload;
+module.exports.describeAgencyCreateEffects = describeAgencyCreateEffects;

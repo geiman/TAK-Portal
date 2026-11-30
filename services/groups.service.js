@@ -653,6 +653,40 @@ async function getUsersByGroupIdPagedRaw({ groupId, agencyAbbreviation, page = 1
 }
 
 // ---------------- Group CRUD ----------------
+/** Name as compared for duplicates: lower case, single spaces, no tak_ prefix. */
+function groupNameKey(name) {
+  const n = String(name || "").trim().toLowerCase().replace(/\s+/g, " ");
+  return n.startsWith("tak_") ? n.slice(4) : n;
+}
+
+/**
+ * Inside a transaction: lock the normalized name and refuse if another live
+ * group already has it. Every portal create and rename calls this, so the
+ * portal never makes two groups whose names differ only in case, spacing or
+ * the tak_ prefix. Directory sync still mirrors whatever exists in Authentik
+ * (it is the source of truth), so such duplicates can arrive from there; the
+ * API preflight report lists them for cleanup.
+ * `selfId` (a rename) is the group's own UUID, which doesn't count.
+ */
+async function lockGroupNameFree(c, name, selfId = null) {
+  const key = groupNameKey(name);
+  await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`group:${key}`]);
+  const dup = await c.query(
+    `SELECT name FROM groups
+      WHERE pending_delete = false
+        AND regexp_replace(regexp_replace(lower(btrim(name)), '\\s+', ' ', 'g'), '^tak_', '') = $1
+        AND ($2::uuid IS NULL OR id <> $2::uuid)
+      LIMIT 1`,
+    [key, selfId]
+  );
+  if (dup.rows.length) {
+    const e = new Error(`A group named "${dup.rows[0].name}" already exists.`);
+    e.code = "GROUP_EXISTS";
+    e.statusCode = 409;
+    throw e;
+  }
+}
+
 async function createGroup(name, opts = {}) {
   const raw = String(name || "").trim();
 
@@ -690,8 +724,16 @@ async function createGroup(name, opts = {}) {
   }
 
   const outboxId = await db.withTransaction(async (c) => {
+    // Every create path takes the same lock on the normalized name and checks
+    // it is free, so two creates (UI, API, auto-create) can't both add one.
+    // Authentik refuses duplicate names anyway; this stops the local row too.
+    await lockGroupNameFree(c, n);
+    // Token API: last policy check inside this transaction.
+    if (typeof opts.beforeInsert === "function") await opts.beforeInsert({ name: n, attributes }, c);
     const local = await directoryRepo.insertLocalGroup({ name: n, attributes }, c);
     payload._localId = local.uuid || local.id;
+    // Token API: the audit event commits or rolls back with the group.
+    if (typeof opts.auditInTx === "function") await opts.auditInTx(local, c);
     const oid = await authentikOutbox.enqueue(
       {
         kind: "create_group",
@@ -782,6 +824,7 @@ async function renameGroup(groupId, newName, opts = {}) {
   payload.attributes = nextAttrs;
 
   const outboxId = await db.withTransaction(async (c) => {
+    await lockGroupNameFree(c, n, directoryRepo.isUuid(String(current.uuid || current.id || "")) ? String(current.uuid || current.id) : null);
     await directoryRepo.updateLocalGroup(
       current.uuid || current.id,
       { name: n, attributes: nextAttrs, sync_status: "pending" },
@@ -902,6 +945,7 @@ async function patchGroupNameAndCn(groupId, newName, opts = {}) {
 
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
   const outboxId = await db.withTransaction(async (c) => {
+    await lockGroupNameFree(c, n, directoryRepo.isUuid(String(current.uuid || current.id || "")) ? String(current.uuid || current.id) : null);
     await directoryRepo.updateLocalGroup(
       current.uuid || current.id,
       { name: n, attributes: nextAttrs, sync_status: "pending" },
@@ -1063,12 +1107,27 @@ async function deleteGroupWithCleanup(groupId, opts = {}) {
 }
 
 // ---------- bulk helpers (group-centric membership updates) ----------
-async function bulkAddUsersToGroup(groupId, userPks, { preloadedGroup } = {}) {
+async function bulkAddUsersToGroup(groupId, userPks, { preloadedGroup, beforeWrite, auditInTx } = {}) {
   const id = normalizeId(groupId);
   if (!id) throw new Error("Group id is required");
 
   const toAdd = normalizeIdList(userPks);
   if (!toAdd.length) return { matched: 0, changed: 0 };
+
+  // Token API: everything happens in one transaction, after its checks; no
+  // "nothing to do" shortcut can skip them or the audit event.
+  if (typeof beforeWrite === "function" || typeof auditInTx === "function") {
+    const group = preloadedGroup || await getGroupById(id);
+    let added = [];
+    await db.withTransaction(async (c) => {
+      if (typeof beforeWrite === "function") await beforeWrite(c);
+      added = await directoryRepo.addLocalMembers(id, toAdd, c);
+      await enqueueGroupMembershipOutbox(group, "add_members", added, c);
+      if (typeof auditInTx === "function") await auditInTx(added, c);
+    });
+    invalidateGroupUsersCache();
+    return { matched: toAdd.length, changed: added.length, affectedPks: added.map((u) => String(u.pk ?? u.id)) };
+  }
 
   const group = preloadedGroup || await getGroupById(id);
   const currentUsers = await directoryRepo.getGroupMemberPks(id);
@@ -1207,6 +1266,30 @@ async function loadUserPksByAgencySuffixes({
   return pks;
 }
 
+// Source groups for mass assign/unassign: an agency admin may only use
+// groups they can see on the Groups page, so the source can't be used to
+// learn the members of other groups.
+async function assertUserMaySeeGroups(authUser, groupIds) {
+  if (accessSvc.getAgencyAccess(authUser || null).isGlobalAdmin) return;
+  for (const id of groupIds) {
+    const g = await getGroupById(id);
+    if (!g || accessSvc.filterGroupsForUser(authUser, [g]).length !== 1) {
+      const e = new Error("You do not have permission to use that source group.");
+      e.status = 403;
+      e.statusCode = 403;
+      throw e;
+    }
+  }
+}
+
+function assertUserMayModifyGroup(authUser, group) {
+  if (accessSvc.canUserModifyGroup(authUser || null, group)) return;
+  const e = new Error("You do not have permission to change members of that group.");
+  e.status = 403;
+  e.statusCode = 403;
+  throw e;
+}
+
 // ---------- Mass assign / unassign ----------
 async function massAssignUsersToGroup({ groupId, suffixes, sourceGroupIds, userIds, authUser, onProgress } = {}) {
   const emitProgress = (p) => {
@@ -1216,8 +1299,11 @@ async function massAssignUsersToGroup({ groupId, suffixes, sourceGroupIds, userI
   const gid = normalizeId(groupId);
   if (!gid) throw new Error("Target group is required");
 
-  // Block protected groups
-  await assertGroupNotActionLocked(gid);
+  // Block protected groups, and groups this admin may not change: an agency
+  // admin may only add to / remove from groups their agency owns (or that the
+  // agency was granted on the Agencies page), never e.g. the global admin group.
+  const targetGroup = await assertGroupNotActionLocked(gid);
+  assertUserMayModifyGroup(authUser, targetGroup);
 
   // Strategy 1: explicit users
   const explicitUsers = normalizeIdList(userIds);
@@ -1240,6 +1326,7 @@ async function massAssignUsersToGroup({ groupId, suffixes, sourceGroupIds, userI
 
   // Strategy 2: users with an existing group (allow multiple)
   const srcGids = normalizeIdList(sourceGroupIds);
+  await assertUserMaySeeGroups(authUser, srcGids);
   if (srcGids.length) {
     emitProgress({ phase: "matching", total: srcGids.length, processed: 0, matched: 0 });
     const memberPks = await directoryRepo.listUserPksByGroupIds(srcGids);
@@ -1367,8 +1454,11 @@ async function massUnassignUsersFromGroup({ groupId, suffixes, sourceGroupIds, u
   const gid = normalizeId(groupId);
   if (!gid) throw new Error("Target group is required");
 
-  // Block protected groups
-  await assertGroupNotActionLocked(gid);
+  // Block protected groups, and groups this admin may not change: an agency
+  // admin may only add to / remove from groups their agency owns (or that the
+  // agency was granted on the Agencies page), never e.g. the global admin group.
+  const targetGroup = await assertGroupNotActionLocked(gid);
+  assertUserMayModifyGroup(authUser, targetGroup);
 
   // Strategy 1: explicit users
   const explicitUsers = normalizeIdList(userIds);
@@ -1393,6 +1483,7 @@ async function massUnassignUsersFromGroup({ groupId, suffixes, sourceGroupIds, u
 
   // Strategy 2: users with an existing group (allow multiple)
   const srcGids = normalizeIdList(sourceGroupIds);
+  await assertUserMaySeeGroups(authUser, srcGids);
   if (srcGids.length) {
     emitProgress({ phase: "matching", total: srcGids.length, processed: 0, matched: 0 });
     const memberPks = await directoryRepo.listUserPksByGroupIds(srcGids);
@@ -1652,6 +1743,8 @@ async function collectGroupsExportRows(groups, { authUser, agencyAbbreviation, a
 }
 
 module.exports = {
+  groupNameKey,
+  applyGroupsHiddenPrefixFilter,
   assertGroupNameHasNoSeparator,
   getAllGroups,
   getGroupsForAuthUser,
@@ -1668,6 +1761,8 @@ module.exports = {
   rewriteTakGroupNamePrefix,
   stripTakPrefix,
   ensureTakPrefix,
+  isAgencyAdminGroupName,
+  isGroupActionLocked,
   invalidateGroupsCache,
 
   getDeleteImpact,
