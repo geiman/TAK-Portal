@@ -14,22 +14,27 @@
     .apir-warn { color: #d29922; }
     .apir-status { font-weight: 600; text-transform: capitalize; }
     .apir-actions { display: flex; gap: 8px; margin-top: 10px; }
+    .apir-intro { color: var(--muted); font-size: 13px; margin: -4px 0 14px; }
+    .apir-list-head { display: flex; justify-content: space-between; align-items: center; gap: 8px 16px; flex-wrap: wrap; }
+    /* A list filter: its label with the switch right beside it (same as API Tokens). */
+    .apir-filter { display: inline-flex; flex-direction: row; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; }
   </style>
 
-  <div class="card">
-    <p class="apir-hint">
-      API tokens can't change anything on their own. Each write they propose waits here. Check the
-      details below, which are exactly what will run, then approve or reject it. An approved request
-      can be run once, by the token that proposed it, within 30 minutes. If anything changed in the
-      meantime (for example a username was taken or a template was edited), it is refused and must
-      be proposed again.
-    </p>
-    <label style="display:flex; gap:6px; align-items:center;">
-      <input type="checkbox" id="apirAll" /> Show finished and older requests
-    </label>
-  </div>
+  <p class="apir-intro">
+    Changes proposed by <a href="/settings/api-tokens">API tokens</a> wait here; once you approve one,
+    the token can run it once, exactly as shown, within 30 minutes.
+  </p>
 
-  <div class="card" id="apirList"><div class="apir-hint">Loading…</div></div>
+  <div class="card">
+    <div class="apir-list-head">
+      <h2 style="margin:0;">Requests</h2>
+      <label class="apir-filter" for="apirAll">
+        <span>Show finished and older requests</span>
+        <button type="button" class="settings-toggle is-off" id="apirAll" aria-pressed="false"></button>
+      </label>
+    </div>
+    <div id="apirList"><div class="apir-hint">Loading…</div></div>
+  </div>
 </main>
 
 <script>
@@ -136,14 +141,21 @@
 
   async function load() {
     try {
-      const { items } = await api("/api/settings/api-requests" + ($("apirAll").checked ? "?status=all" : ""));
+      const { items } = await api("/api/settings/api-requests" + (showAll() ? "?status=all" : ""));
       render(items || []);
     } catch (e) {
       $("apirList").innerHTML = '<div class="apir-bad">' + esc(e.message) + "</div>";
     }
   }
 
-  $("apirAll").addEventListener("change", load);
+  const showAll = () => $("apirAll").getAttribute("aria-pressed") === "true";
+  $("apirAll").addEventListener("click", () => {
+    const on = !showAll();
+    $("apirAll").setAttribute("aria-pressed", on ? "true" : "false");
+    $("apirAll").classList.toggle("is-on", on);
+    $("apirAll").classList.toggle("is-off", !on);
+    load();
+  });
   $("apirList").addEventListener("click", async (ev) => {
     const stuck = ev.target.closest(".apirStuck");
     if (stuck) {

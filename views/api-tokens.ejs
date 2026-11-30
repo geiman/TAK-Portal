@@ -31,6 +31,7 @@
       .apit-pick-bar { flex-wrap: wrap; }
       .apit-pick-bar input { flex: 1 1 100%; }
       .apit-pick-bar .btn { flex: 1; }
+      .apit-list-actions { width: 100%; }
     }
     .apit-table { width: 100%; border-collapse: collapse; }
     .apit-table th, .apit-table td { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
@@ -38,6 +39,10 @@
     .apit-token { font-family: ui-monospace, Menlo, monospace; word-break: break-all; padding: 10px; border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; }
     .apit-status-active { color: #3fb950; }
     .apit-status-revoked, .apit-status-expired { opacity: .7; }
+    .apit-list-head { display: flex; justify-content: space-between; align-items: center; gap: 8px 16px; flex-wrap: wrap; }
+    .apit-list-actions { display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; }
+    /* A list filter: its label with the switch right beside it. */
+    .apit-filter { display: inline-flex; flex-direction: row; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; }
   </style>
 
   <p class="apit-hint" style="margin:-4px 0 14px;">
@@ -138,9 +143,15 @@
   </div>
 
   <div class="card">
-    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+    <div class="apit-list-head">
       <h2 style="margin:0;">Tokens</h2>
-      <button type="button" class="btn danger" id="apitRevokeAll">Revoke all</button>
+      <div class="apit-list-actions">
+        <label class="apit-filter" for="apitShowRevoked">
+          <span id="apitShowRevokedText">Show revoked</span>
+          <button type="button" class="settings-toggle is-off" id="apitShowRevoked" aria-pressed="false"></button>
+        </label>
+        <button type="button" class="btn danger" id="apitRevokeAll">Revoke all</button>
+      </div>
     </div>
     <div style="overflow:auto; margin-top:12px;">
       <table class="apit-table listCardTable">
@@ -226,37 +237,57 @@
     return body;
   }
 
+  // Revoked tokens are hidden unless the switch is on; the label counts them.
+  let tokens = [];
+  const showRevoked = () => $("apitShowRevoked").getAttribute("aria-pressed") === "true";
+  $("apitShowRevoked").addEventListener("click", () => {
+    const on = !showRevoked();
+    $("apitShowRevoked").setAttribute("aria-pressed", on ? "true" : "false");
+    $("apitShowRevoked").classList.toggle("is-on", on);
+    $("apitShowRevoked").classList.toggle("is-off", !on);
+    renderTokens();
+  });
+
   async function load() {
     try {
       const { items } = await api("/api/settings/api-tokens");
-      const rows = (items || []).map((t) => {
-        const scope = t.allAgencies ? "All agencies" : (t.agencySuffixes || []).map((s) => esc(agencyNames[s] || s)).join(", ");
-        const can = ["users"].concat(
-          t.canCreateAgencies ? ["agencies"] : [],
-          t.canCreateMutualAid ? ["mutual aid"] : [],
-          t.canCreateGroups ? ["groups"] : [],
-          t.canCreateTemplates ? ["templates"] : [],
-          t.canSetDefaultTemplate ? ["default template"] : [],
-          t.canAssignGroups ? ["bulk add"] : []
-        ).join(", ");
-        const action = t.status === "active"
-          ? '<button type="button" class="btn danger apitRevoke" data-id="' + esc(t.id) + '" data-name="' + esc(t.name) + '">Revoke</button>'
-          : "";
-        return "<tr>" +
-          "<td>" + esc(t.name) + '<div class="apit-hint">' + esc(t.tokenPrefix) + "…</div></td>" +
-          "<td>" + scope + "</td>" +
-          "<td>" + esc(can) + "</td>" +
-          "<td>" + esc(fmt(t.createdAt)) + '<div class="apit-hint">' + esc(t.createdBy || "") + "</div></td>" +
-          "<td>" + esc(t.expiresAt ? fmt(t.expiresAt) : "Never") + "</td>" +
-          "<td>" + esc(fmt(t.lastUsedAt)) + "</td>" +
-          '<td class="apit-status-' + esc(t.status) + '">' + esc(t.status) + "</td>" +
-          "<td>" + action + "</td>" +
-          "</tr>";
-      });
-      $("apitRows").innerHTML = rows.length ? rows.join("") : '<tr><td colspan="8">No tokens yet.</td></tr>';
+      tokens = items || [];
+      renderTokens();
     } catch (e) {
       $("apitRows").innerHTML = '<tr><td colspan="8">' + esc(e.message) + "</td></tr>";
     }
+  }
+
+  function renderTokens() {
+    const revoked = tokens.filter((t) => t.status === "revoked").length;
+    $("apitShowRevokedText").textContent = "Show revoked (" + revoked + ")";
+    const shown = showRevoked() ? tokens : tokens.filter((t) => t.status !== "revoked");
+    const rows = shown.map((t) => {
+      const scope = t.allAgencies ? "All agencies" : (t.agencySuffixes || []).map((s) => esc(agencyNames[s] || s)).join(", ");
+      const can = ["users"].concat(
+        t.canCreateAgencies ? ["agencies"] : [],
+        t.canCreateMutualAid ? ["mutual aid"] : [],
+        t.canCreateGroups ? ["groups"] : [],
+        t.canCreateTemplates ? ["templates"] : [],
+        t.canSetDefaultTemplate ? ["default template"] : [],
+        t.canAssignGroups ? ["bulk add"] : []
+      ).join(", ");
+      const action = t.status === "active"
+        ? '<button type="button" class="btn danger apitRevoke" data-id="' + esc(t.id) + '" data-name="' + esc(t.name) + '">Revoke</button>'
+        : "";
+      return "<tr>" +
+        "<td>" + esc(t.name) + '<div class="apit-hint">' + esc(t.tokenPrefix) + "…</div></td>" +
+        "<td>" + scope + "</td>" +
+        "<td>" + esc(can) + "</td>" +
+        "<td>" + esc(fmt(t.createdAt)) + '<div class="apit-hint">' + esc(t.createdBy || "") + "</div></td>" +
+        "<td>" + esc(t.expiresAt ? fmt(t.expiresAt) : "Never") + "</td>" +
+        "<td>" + esc(fmt(t.lastUsedAt)) + "</td>" +
+        '<td class="apit-status-' + esc(t.status) + '">' + esc(t.status) + "</td>" +
+        "<td>" + action + "</td>" +
+        "</tr>";
+    });
+    const empty = tokens.length ? "No active tokens." : "No tokens yet.";
+    $("apitRows").innerHTML = rows.length ? rows.join("") : '<tr><td colspan="8">' + empty + "</td></tr>";
   }
 
   $("apitForm").addEventListener("submit", async (ev) => {
