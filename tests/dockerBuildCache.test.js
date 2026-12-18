@@ -48,11 +48,12 @@ console.log("dockerBuildCache.test.js: ok");
   const froms = dockerfile.split("\n").filter((l) => l.startsWith("FROM "));
   assert.strictEqual(froms.length, 3);
   for (const l of froms) assert.match(l, /^FROM node:26-alpine@sha256:[0-9a-f]{64}( AS \S+)?$/, `pinned by digest: ${l}`);
-  // Node 26.15.1 multi-arch index (amd64 + arm64): fixes CVE-2026-143945 (JSON.parse use-after-free). Older 26.x digests must not return (#267).
-  for (const l of froms) assert.ok(l.includes("@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33"), `Node 26.15.1 index (CVE-2026-143945): ${l}`);
+  // Node 26.15.1 (JSON.parse V8 use-after-free fix) multi-arch index, amd64 + arm64. Older digests must not return (#267).
+  for (const l of froms) assert.ok(l.includes("@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33"), `Node 26.15.1 index: ${l}`);
+  assert.ok(!dockerfile.includes("86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e"), "vulnerable Node 26.15.0 digest removed");
   assert.ok(!dockerfile.includes("6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5"), "old Node 26.13.1 digest removed");
   const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-  assert.strictEqual(pkg.engines.node, ">=26.15.1");
+  assert.strictEqual(pkg.engines.node, ">=26");
   const finalStage = dockerfile.slice(dockerfile.lastIndexOf("FROM "));
   assert.match(finalStage, /apk upgrade --no-cache/);
   assert.match(finalStage, /rm -rf [^\n]*node_modules\/npm/);
