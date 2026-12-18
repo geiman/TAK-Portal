@@ -6,6 +6,36 @@ const agenciesSvc = require("../services/agencies.service");
 const auditSvc = require("../services/auditLog.service");
 const auditDetails = require("../services/auditDetails.service");
 const usersSvc = require("../services/users.service");
+const agencyColorSvc = require("../services/agencyColorPropagate.service");
+const manageScope = require("../services/userManageScope.service");
+
+/** Scoped admins may only touch templates of their own agencies (agency-less templates are global-only). */
+function canEditTemplateAgency(authUser, agencySuffix) {
+  if (accessSvc.getAgencyAccess(authUser).isGlobalAdmin) return true;
+  const sfx = String(agencySuffix || "").trim();
+  return !!sfx && accessSvc.isSuffixAllowed(authUser, sfx);
+}
+
+/**
+ * Users on a template carry its colour override as agency_color; everyone else
+ * the agency colour (#230). Re-run after a template is saved or deleted.
+ * Never blocks the template save: failures are logged.
+ */
+async function syncAgencyColorsForTemplateChange(...agencySuffixes) {
+  const seen = new Set();
+  for (const raw of agencySuffixes) {
+    const sfx = String(raw || "").trim().toLowerCase();
+    if (!sfx || seen.has(sfx)) continue;
+    seen.add(sfx);
+    try {
+      const agency = agenciesSvc.findAgencyBySuffix(sfx);
+      const color = String(agency?.color || "").trim();
+      if (color) await agencyColorSvc.propagateAgencyColorToUsers(sfx, color);
+    } catch (err) {
+      console.warn("[templates] agency colour sync failed:", err?.message || err);
+    }
+  }
+}
 
 /**
  * Agency admins may only put groups in a template that they could pick on
@@ -13,15 +43,6 @@ const usersSvc = require("../services/users.service");
  * the Agencies page), and only for their own agencies. Global admins: any.
  * Throws (status 403) naming the groups that aren't allowed.
  */
-// Whether this user may act on an existing template at all: global admins
-// any; agency admins only templates of their own agencies (never ones with
-// no agency).
-function canUserManageTemplate(authUser, tpl) {
-  if (accessSvc.getAgencyAccess(authUser).isGlobalAdmin) return true;
-  const sfx = String(tpl?.agencySuffix || "").trim().toLowerCase();
-  return !!sfx && accessSvc.isSuffixAllowed(authUser, sfx);
-}
-
 async function assertTemplateAllowedForUser(authUser, t) {
   const access = accessSvc.getAgencyAccess(authUser);
   if (access.isGlobalAdmin) return;
@@ -88,7 +109,11 @@ async function runBulkTemplateGroupUpdate({
   if (!normalizedGroupName) {
     throw new Error("Group name is required.");
   }
-  if (normalizedAction === "add") await assertGroupsAllowedForUser(authUser, [normalizedGroupName]);
+  if (normalizedAction === "add") {
+    const groupCheck = manageScope.checkTemplateGroupNames(authUser, [normalizedGroupName]);
+    if (!groupCheck.ok) throw new Error(groupCheck.error);
+    await assertGroupsAllowedForUser(authUser, [normalizedGroupName]);
+  }
 
   const indices = Array.isArray(templateIndices)
     ? templateIndices
@@ -125,7 +150,7 @@ async function runBulkTemplateGroupUpdate({
     }
 
     const sfx = String(tpl.agencySuffix || "").trim().toLowerCase();
-    if (!canUserManageTemplate(authUser, tpl)) {
+    if (!canEditTemplateAgency(authUser, tpl.agencySuffix)) {
       skipped += 1;
       continue;
     }
@@ -405,9 +430,15 @@ router.post("/", async (req, res) => {
   }
   const authUser = req.authentikUser || null;
 
-  if (t.agencySuffix && !accessSvc.isSuffixAllowed(authUser, t.agencySuffix)) {
-    return res.status(403).json({ error: "You do not have access to that agency." });
+  if (!canEditTemplateAgency(authUser, t.agencySuffix)) {
+    return res.status(403).json({
+      error: t.agencySuffix
+        ? "You do not have access to that agency."
+        : "Only a global admin can save a template without an agency.",
+    });
   }
+  const groupCheck = manageScope.checkTemplateGroupNames(authUser, t.groups);
+  if (!groupCheck.ok) return res.status(groupCheck.status).json({ error: groupCheck.error });
 
   if (t.agencySuffix) {
     try {
@@ -467,7 +498,7 @@ router.put("/:index", async (req, res) => {
   const existing = templates[idx];
   const authUser = req.authentikUser || null;
 
-  if (!canUserManageTemplate(authUser, existing)) {
+  if (!canEditTemplateAgency(authUser, existing?.agencySuffix)) {
     return res.status(403).json({ error: "You do not have access to this template." });
   }
 
@@ -478,8 +509,20 @@ router.put("/:index", async (req, res) => {
     return res.status(err.status || 400).json({ error: err.message || "Invalid template" });
   }
 
-  if (t.agencySuffix && !accessSvc.isSuffixAllowed(authUser, t.agencySuffix)) {
-    return res.status(403).json({ error: "You do not have access to that agency." });
+  if (!canEditTemplateAgency(authUser, t.agencySuffix)) {
+    return res.status(403).json({
+      error: t.agencySuffix
+        ? "You do not have access to that agency."
+        : "Only a global admin can save a template without an agency.",
+    });
+  }
+  {
+    const had = new Set(
+      (Array.isArray(existing?.groups) ? existing.groups : []).map((g) => String(g || "").trim().toLowerCase())
+    );
+    const added = t.groups.filter((g) => !had.has(String(g).trim().toLowerCase()));
+    const groupCheck = manageScope.checkTemplateGroupNames(authUser, added);
+    if (!groupCheck.ok) return res.status(groupCheck.status).json({ error: groupCheck.error });
   }
   if (t.agencySuffix) {
     try {
@@ -570,6 +613,7 @@ router.put("/:index", async (req, res) => {
   } catch (err) {
     return res.status(500).json({ error: err?.message || "Template rename saved, but current_template sync failed" });
   }
+  await syncAgencyColorsForTemplateChange(existing?.agencySuffix, t.agencySuffix);
 
   auditSvc.logEvent({
     actor: authUser,
@@ -598,7 +642,7 @@ router.delete("/:index", async (req, res) => {
   const authUser = req.authentikUser || null;
   const existing = templates[idx];
 
-  if (!canUserManageTemplate(authUser, existing)) {
+  if (!canEditTemplateAgency(authUser, existing?.agencySuffix)) {
     return res.status(403).json({ error: "You do not have access to this template." });
   }
 
@@ -639,6 +683,7 @@ router.delete("/:index", async (req, res) => {
   current.splice(at, 1);
   store.save(current);
   agenciesSvc.syncAutoApproveForAgencySuffix(existing?.agencySuffix);
+  await syncAgencyColorsForTemplateChange(existing?.agencySuffix);
 
   auditSvc.logEvent({
     actor: authUser,
@@ -687,10 +732,12 @@ router.post("/bulk-group-update/start", async (req, res) => {
     const authUser = req.authentikUser || null;
     // Refuse before starting a background job, so a denial is a 403 here
     // rather than a job that fails later.
-    if (String(req.body?.action || "").trim().toLowerCase() === "add") {
-      await assertGroupsAllowedForUser(authUser, [String(req.body?.groupName || "").trim()].filter(Boolean));
-    }
     const payload = req.body || {};
+    if (String(payload.action || "").trim().toLowerCase() === "add") {
+      const groupCheck = manageScope.checkTemplateGroupNames(authUser, [String(payload.groupName || "").trim()]);
+      if (!groupCheck.ok) return res.status(groupCheck.status).json({ error: groupCheck.error });
+      await assertGroupsAllowedForUser(authUser, [String(payload.groupName || "").trim()].filter(Boolean));
+    }
     const templateIndices = Array.isArray(payload.templateIndices) ? payload.templateIndices : [];
     const jobId = newTemplateBulkJobId();
     const startedAt = Date.now();

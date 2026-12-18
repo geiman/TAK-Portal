@@ -313,7 +313,13 @@ async function handleOutboxRow(row) {
         "No synced Authentik group pks for set_groups (groups may still be pending create_group)"
       );
     }
-    await api.patch(`/core/users/${pk}/`, { groups: groupPks });
+    // setUserGroups puts the user's new attributes (current_template, agency_color) in
+    // payload.patch. Send them in the same PATCH, or Authentik keeps the old template and
+    // the next inbound snapshot reverts the local row.
+    const attrs = payload.patch && payload.patch.attributes;
+    const body = { groups: groupPks };
+    if (attrs && typeof attrs === "object") body.attributes = attrs;
+    await api.patch(`/core/users/${pk}/`, body);
     if (row.entity_id) {
       await db.query(`UPDATE users SET sync_status = 'ok', updated_at = now() WHERE id = $1`, [row.entity_id]);
     }
@@ -498,11 +504,11 @@ async function upsertAuthentikUser(akUser, pending, groupUuidByPk) {
       radio_callsign, current_template, created_template, created_at_attr, created_method,
       created_by_username, created_by_display_name, mutual_aid, mutual_aid_type, mutual_aid_group,
       integration_type, integration_scope, integration_title, tak_integration_group, state, county,
-      tak_portal_hidden, last_login, groups_hash, sync_status, pending_delete, updated_at
+      tak_portal_hidden, last_login, groups_hash, agency_id, sync_status, pending_delete, updated_at
     ) VALUES (
       $1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,
       $10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,
-      $32, $33::timestamptz, $34,'ok', false, now()
+      $32, $33::timestamptz, $34, $35,'ok', false, now()
     )
     ON CONFLICT (username) DO UPDATE SET
       authentik_pk = EXCLUDED.authentik_pk,
@@ -518,6 +524,7 @@ async function upsertAuthentikUser(akUser, pending, groupUuidByPk) {
       agency_name = EXCLUDED.agency_name,
       agency_abbreviation = EXCLUDED.agency_abbreviation,
       agency_color = EXCLUDED.agency_color,
+      agency_id = EXCLUDED.agency_id,
       badge_number = EXCLUDED.badge_number,
       role = EXCLUDED.role,
       radio_callsign = EXCLUDED.radio_callsign,
@@ -550,6 +557,7 @@ async function upsertAuthentikUser(akUser, pending, groupUuidByPk) {
       !!cols.tak_portal_hidden,
       parseAuthentikLastLogin(akUser.last_login),
       hash || priorHash || null,
+      cols.agency_id,
     ]
   );
   if (!hasGroupsField) return;
@@ -618,7 +626,10 @@ async function upsertAuthentikGroup(akGroup, pending) {
 async function writeDashboardStats() {
   const agencies = agenciesStore.load() || [];
   const visParams = [];
-  const visHide = repo.hiddenUserClause(visParams, false, "u");
+  // Same filters as the Users list: hidden accounts plus AUTHENTIK_USER_PATH (#249).
+  const visHide =
+    repo.hiddenUserClause(visParams, false, "u") +
+    repo.userPathClause(visParams).replace(/\bpath\b/g, "u.path");
   const vis = await db.query(
     `SELECT COUNT(*)::int AS n FROM users u WHERE pending_delete = false ${visHide}`,
     visParams
@@ -631,7 +642,8 @@ async function writeDashboardStats() {
   // Match Groups page visibility: tak_ only, excluding portal-hidden / prefix groups.
   const totalGroups = await repo.countGroupsMatching({ prefix: "tak_" });
   const byAgencyParams = [];
-  const byAgencyHide = repo.hiddenUserClause(byAgencyParams, false);
+  const byAgencyHide =
+    repo.hiddenUserClause(byAgencyParams, false) + repo.userPathClause(byAgencyParams);
   const byAgency = await db.query(
     `SELECT COALESCE(NULLIF(agency_name,''), '(unknown)') AS k, COUNT(*)::int AS n
      FROM users WHERE pending_delete = false ${byAgencyHide}
@@ -639,7 +651,9 @@ async function writeDashboardStats() {
     byAgencyParams
   );
   const byTypeParams = [];
-  const byTypeHide = repo.hiddenUserClause(byTypeParams, false, "u");
+  const byTypeHide =
+    repo.hiddenUserClause(byTypeParams, false, "u") +
+    repo.userPathClause(byTypeParams).replace(/\bpath\b/g, "u.path");
   const byType = await db.query(
     `SELECT COALESCE(NULLIF(a.type,''), 'Unknown') AS k, COUNT(*)::int AS n
      FROM users u

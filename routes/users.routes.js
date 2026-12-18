@@ -18,6 +18,7 @@ const auditSvc = require("../services/auditLog.service");
 const { toSafeApiError } = require("../services/apiErrorPayload.service");
 const mutualAidStore = require("../services/mutualAid.store");
 const userLoginStatus = require("../services/userLoginStatus.service");
+const manageScope = require("../services/userManageScope.service");
 
 // Cache resolved Global Admin group PKs (from PORTAL_AUTH_REQUIRED_GROUP)
 // so we can cheaply hide global-admin users from agency-admin views.
@@ -146,6 +147,30 @@ function newJobId() {
 // Small helper to keep error responses consistent and safe (no raw HTML from Authentik)
 function toErrorPayload(err) {
   return toSafeApiError(err);
+}
+
+/**
+ * Guard for every /:userId mutation: the caller must be allowed to change this user
+ * (agency scope, not a Global Admin, not an admin of agencies outside theirs).
+ * Sends the refusal and returns null, or returns the target user.
+ */
+async function requireManageableUser(req, res) {
+  const out = await manageScope.checkCanManageUser(req.authentikUser || null, req.params.userId);
+  if (!out.ok) {
+    res.status(out.status).json({ error: out.error });
+    return null;
+  }
+  return out.user;
+}
+
+/** Sends the refusal and returns false when a scoped admin may not make this group change. */
+async function allowGroupChange(req, res, user, change) {
+  const out = await manageScope.checkGroupChange(req.authentikUser || null, user, change);
+  if (!out.ok) {
+    res.status(out.status).json({ error: out.error });
+    return false;
+  }
+  return true;
 }
 
 router.get("/meta", async (req, res) => {
@@ -422,6 +447,13 @@ router.post("/", async (req, res) => {
     payload.allAgencies = permRaw === "agency_admin" && payload.allAgencies === true;
     if (payload.allAgencies && !authUser?.isGlobalAdmin) {
       return res.status(403).json({ error: "Only global admins can grant all-agency access." });
+    }
+
+    if (Array.isArray(payload.manualGroupIds) && payload.manualGroupIds.length) {
+      const groupCheck = await manageScope.checkAssignableGroupIds(authUser, payload.manualGroupIds);
+      if (!groupCheck.ok) {
+        return res.status(groupCheck.status).json({ error: groupCheck.error });
+      }
     }
 
     if (permRaw === "agency_admin" && Array.isArray(payload.managedAgencySuffixes)) {
@@ -1161,8 +1193,9 @@ router.post("/:userId/portal-role", express.json({ limit: "1mb" }), async (req, 
 router.post("/:userId/reset-password", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
+    const user = await requireManageableUser(req, res);
+    if (!user) return;
     await users.resetPassword(req.params.userId, req.body?.password);
-    const user = await users.getUserById(req.params.userId).catch(() => null);
 
     auditSvc.logEvent({
       actor: authUser,
@@ -1181,6 +1214,7 @@ router.post("/:userId/reset-password", async (req, res) => {
 router.post("/:userId/resend-onboarding", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
+    if (!(await requireManageableUser(req, res))) return;
 
     const result = await users.resendOnboardingEmail(req.params.userId);
 
@@ -1205,7 +1239,8 @@ router.post("/:userId/resend-onboarding", async (req, res) => {
 router.put("/:userId/email", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
     const newEmail = String(req.body?.email || "").trim();
     await users.updateEmail(req.params.userId, newEmail);
     const user = await users.getUserById(req.params.userId).catch(() => null);
@@ -1232,7 +1267,8 @@ router.put("/:userId/email", async (req, res) => {
 router.put("/:userId/name", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
     const newName = String(req.body?.name || "").trim();
     await users.updateName(req.params.userId, newName);
     const user = await users.getUserById(req.params.userId).catch(() => null);
@@ -1257,7 +1293,8 @@ router.put("/:userId/name", async (req, res) => {
 router.put("/:userId/role", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
     const beforeRole =
       beforeUser?.attributes?.role != null
         ? String(beforeUser.attributes.role)
@@ -1288,7 +1325,8 @@ router.put("/:userId/role", async (req, res) => {
 router.put("/:userId/radio-callsign", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
     const beforeCallsign =
       beforeUser?.attributes?.radio_callsign != null
         ? String(beforeUser.attributes.radio_callsign)
@@ -1322,7 +1360,8 @@ router.put("/:userId/phone", async (req, res) => {
       return res.status(403).json({ error: "User phone number field is disabled." });
     }
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
     const beforePhone =
       beforeUser?.attributes?.phone != null ? String(beforeUser.attributes.phone) : null;
     const phone = String(req.body?.phone ?? "").trim();
@@ -1462,6 +1501,8 @@ router.get("/current-template/backfill-preview.csv", async (req, res) => {
  * Returns the group IDs to pass on, or sends a 403 and returns null.
  */
 async function scopeUserGroupChange(req, res, { mode, groupIds }) {
+  // Whether the caller may change this user at all (401 / 404 / 403) comes before which groups.
+  if (!(await requireManageableUser(req, res))) return null;
   const authUser = req.authentikUser || null;
   const requested = (Array.isArray(groupIds) ? groupIds : []).map((x) => String(x).trim()).filter(Boolean);
   if (accessSvc.getAgencyAccess(authUser).isGlobalAdmin) return requested;
@@ -1504,6 +1545,8 @@ async function scopeUserGroupChange(req, res, { mode, groupIds }) {
   // decided inside the write itself (setUserGroups keepGroups), on the
   // memberships as they are then, so a change another admin just made stays.
   req.keepGroupsForReplace = (current) => current.filter((g) => !accessSvc.canUserModifyGroup(authUser, g));
+  // Kept memberships are not removals, so the scope check below must count them as staying.
+  req.keptGroupIdsForReplace = before.filter((id) => !may(id));
   return requested;
 }
 
@@ -1514,12 +1557,14 @@ router.put("/:userId/groups", async (req, res) => {
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
+    const preserveMutualAidGroups = !!req.body?.preserveMutualAidGroups;
+    if (!(await allowGroupChange(req, res, beforeUser, { set: [...groupIds, ...(req.keptGroupIdsForReplace || [])], preserveMutualAidGroups }))) return;
     const beforeIds = Array.isArray(beforeUser?.groups)
       ? beforeUser.groups.map(String)
       : [];
     const beforeLabels = await resolveGroupLabels(beforeIds);
-    const preserveMutualAidGroups = !!req.body?.preserveMutualAidGroups;
     const writtenIds = await users.setUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
       ...(preserveMutualAidGroups ? { preserveMutualAidGroups: true } : {}),
@@ -1560,12 +1605,14 @@ router.post("/:userId/groups", async (req, res) => {
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
+    const preserveMutualAidGroups = !!req.body?.preserveMutualAidGroups;
+    if (!(await allowGroupChange(req, res, beforeUser, { set: [...groupIds, ...(req.keptGroupIdsForReplace || [])], preserveMutualAidGroups }))) return;
     const beforeIds = Array.isArray(beforeUser?.groups)
       ? beforeUser.groups.map(String)
       : [];
     const beforeLabels = await resolveGroupLabels(beforeIds);
-    const preserveMutualAidGroups = !!req.body?.preserveMutualAidGroups;
     const writtenIds = await users.setUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
       ...(preserveMutualAidGroups ? { preserveMutualAidGroups: true } : {}),
@@ -1606,6 +1653,9 @@ router.post("/:userId/groups/add", async (req, res) => {
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;
+    const targetUser = await requireManageableUser(req, res);
+    if (!targetUser) return;
+    if (!(await allowGroupChange(req, res, targetUser, { add: groupIds }))) return;
     const addedLabels = await resolveGroupLabels(groupIds);
     const out = await users.addUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
@@ -1642,6 +1692,9 @@ router.post("/:userId/groups/remove", async (req, res) => {
     const hasCurrentTemplate = Object.prototype.hasOwnProperty.call(req.body || {}, "currentTemplate");
     const currentTemplate = hasCurrentTemplate ? String(req.body?.currentTemplate || "").trim() : undefined;
     const authUser = req.authentikUser || null;
+    const targetUser = await requireManageableUser(req, res);
+    if (!targetUser) return;
+    if (!(await allowGroupChange(req, res, targetUser, { remove: groupIds }))) return;
     const removedLabels = await resolveGroupLabels(groupIds);
     const out = await users.removeUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
@@ -1678,7 +1731,8 @@ router.put("/:userId/active", async (req, res) => {
   try {
     const isActive = !!req.body?.is_active;
     const authUser = req.authentikUser || null;
-    const beforeUser = await users.getUserById(req.params.userId).catch(() => null);
+    const beforeUser = await requireManageableUser(req, res);
+    if (!beforeUser) return;
     if (
       !isActive &&
       beforeUser &&
@@ -1711,9 +1765,9 @@ router.put("/:userId/active", async (req, res) => {
 router.delete("/:userId", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
-    const before = await users.getUserById(req.params.userId).catch(() => null);
+    const before = await requireManageableUser(req, res);
+    if (!before) return;
     if (
-      before &&
       isNonGlobalAgencyAdmin(authUser) &&
       accessSvc.isSamePortalUser(authUser, before)
     ) {
@@ -1794,17 +1848,50 @@ router.post("/enroll-qr", async (req, res) => {
     const enrollUrl = qrSvc.buildEnrollUrl({ username: canonicalUsername, token: key });
     const qrCode = await qrSvc.generateDisplayQrDataUrl(enrollUrl);
 
-    // iTAK uses a JSON registration payload instead of the tak:// enroll URL,
-    // so build a second QR from the same token for iOS iTAK users.
-    const itakPayload = qrSvc.buildItakEnrollPayload({
-      host: qrSvc.getTakHost(),
+    // Picker formats: what the target user's agency may use (Supported TAK Clients).
+    const settingsSvc = require("../services/settings.service");
+    const viewer = {
+      agencySuffix: accessSvc.resolveAgencySuffixFromUser(targetUser) || "",
+      isGlobalAdmin: false,
+    };
+    const formats = [];
+    // One display QR per distinct payload (every iTAK entry shares one registration id).
+    const qrByPayload = new Map([[enrollUrl, qrCode]]);
+    for (const e of require("../services/deviceLinksEmail.service").enrollFormatEntries({
+      settings: settingsSvc.getSettings() || {},
+      viewer,
+      takHost: qrSvc.getTakHost(),
       username: canonicalUsername,
       token: key,
-      registrationId: crypto.randomUUID(),
-    });
-    const itakQrCode = itakPayload
-      ? await qrSvc.generateDisplayQrDataUrl(itakPayload)
-      : null;
+      enrollUrl,
+    })) {
+      if (!qrByPayload.has(e.qrPayload)) {
+        qrByPayload.set(e.qrPayload, await qrSvc.generateDisplayQrDataUrl(e.qrPayload));
+      }
+      const out = { id: e.id, label: e.label, enrollUrl: e.enrollUrl, qrCode: qrByPayload.get(e.qrPayload) };
+      // iTAK: Copy URL copies its payload; it has no open-in-app URL scheme, so Open In App shows disabled.
+      if (e.canOpen === false) out.canOpen = false;
+      formats.push(out);
+    }
+
+    // ICU video stream (#251): an extra entry when the target user's agency gets a stream
+    // (Settings → Supported TAK Clients → Video Streaming / ICU). Same resolution as Setup My Device.
+    try {
+      const stream = require("../services/videoStreamQr.service").resolveStreamFor(settingsSvc.getSettings() || {}, viewer);
+      if (stream && stream.url) {
+        // Keep the enroll QR as the default entry: with no client entry, add the standard one first.
+        if (!formats.length) formats.push({ id: "standard", label: "Enrollment", enrollUrl, qrCode });
+        formats.push({
+          id: "video-stream",
+          label: "ICU Video Stream",
+          enrollUrl: stream.url,
+          qrCode: await qrSvc.generateDisplayQrDataUrl(stream.url),
+          noExpiry: true,
+        });
+      }
+    } catch (err) {
+      console.warn("[users] video stream QR for enroll modal failed:", err?.message || err);
+    }
 
     // Audit (never store token/key)
     auditSvc.logEvent({
@@ -1813,7 +1900,12 @@ router.post("/enroll-qr", async (req, res) => {
       action: "GENERATE_ENROLLMENT_QR",
       targetType: "user",
       targetId: String(userId),
-      details: { username: canonicalUsername, tokenIdentifier: identifier, expiresAt },
+      details: {
+        username: canonicalUsername,
+        tokenIdentifier: identifier,
+        expiresAt,
+        formats: formats.map((f) => f.id),
+      },
     });
 
     return res.json({
@@ -1824,7 +1916,7 @@ router.post("/enroll-qr", async (req, res) => {
       expiresAt,
       enrollUrl,
       qrCode,
-      itakQrCode,
+      formats,
     });
   } catch (err) {
     console.error("[users] Failed to create enrollment QR:", err?.message || err);
@@ -1889,6 +1981,77 @@ router.post("/preference-qr", async (req, res) => {
     return res.status(500).json({
       ok: false,
       error: err?.message || "Failed to generate preference QR",
+    });
+  }
+});
+
+// Email a user their enrollment and/or preferences link (admin-only, #243).
+// Body: { userId, enroll: bool, pref: bool }. The Users page bulk send calls this once per user.
+router.post("/email-links", async (req, res) => {
+  try {
+    const authUser = req.authentikUser || null;
+    const access = accessSvc.getAgencyAccess(authUser);
+    if (!authUser || (!access.isGlobalAdmin && !access.isAgencyAdmin)) {
+      return res.status(403).json({ ok: false, error: "Admin access required" });
+    }
+
+    const userId = String(req.body?.userId || req.body?.pk || "").trim();
+    if (!userId) {
+      return res.status(400).json({ ok: false, error: "Missing userId" });
+    }
+    const enroll = req.body?.enroll !== false;
+    const pref = req.body?.pref !== false;
+
+    const targetUser = await users.getUserById(userId).catch(() => null);
+    if (!targetUser || targetUser.pk == null) {
+      return res.status(404).json({ ok: false, error: "User not found" });
+    }
+    if (!access.isGlobalAdmin && !accessSvc.isUserInAllowedAgencies(authUser, targetUser)) {
+      return res.status(403).json({ ok: false, error: "You do not have access to that user." });
+    }
+
+    const sent = await require("../services/deviceLinksEmail.service").sendDeviceLinksEmail({
+      targetUser,
+      enroll,
+      pref,
+    });
+
+    // Audit (never store token/key)
+    auditSvc.logEvent({
+      actor: authUser,
+      request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
+      action: "EMAIL_DEVICE_LINKS",
+      targetType: "user",
+      targetId: String(userId),
+      details: {
+        username: String(targetUser.username || "").trim(),
+        email: sent.to,
+        enroll: !!sent.enroll,
+        pref: !!sent.pref,
+        tokenIdentifier: sent.enroll ? sent.enroll.tokenIdentifier : null,
+        expiresAt: sent.enroll ? sent.enroll.expiresAt : null,
+        formats: sent.enroll ? sent.enroll.formats : [],
+      },
+    });
+
+    return res.json({
+      ok: true,
+      email: sent.to,
+      expiresAt: sent.enroll ? sent.enroll.expiresAt : null,
+    });
+  } catch (err) {
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error("[users] Failed to email device links:", err?.message || err);
+    return res.status(status).json({
+      ok: false,
+      error:
+        err?.response?.status
+          ? `Authentik API error (HTTP ${err.response.status})${(() => {
+              const d = err.response.data;
+              const t = typeof d === "string" ? d : d ? JSON.stringify(d) : "";
+              return t ? `: ${t.slice(0, 300)}` : "";
+            })()}`
+          : (err?.message || "Failed to email links"),
     });
   }
 });

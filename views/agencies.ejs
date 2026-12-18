@@ -326,7 +326,7 @@ const AGENCY_STATE_OPTIONS = [
   "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS",
   "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
   "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
-  "WI", "WY", "FED", "OTHER",
+  "WI", "WY", "USA", "FED", "OTHER",
 ];
 /** Same list as Add Agency type dropdown (core + settings extras + Other); PATCH /api/agencies/:index/type */
 const AGENCY_TYPE_OPTIONS = <%- JSON.stringify(Array.isArray(agencyTypeOptions) ? agencyTypeOptions : []) %>;
@@ -745,7 +745,9 @@ function updateAgencyCountyNameLocal(agencyIndex, raw) {
   }
   const editKey = countyEditGroupKeyForAgency(row);
 
+  // State/Federal agencies are not in a county bucket (#235).
   for (const a of agencies) {
+    if (a !== row && isAgencyStateFederal(a)) continue;
     if (countyEditGroupKeyForAgency(a) === editKey) {
       a.county = value;
     }
@@ -762,7 +764,9 @@ function updateAgencyCountyAbbrevLocal(agencyIndex, raw) {
   }
   const editKey = countyEditGroupKeyForAgency(row);
 
+  // State/Federal agencies are not in a county bucket (#235).
   for (const a of agencies) {
+    if (a !== row && isAgencyStateFederal(a)) continue;
     if (countyEditGroupKeyForAgency(a) === editKey) {
       a.countyAbbrev = value;
     }
@@ -1152,7 +1156,7 @@ function renderAgencies(){
       <td class="agencyColorCell agencyDetailCell" data-label="Color">${esc(a.color || "")}</td>
       <td class="agencyActionsCell cardActionsCell">
         <div class="agencyActionsRow cardActionsRow">
-          <button class="btn" type="button"
+          <button class="btn btn-edit" type="button"
             onclick="openEditAgency('${agencyId}')">
             Edit
           </button>
@@ -2410,14 +2414,21 @@ async function finishAgencyAttributesEditing() {
       );
     }
     for (const ch of countyNameChanges) {
+      const single = String(ch.key || "").startsWith("sf:");
+      const label = single
+        ? String(nameSnapshotById[String(ch.agency._id ?? ch.agency.id ?? "")] || ch.agency.name || "Agency")
+        : `${ch.state}, ${ch.oldCounty || "County"}`;
       lines.push(
-        `${ch.state}, ${ch.oldCounty || "County"}: county name ${ch.oldCounty || "(none)"} → ${ch.newVal || "(none)"} (all agencies in this county; county groups renamed)`
+        `${label}: county name ${ch.oldCounty || "(none)"} → ${ch.newVal || "(none)"} (${single ? "this agency only" : "all agencies in this county; county groups renamed"})`
       );
     }
     for (const ch of countyChanges) {
-      const countyLabel = `${ch.agency.county || "County"}, ${ch.agency.state || ""}`;
+      const single = String(ch.key || "").startsWith("sf:");
+      const label = single
+        ? String(nameSnapshotById[String(ch.agency._id ?? ch.agency.id ?? "")] || ch.agency.name || "Agency")
+        : `${ch.agency.county || "County"}, ${ch.agency.state || ""}`;
       lines.push(
-        `${countyLabel}: county abbrev ${ch.oldVal || "(none)"} → ${ch.newVal || "(none)"} (all agencies in this county)`
+        `${label}: county abbrev ${ch.oldVal || "(none)"} → ${ch.newVal || "(none)"} (${single ? "this agency only" : "all agencies in this county"})`
       );
     }
     for (const a of agenciesToUpdate) {
@@ -2580,8 +2591,14 @@ async function finishAgencyAttributesEditing() {
             : data.error?.detail || data.error || "County abbreviation update failed"
         );
       }
-      if (!data.skipped) {
-        const updatedCount = Array.isArray(data.updatedIndexes) ? data.updatedIndexes.length : 0;
+      const failed = Array.isArray(data.failedEnsures) ? data.failedEnsures : [];
+      failed.forEach((f) => {
+        const who = String(f?.name || f?.suffix || "Agency");
+        const why = typeof f?.error === "string" ? f.error : "admin group rename failed";
+        errors.push(`${who} (county abbrev not changed): ${why}`);
+      });
+      const updatedCount = Array.isArray(data.updatedIndexes) ? data.updatedIndexes.length : 0;
+      if (!data.skipped && (updatedCount || !failed.length)) {
         summaries.push(
           `${countyLabel} (county abbrev): ${updatedCount || 1} agenc${updatedCount === 1 ? "y" : "ies"}, admin groups ${data.groupRenamed ? "renamed" : "ensured"}`
         );
@@ -3756,7 +3773,7 @@ if (addForm) {
     display: flex;
     flex-direction: column;
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: var(--radius-lg);
     background: var(--panel);
     overflow: hidden;
   }
@@ -3915,7 +3932,7 @@ if (addForm) {
 #accessGroupsBox.groupsBox {
   border: 1px solid var(--line);
   background: var(--panel);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 10px;
 }
 #accessGroupsInner.groupsInner {
@@ -3931,7 +3948,7 @@ if (addForm) {
   align-items: center;
   gap: 8px;
   padding: 6px 8px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   cursor: pointer;
   user-select: none;
   break-inside: avoid;
@@ -3983,7 +4000,7 @@ input.readonly {
 #usernameTokenConfirmOverlay .usernameTokenChangeCard {
   border: 1px solid var(--line);
   background: color-mix(in srgb, var(--panel) 85%, transparent);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 14px 16px;
 }
 
@@ -4065,7 +4082,7 @@ input.readonly {
   align-items: start;
   padding: 12px 14px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--panel);
   transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
@@ -4149,7 +4166,7 @@ input.readonly {
 #usernameTokenConfirmOverlay .usernameTokenRevokeCard {
   border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--line));
   background: color-mix(in srgb, var(--danger) 10%, var(--panel));
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 14px 16px;
 }
 
@@ -4360,7 +4377,7 @@ input.readonly {
   justify-content: space-between;
   gap: 8px;
   padding: 6px 8px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
 }
 
 #editAgencyOverlay .editAgencyAdminItem:hover {

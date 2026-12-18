@@ -88,6 +88,7 @@ function applyUserColumnAttrs(r, attrs) {
     agency_name: r.agency_name,
     agency_abbreviation: r.agency_abbreviation,
     agency_color: r.agency_color,
+    agency_id: r.agency_id,
     badge_number: r.badge_number,
     role: r.role,
     radio_callsign: r.radio_callsign,
@@ -217,6 +218,9 @@ function sortSql(sortKey, sortDir, params = []) {
   return `lower(username) ${dir}`;
 }
 
+// Optional `client`: pass the transaction client when called inside
+// db.withTransaction, so the transaction never waits on a second pool
+// connection (#244: 8 such transactions froze the worker's pool of 8).
 async function attachGroups(users, client = null) {
   if (!users.length) return users;
   const ids = users.map((u) => u.id);
@@ -509,6 +513,14 @@ async function getGroupsByNames(names) {
   return r.rows.map(rowToGroup);
 }
 
+/** True when any group name contains `;`, `|` or `,` (the X-Authentik-Groups separators). */
+async function hasGroupNamesWithSeparators() {
+  const r = await db.query(
+    `SELECT EXISTS (SELECT 1 FROM groups WHERE pending_delete = false AND name ~ '[;|,]') AS found`
+  );
+  return !!(r.rows[0] && r.rows[0].found);
+}
+
 async function getGroupById(id, client = null) {
   const raw = String(id || "").trim();
   if (!raw) return null;
@@ -534,6 +546,27 @@ async function getGroupById(id, client = null) {
       [raw]
     );
   }
+  return r.rows[0] ? rowToGroup(r.rows[0]) : null;
+}
+
+/**
+ * Agency admin group stamped with this permanent agency id (attribute
+ * agency_id). Prefers a live synced *-AgencyAdmin row when several match.
+ */
+async function getAgencyAdminGroupByAgencyId(agencyId) {
+  const id = String(agencyId || "").trim().toLowerCase();
+  if (!id) return null;
+  const r = await db.query(
+    `SELECT * FROM groups
+     WHERE lower(attributes->>'agency_id') = $1
+       AND pending_delete = false
+     ORDER BY (lower(name) LIKE '%-agencyadmin') DESC,
+              (authentik_pk IS NOT NULL) DESC,
+              (sync_status = 'ok') DESC,
+              updated_at DESC NULLS LAST
+     LIMIT 1`,
+    [id]
+  );
   return r.rows[0] ? rowToGroup(r.rows[0]) : null;
 }
 
@@ -903,10 +936,10 @@ async function insertLocalUser({ username, name, email, path, attributes, isActi
       radio_callsign, current_template, created_template, created_at_attr, created_method,
       created_by_username, created_by_display_name, mutual_aid, mutual_aid_type, mutual_aid_group,
       integration_type, integration_scope, integration_title, tak_integration_group, state, county,
-      tak_portal_hidden, sync_status
+      tak_portal_hidden, agency_id, sync_status
     ) VALUES (
       $1,$2,$3,$4,$5,$6::jsonb,
-      $7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,'pending'
+      $7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,'pending'
     ) RETURNING *`,
     [
       username, name || null, email || null, !!isActive, path || null, JSON.stringify(attributes || {}),
@@ -915,6 +948,7 @@ async function insertLocalUser({ username, name, email, path, attributes, isActi
       cols.created_by_username, cols.created_by_display_name, cols.mutual_aid, cols.mutual_aid_type, cols.mutual_aid_group,
       cols.integration_type, cols.integration_scope, cols.integration_title, cols.tak_integration_group, cols.state, cols.county,
       !!cols.tak_portal_hidden,
+      cols.agency_id,
     ]
   );
   return rowToUser(r.rows[0]);
@@ -1132,6 +1166,7 @@ async function updateLocalUser(id, patch, client) {
       pending_delete = COALESCE($15, pending_delete),
       sync_status = COALESCE($16, sync_status),
       tak_portal_hidden = CASE WHEN $6::jsonb IS NULL THEN tak_portal_hidden ELSE $17 END,
+      agency_id = COALESCE($19, agency_id),
       updated_at = now()
      WHERE id = $1
      RETURNING *`,
@@ -1148,6 +1183,7 @@ async function updateLocalUser(id, patch, client) {
       patch.sync_status || "pending",
       patch.attributes ? !!cols.tak_portal_hidden : null,
       nextUsername,
+      patch.attributes ? cols.agency_id : null,
     ]
   );
   const user = rowToUser(r.rows[0]);
@@ -1159,20 +1195,64 @@ async function updateLocalUser(id, patch, client) {
  * Re-key users.agency (+ attributes.agency) when an agency username token changes.
  * Does not change usernames.
  */
-async function updateUsersAgencySuffixColumn(oldSuffix, newSuffix) {
+async function updateUsersAgencySuffixColumn(oldSuffix, newSuffix, agencyId) {
   const oldSfx = String(oldSuffix || "").trim().toLowerCase();
   const newSfx = String(newSuffix || "").trim().toLowerCase();
   if (!oldSfx || !newSfx || oldSfx === newSfx) return [];
+  const aid = String(agencyId || "").trim().toLowerCase() || null;
+  // agency_id (permanent agency id) is stamped too when known, so it never
+  // drifts from the suffix; without one the existing value is kept.
   const r = await db.query(
     `UPDATE users SET
        agency = $1,
-       attributes = jsonb_set(COALESCE(attributes, '{}'::jsonb), '{agency}', to_jsonb($1::text), true),
+       agency_id = COALESCE($3::text, agency_id),
+       attributes = CASE WHEN $3::text IS NULL
+         THEN jsonb_set(COALESCE(attributes, '{}'::jsonb), '{agency}', to_jsonb($1::text), true)
+         ELSE jsonb_set(
+           jsonb_set(COALESCE(attributes, '{}'::jsonb), '{agency}', to_jsonb($1::text), true),
+           '{agency_id}', to_jsonb($3::text), true)
+         END,
        sync_status = 'pending',
        updated_at = now()
      WHERE pending_delete = false
        AND lower(agency) = $2
      RETURNING id, authentik_pk, username, attributes`,
-    [newSfx, oldSfx]
+    [newSfx, oldSfx, aid]
+  );
+  return r.rows;
+}
+
+/**
+ * Agency colour change: set users.agency_color (+ attributes.agency_color) for
+ * every user of the agency whose colour differs. Runs on the caller's
+ * transaction client so the outbox rows go in with it. Returns the full
+ * merged attributes per user (Authentik replaces the attributes map).
+ */
+async function updateUsersAgencyColorColumn(agencySuffix, color, client, overrides) {
+  const sfx = String(agencySuffix || "").trim().toLowerCase();
+  const c = String(color || "").trim();
+  if (!sfx || !c) return [];
+  const q = client || db;
+  // Users on a template with a colour override keep the override; everyone
+  // else (including Manual Group Selection) gets the agency colour.
+  const r = await q.query(
+    `UPDATE users u SET
+       agency_color = t.c,
+       attributes = jsonb_set(COALESCE(u.attributes, '{}'::jsonb), '{agency_color}', to_jsonb(t.c), true),
+       sync_status = 'pending',
+       updated_at = now()
+     FROM (
+       SELECT id, COALESCE(
+                $3::jsonb ->> lower(btrim(COALESCE(NULLIF(btrim(current_template), ''), attributes->>'current_template', ''))),
+                $1::text
+              ) AS c
+       FROM users
+       WHERE pending_delete = false AND lower(agency) = $2
+     ) t
+     WHERE u.id = t.id
+       AND COALESCE(u.attributes->>'agency_color', '') <> t.c
+     RETURNING u.id, u.authentik_pk, u.username, u.attributes`,
+    [c, sfx, JSON.stringify(overrides && typeof overrides === "object" ? overrides : {})]
   );
   return r.rows;
 }
@@ -1437,6 +1517,7 @@ module.exports = {
   getGroupsByPks,
   getGroupsByPksForShare,
   getGroupsByNames,
+  hasGroupNamesWithSeparators,
   getGroupById,
   searchUsersPaged,
   listUsersByAgencyName,
@@ -1469,6 +1550,7 @@ module.exports = {
   hiddenUserPrefixes,
   hiddenGroupPrefixes,
   hiddenUserClause,
+  userPathClause,
   hiddenGroupClause,
   listUserPksByAgencySuffixes,
   listUserPksByGroupIds,
@@ -1479,4 +1561,6 @@ module.exports = {
   updateUsersAgencyNameColumn,
   updateUsersAgencyAbbreviationColumn,
   updateUsersAgencySuffixColumn,
+  updateUsersAgencyColorColumn,
+  getAgencyAdminGroupByAgencyId,
 };

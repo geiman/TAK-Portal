@@ -12,6 +12,7 @@ const agencyAbbrevRenameSvc = require("../services/agencyAbbrevRename.service");
 const agencyUsernameTokenRenameSvc = require("../services/agencyUsernameTokenRename.service");
 const agencyNameRenameSvc = require("../services/agencyNameRename.service");
 const countyNameRenameSvc = require("../services/countyNameRename.service");
+const agencyCountyScope = require("../services/agencyCountyScope.service");
 const stateCodeRenameSvc = require("../services/stateCodeRename.service");
 const agencyActiveSvc = require("../services/agencyActive.service");
 const agencyDeleteSvc = require("../services/agencyDelete.service");
@@ -19,6 +20,7 @@ const userRequestsSvc = require("../services/userRequests.service");
 const autoCreateGroupsSvc = require("../services/autoCreateGroups.service");
 const autoCreateDataSyncSvc = require("../services/autoCreateDataSync.service");
 const agencyAdminGroupSvc = require("../services/agencyAdminGroup.service");
+const agencyColorPropagateSvc = require("../services/agencyColorPropagate.service");
 const upload = multer({ storage: multer.memoryStorage() });
 
 function getAgencyAdminGroupName(agency) {
@@ -166,7 +168,7 @@ const ALLOWED_STATES = new Set([
   "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS",
   "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
   "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
-  "WI", "WY", "FED", "OTHER",
+  "WI", "WY", "USA", "FED", "OTHER",
 ]);
 
 // Basic agencies list (raw)
@@ -573,6 +575,11 @@ async function createAgencyFromPayload(body, opts = {}) {
   }
 
   if (!(await isStillRunning(opts))) throw stoppedError("nothing was created");
+
+  // Permanent id first: the admin group is stamped with it on create. Only
+  // after the plan check: the id is new each call, so the approved plan
+  // (from a dry run) can't contain it.
+  store.ensureAgencyId(a);
 
   let adminGroupResult = null;
   try {
@@ -1021,6 +1028,7 @@ router.post("/import-csv", upload.single("file"), async (req, res) => {
         continue;
       }
 
+      store.ensureAgencyId(candidate);
       try {
         await ensureAgencyAdminGroupExists(candidate);
         // Groups must exist before Data Sync missions are created.
@@ -1094,7 +1102,7 @@ router.post("/import-csv", upload.single("file"), async (req, res) => {
   }
 });
 
-router.patch("/:index/color", (req, res) => {
+router.patch("/:index/color", async (req, res) => {
   const idx = Number(req.params.index);
   const agencies = store.load();
   if (!Number.isInteger(idx) || !agencies[idx]) {
@@ -1119,16 +1127,27 @@ router.patch("/:index/color", (req, res) => {
   agencies[idx] = { ...agency, color: raw };
   store.save(agencies);
 
+  // Users carry agency_color too; keep them in step (#230).
+  let usersUpdated = 0;
+  let usersError = null;
+  try {
+    const out = await agencyColorPropagateSvc.propagateAgencyColorToUsers(agency.suffix, raw);
+    usersUpdated = out.usersUpdated;
+  } catch (err) {
+    usersError = err?.message || String(err);
+    console.warn("[agencies] colour update for users failed:", usersError);
+  }
+
   auditSvc.logEvent({
     actor: req.authentikUser || null,
     request: { method: req.method, path: req.originalUrl || req.path, ip: req.ip },
     action: "UPDATE_AGENCY_COLOR",
     targetType: "agency",
     targetId: String(agency.suffix || ""),
-    details: { before, after: raw },
+    details: { before, after: raw, usersUpdated, ...(usersError ? { usersError } : {}) },
   });
 
-  res.json({ success: true, color: raw });
+  res.json({ success: true, color: raw, usersUpdated });
 });
 
 router.patch("/:index/type", (req, res) => {
@@ -1497,6 +1516,8 @@ router.put("/:index", async (req, res) => {
 
   const existing = agencies[idx];
   const a = normalizeAgency(req.body || {});
+  // normalizeAgency builds a fresh object; the permanent id never comes from the body.
+  if (existing.id) a.id = existing.id;
   // Preserve allowedAdminGroupIds if not sent in body (main edit form does not send them)
   if (!Array.isArray(req.body?.allowedAdminGroupIds)) {
     a.allowedAdminGroupIds = Array.isArray(existing.allowedAdminGroupIds) ? existing.allowedAdminGroupIds : [];
@@ -1564,6 +1585,25 @@ router.put("/:index", async (req, res) => {
   res.json({ success: true });
 });
 
+function errorText(err, fallback) {
+  const d = err?.response?.data;
+  const msg = (d && (d.detail || d.error)) || d || err?.message || fallback;
+  return typeof msg === "string" ? msg : JSON.stringify(msg);
+}
+
+/**
+ * patchGroupNameAndCn writes the local row before waiting on Authentik, so a
+ * throw can still mean the rename went through (queued for retry). Re-read it.
+ */
+async function adminGroupNowNamed(group, desiredName) {
+  try {
+    const now = await directoryRepo.getGroupById(group.uuid || group.id || group.pk);
+    return String(now?.name || "") === desiredName;
+  } catch {
+    return false;
+  }
+}
+
 // Update county abbreviation for an agency and rename its admin group accordingly.
 router.put("/:index/county-abbrev", async (req, res) => {
   try {
@@ -1575,7 +1615,7 @@ router.put("/:index/county-abbrev", async (req, res) => {
 
     const raw = String(req.body?.countyAbbrev || "").trim().toUpperCase();
     const agency = agencies[idx];
-    const allowEmpty = !!agency?.stateFederalAgency;
+    const allowEmpty = agencyCountyScope.isStateFederalAgency(agency);
     if (!raw) {
       if (!allowEmpty) {
         return res.status(400).json({ error: "County abbreviation is required" });
@@ -1594,23 +1634,11 @@ router.put("/:index/county-abbrev", async (req, res) => {
     const oldCountyAbbrev = String(agency.countyAbbrev || "").trim().toUpperCase();
     const newCountyAbbrev = raw;
 
-    // Normalize target county/state for matching
-    const targetCounty = String(agency.county || "").trim().toLowerCase();
-    const targetState = String(agency.state || "").trim().toUpperCase();
-
-    const matchingIndexes = [];
-    if (!newCountyAbbrev) {
-      // Clearing abbrev (State/Federal only): update this agency alone so peers keep theirs.
-      matchingIndexes.push(idx);
-    } else {
-      for (let i = 0; i < agencies.length; i++) {
-        const ag = agencies[i];
-        if (!ag) continue;
-        const c = String(ag.county || "").trim().toLowerCase();
-        const s = String(ag.state || "").trim().toUpperCase();
-        if (c === targetCounty && s === targetState) matchingIndexes.push(i);
-      }
-    }
+    // Clearing (State/Federal only) changes this agency alone. Setting changes the local
+    // agencies sharing this county; a State/Federal agency or blank county stays alone (#235).
+    const matchingIndexes = !newCountyAbbrev
+      ? [idx]
+      : agencyCountyScope.countyPeerIndexes(agencies, idx);
 
     const allAlreadySet = matchingIndexes.every((i) => {
       const prev = String(agencies[i]?.countyAbbrev || "").trim().toUpperCase();
@@ -1650,40 +1678,54 @@ router.put("/:index/county-abbrev", async (req, res) => {
         // Legacy pattern with no county abbreviation in name
         candidates.push(`authentik-${gp}-AgencyAdmin`);
 
-        let renamedThis = false;
-        for (const oldName of candidates) {
-          if (oldName === desiredName) continue;
-          const g = await getGroupByNameUnfiltered(oldName);
-          if (g && g.pk != null) {
-            try {
-              const detail = String(ag?.name || "").trim();
-              await groupsService.patchGroupNameAndCn(g.pk, desiredName, {
-                skipActionLock: true,
-                attributes: {
-                  created_type: "Agency",
-                  created_type_detail: detail || null,
-                  description: `Agency admin group for ${detail || gp}`,
-                },
-              });
-              renamedThis = true;
-              anyRenamed = true;
-              break;
-            } catch (e) {
-              // If rename fails, fall through to create/ensure below.
-            }
+        // By agency_id first (survives a rename made in Authentik), then old names.
+        const found = await agencyAdminGroupSvc.findAgencyAdminGroup(ag, {
+          names: candidates.filter((n) => n !== desiredName),
+        });
+        const g = found?.group;
+        if (g && g.pk != null) {
+          let renameError = null;
+          try {
+            const detail = String(ag?.name || "").trim();
+            await groupsService.patchGroupNameAndCn(g.pk, desiredName, {
+              skipActionLock: true,
+              attributes: {
+                created_type: "Agency",
+                created_type_detail: detail || null,
+                description: `Agency admin group for ${detail || gp}`,
+                ...agencyAdminGroupSvc.agencyAdminGroupAttributes(ag),
+              },
+            });
+          } catch (e) {
+            renameError = e;
           }
-        }
-
-        if (!renamedThis) {
-          // Ensure the admin group exists for this agency (idempotent, best-effort).
+          if (renameError && !(await adminGroupNowNamed(g, desiredName))) {
+            // #236: the populated admin group kept its old name. Never create an
+            // empty group under the new name and never save the new abbreviation
+            // for this agency: its admins would resolve to the empty group.
+            failedEnsures.push({
+              index: i,
+              suffix: String(ag.suffix || ""),
+              name: String(ag.name || ""),
+              group: String(g.name || ""),
+              error: errorText(renameError, "Failed to rename agency admin group"),
+            });
+            continue;
+          }
+          // Renamed, or renamed locally with the Authentik patch still retrying.
+          anyRenamed = true;
+        } else {
+          // No admin group to rename: create one under the new name.
           try {
             await ensureAgencyAdminGroupExists({ ...ag, countyAbbrev: newCountyAbbrev });
           } catch (err) {
             failedEnsures.push({
               index: i,
               suffix: String(ag.suffix || ""),
-              error: err?.response?.data || err?.message || "Failed to ensure agency admin group",
+              name: String(ag.name || ""),
+              error: errorText(err, "Failed to ensure agency admin group"),
             });
+            continue;
           }
         }
       }
@@ -1716,6 +1758,7 @@ router.put("/:index/county-abbrev", async (req, res) => {
       success: true,
       groupRenamed: anyRenamed,
       countyAbbrev: newCountyAbbrev,
+      updatedIndexes,
       failedEnsures,
     });
   } catch (err) {

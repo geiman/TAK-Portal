@@ -482,7 +482,8 @@ assert.doesNotMatch(
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hub-orphan-"));
   fs.mkdirSync(path.join(tmp, "api/common/hub"), { recursive: true });
-  fs.mkdirSync(path.join(tmp, "app/plugins/replay"), { recursive: true });
+  fs.mkdirSync(path.join(tmp, "api/stateful/lib"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "api/stateful/lib/replay-recorder.ts"), "export {};\n");
   fs.writeFileSync(
     path.join(tmp, "api/common/hub/index.ts"),
     [
@@ -529,6 +530,7 @@ assert.doesNotMatch(
 }
 
 // TS2353 case: cots.ts still passes replay but SubmitCotsRequest lacks it (no Replay plugin).
+// Replay is gone, so the leftover cots wiring is stripped; the hub field is never added back.
 {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hub-cots-replay-mismatch-"));
   fs.mkdirSync(path.join(tmp, "api/common/hub"), { recursive: true });
@@ -552,14 +554,12 @@ assert.doesNotMatch(
       "",
     ].join("\n")
   );
-  const notes = pluginPatch.repairOrphanedHubReplay(tmp);
-  assert.ok(notes.some((n) => /replay field inside SubmitCotsRequest/.test(n)));
-  assert.match(
-    fs.readFileSync(path.join(tmp, "api/common/hub/index.ts"), "utf8"),
-    /ifPooled\?: boolean;\n    replay\?: boolean;\n\};/
-  );
-  const alignNotes = pluginAlign.repairOrphanedHubReplay(tmp);
-  assert.ok(Array.isArray(alignNotes));
+  const notes = pluginPatch.repairReplayDriftArtifacts(tmp);
+  assert.ok(!notes.some((n) => /replay field inside SubmitCotsRequest/.test(n)), "no hub field without Replay");
+  assert.doesNotMatch(fs.readFileSync(path.join(tmp, "api/common/hub/index.ts"), "utf8"), /replay/);
+  assert.doesNotMatch(fs.readFileSync(path.join(tmp, "api/stateful/routes/cots.ts"), "utf8"), /replay/);
+  const alignNotes = pluginAlign.repairReplayDriftArtifacts(tmp);
+  assert.deepStrictEqual(alignNotes, [], "align copy agrees: nothing left to change");
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 assert.ok(!ids.includes("lightning"));
@@ -1447,7 +1447,8 @@ assert.match(installAligned, /lib\/vendor\/pdfjs/);
 assert.match(installAligned, /git -C .* restore /);
 const wrapPull = marketplace.marketplaceWrapGitPullScript();
 assert.match(wrapPull, /app\/package-lock\.json/);
-assert.match(wrapPull, /git -C "\$CT".*pull/);
+assert.match(wrapPull, /G\(\) \{ git -C "\$CT"/);
+assert.match(wrapPull, /^G pull /m);
 assert.match(wrapPull, /ensure_marketplace_host_npm_deps "\$CT"/);
 assert.match(wrapPull, /pdfjs-dist/);
 assert.match(wrapPull, /lib\/vendor\/pdfjs/);
@@ -1859,6 +1860,60 @@ assertOnboardValidation()
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
+// CloudTAK 14.5+ ships its own core plugins in app/src/plugins (basemaps, chats, ..., index.ts).
+// They are not Marketplace plugins: the scan must not list them and no removal may delete them.
+{
+  const { spawnSync } = require("child_process");
+  const toBash = (p) => (process.platform === "win32" ? p.replace(/^([A-Za-z]):/, (_, d) => "/" + d.toLowerCase()).replace(/\\/g, "/") : p);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ctm-core-"));
+  const ct = path.join(tmp, "CloudTAK");
+  const w = (rel, body) => {
+    fs.mkdirSync(path.dirname(path.join(ct, rel)), { recursive: true });
+    fs.writeFileSync(path.join(ct, rel), body);
+  };
+  w("api/package.json", "{}");
+  w("app/src/plugins/index.ts", "export const corePlugins = [];\n");
+  w("app/src/plugins/types.ts", "export {};\n");
+  w("app/src/plugins/basemaps/index.ts", "export default {};\n");
+  w("app/src/plugins/routes/index.ts", "export default {};\n");
+  w("app/plugins/README.md", "# plugins\n");
+  const git = (...args) => spawnSync("git", ["-C", ct, "-c", "user.email=test@example.com", "-c", "user.name=test", ...args], { encoding: "utf8" });
+  assert.strictEqual(git("init", "-q").status, 0);
+  git("add", "-A");
+  assert.strictEqual(git("commit", "-qm", "core").status, 0);
+  // Untracked: a real Marketplace plugin, and an old Marketplace copy left in app/src/plugins.
+  w("app/plugins/myplug/index.ts", "export default {};\n");
+  w("app/src/plugins/oldcopy/index.ts", "export default {};\n");
+  const CT = toBash(ct);
+  const scanNames = () => {
+    const r = spawnSync("bash", ["-c", marketplace.scanRemoteScript(CT, [], {})], { encoding: "utf8" });
+    return [...String(r.stdout).matchAll(/^PLUGIN\t([^\t]+)\t/gm)].map((m) => m[1]).sort();
+  };
+  assert.deepStrictEqual(scanNames(), ["myplug", "oldcopy"], "core plugins (basemaps, routes, index.ts, types.ts) are not listed");
+  // Uninstall removal keeps a same-named core plugin and still clears untracked copies.
+  const remove = (dest) =>
+    spawnSync("bash", ["-c", `CT=${JSON.stringify(CT)}\nDEST=${JSON.stringify(dest)}\n${marketplace.pluginRemoveBash()}\nremove_plugin_dest_all_layouts "$DEST"; echo rc=$?`], { encoding: "utf8" });
+  let rr = remove("routes");
+  assert.match(rr.stdout, /keeping CloudTAK core path .*app\/src\/plugins\/routes/);
+  assert.match(rr.stdout, /rc=0/, "keeping core is not a failure");
+  assert.ok(fs.existsSync(path.join(ct, "app/src/plugins/routes/index.ts")), "core plugin never deleted");
+  rr = remove("oldcopy");
+  assert.ok(!fs.existsSync(path.join(ct, "app/src/plugins/oldcopy")), "untracked old copy is removed");
+  // The helper's rm-plugin follows the same rule.
+  const helper = path.join(__dirname, "..", "host-helpers", "marketplace-helper");
+  const hr = spawnSync("bash", [helper, "rm-plugin", CT, "basemaps"], { encoding: "utf8" });
+  assert.strictEqual(hr.status, 0, hr.stderr);
+  assert.match(hr.stdout, /kept .*app\/src\/plugins\/basemaps \(part of CloudTAK\)/);
+  assert.ok(fs.existsSync(path.join(ct, "app/src/plugins/basemaps/index.ts")));
+  // Without git: app/src/plugins is CloudTAK's when its index.ts declares corePlugins.
+  fs.rmSync(path.join(ct, ".git"), { recursive: true, force: true });
+  w("app/src/plugins/oldcopy/index.ts", "export default {};\n");
+  assert.deepStrictEqual(scanNames(), ["myplug"], "no git: everything under a corePlugins app/src/plugins is core");
+  rr = remove("basemaps");
+  assert.ok(fs.existsSync(path.join(ct, "app/src/plugins/basemaps/index.ts")), "no git: core plugin still kept");
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
 // Orphaned plugin container (overlay already gone, e.g. "Found orphan containers (cloudtak-print)"):
 // uninstall removes the catalog's declared service by compose labels; CloudTAK core services never.
 {
@@ -1895,5 +1950,41 @@ assertOnboardValidation()
   const svcSrc = fs.readFileSync(path.join(__dirname, "..", "services", "cloudtakMarketplace.service.js"), "utf8");
   assert.match(svcSrc, /'cleanup_plugin_runtime "\$plugin_id" "\$target_ct" "\$compose_svc_hint"'/);
   assert.match(svcSrc, /pluginServices: pluginComposeServices\(plugin, installedRow\)/);
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+// #217: uninstall also removes the plugin's image by name, containers still built from it, and
+// never-started `compose run` leftovers (state Created).
+{
+  const { spawnSync } = require("child_process");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ctm-image-"));
+  const stack = path.join(tmp, "CloudTAK");
+  fs.mkdirSync(stack);
+  fs.writeFileSync(path.join(stack, "docker-compose.yml"), "services:\n  api:\n    image: x\n");
+  const bin = path.join(tmp, "bin");
+  fs.mkdirSync(bin);
+  const log = path.join(tmp, "cli.log");
+  const mock = [
+    "#!/bin/bash",
+    `echo "$*" >> "${log}"`,
+    'case "$1" in',
+    '  ps) case "$*" in *service=cloudtak-print*) echo cid-print ;; *ancestor=*) echo cid-leftover ;; *oneoff=True*) echo cid-run ;; esac ;;',
+    '  inspect) case "$*" in *Config.Image*) echo cloudtak-cloudtak-print:latest ;; *) echo sha256:img-1 ;; esac ;;',
+    "esac",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(bin, "docker"), mock, { mode: 0o755 });
+  const r = spawnSync("bash", ["-c", `${marketplace.pluginRuntimeCleanupBash()}\ncleanup_plugin_runtime print "${stack}" "cloudtak-print"`], {
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    encoding: "utf8",
+  });
+  assert.strictEqual(r.status, 0, r.stderr);
+  const calls = fs.readFileSync(log, "utf8");
+  assert.match(calls, /^rm -f cid-print$/m);
+  assert.match(calls, /^rm -f cid-leftover$/m, "other containers built from the plugin image are removed");
+  assert.match(calls, /^rm -f cid-run$/m, "stopped compose run container removed");
+  assert.match(calls, /^rmi cloudtak-cloudtak-print:latest$/m, "image removed by name");
+  assert.match(calls, /^rmi sha256:img-1$/m, "image removed by id");
+  assert.match(r.stdout, /Removing plugin image cloudtak-cloudtak-print:latest/);
   fs.rmSync(tmp, { recursive: true, force: true });
 }

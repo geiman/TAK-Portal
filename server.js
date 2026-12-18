@@ -52,25 +52,6 @@ const {
 
 const app = express();
 
-const FONT_FAMILY_OPTIONS = new Set([
-  "system-ui, -apple-system, Segoe UI, Roboto, sans-serif",
-  'system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
-  "Arial, Helvetica, sans-serif",
-  '"Helvetica Neue", Helvetica, Arial, sans-serif',
-  "Verdana, Geneva, sans-serif",
-  '"Trebuchet MS", Helvetica, sans-serif',
-  "Tahoma, Geneva, sans-serif",
-  "Georgia, serif",
-  '"Times New Roman", Times, serif',
-  "Garamond, serif",
-  '"Palatino Linotype", "Book Antiqua", Palatino, serif',
-  '"Courier New", Courier, monospace',
-  '"Lucida Console", Monaco, monospace',
-]);
-
-const DEFAULT_SITE_FONT_FAMILY =
-  "system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
-
 // Expose version to all EJS views (e.g. sidebar).
 // `version` stays the last stable release so update checks and 1.4.9 installs
 // are unchanged. `beta-version` is only present on post-stable builds.
@@ -111,6 +92,9 @@ const parseFormBody = express.urlencoded({ extended: true });
 app.use((req, res, next) => (isApiV1MountPath(req.path) ? next() : parseJsonBody(req, res, next)));
 app.use((req, res, next) => (isApiV1MountPath(req.path) ? next() : parseFormBody(req, res, next)));
 app.use(express.static(path.join(__dirname, "public")));
+// Fonts also under /public/* so anonymous public pages (request access, locator)
+// get them through the documented Caddy public bypass, which allows /public/*.
+app.use("/public/fonts", express.static(path.join(__dirname, "public", "fonts"), { maxAge: "30d" }));
 // Rate limit every route below (static assets above are exempt).
 app.use(require("./services/rateLimit").createApiRateLimiter());
 app.use("/branding", express.static(path.join(__dirname, "data", "branding")));
@@ -305,16 +289,8 @@ app.use((req, res, next) => {
     const defaultTheme = String(settings?.DEFAULT_THEME_MODE || "dark")
       .trim()
       .toLowerCase();
-    const rawPrimaryButtonColor = String(
-      settings?.PRIMARY_BUTTON_COLOR || ""
-    ).trim();
-    const primaryButtonColor = /^#[0-9a-fA-F]{6}$/.test(rawPrimaryButtonColor)
-      ? rawPrimaryButtonColor
-      : "";
-    const rawSiteFontFamily = String(settings?.SITE_FONT_FAMILY || "").trim();
-    const siteFontFamily = FONT_FAMILY_OPTIONS.has(rawSiteFontFamily)
-      ? rawSiteFontFamily
-      : "";
+    // PRIMARY_BUTTON_COLOR / SITE_FONT_FAMILY from older versions are ignored:
+    // the accent is per device (appearance menu) and the font is fixed.
     res.locals.settings = settings || {};
     res.locals.teamColorLabels = prefPkgSvc.buildTeamColorLabelMap(settings || {});
     res.locals.roleLabels = prefPkgSvc.buildRoleLabelMap(settings || {});
@@ -328,8 +304,6 @@ app.use((req, res, next) => {
         .toUpperCase() || "TAK";
     res.locals.serverAbbrev = serverAbbrev;
     res.locals.portalTitle = `${serverAbbrev} Portal`;
-    res.locals.primaryButtonColor = primaryButtonColor;
-    res.locals.siteFontFamily = siteFontFamily;
     res.locals.currentPath = (req.path || "/").replace(/\/+$/, "") || "/";
     res.locals.pageTitle = pageTitleForPath(
       res.locals.currentPath,
@@ -346,8 +320,6 @@ app.use((req, res, next) => {
     res.locals.brandLogoUrl = "";
     res.locals.serverAbbrev = "TAK";
     res.locals.portalTitle = "TAK Portal";
-    res.locals.primaryButtonColor = "";
-    res.locals.siteFontFamily = "";
     res.locals.currentPath = (req.path || "/").replace(/\/+$/, "") || "/";
     res.locals.pageTitle = pageTitleForPath(
       res.locals.currentPath,
@@ -753,7 +725,23 @@ app.get("/api/custom-clients/file/:id", (req, res) => {
 });
 
 // Hosted ATAK client APK for Setup My Device (same audience as plugin downloads).
-app.get("/api/atak/download", (req, res) => sendHostedAtakApk(req, res));
+// Signed-in download: ATAK must be visible to this user (Supported TAK Clients mode / agencies).
+app.get("/api/atak/download", async (req, res) => {
+  const user = req.authentikUser;
+  if (user && user.username) {
+    try {
+      const clientVisibility = require("./services/clientVisibility.service");
+      const localUser = await usersSvc.getLocalUserForAuth(user).catch(() => null);
+      const viewer = clientVisibility.viewerFor(user, localUser);
+      if (!clientVisibility.isClientVisibleTo(settingsSvc.getSettings() || {}, "atak", viewer)) {
+        return res.status(403).json({ error: "This client is not available to your agency." });
+      }
+    } catch (err) {
+      return res.status(500).json({ error: toSafeApiError(err) });
+    }
+  }
+  return sendHostedAtakApk(req, res);
+});
 
 // Public (Caddy @public `/public/*`) copy for mutual-aid packet QR / anonymous install.
 app.get(atakApkSvc.PUBLIC_DOWNLOAD_PATH, (req, res) =>
@@ -1139,6 +1127,7 @@ app.get("/users", requirePermission("page.users"), async (req, res) => {
   return res.render("users", {
     pendingUserRequestsCount,
     dataPackageAvailable: enrollmentPkg.isDataPackageAvailable(),
+    emailEnabled: emailSvc.isEmailEnabled(),
     viewerAgencySuffix,
   });
 });
@@ -1530,7 +1519,39 @@ app.get("/setup-my-device", async (req, res) => {
   }
   const locateConfigSvc = require("./services/locateConfig.service");
   const takSshSvc = require("./services/takSsh.service");
+  // Which Supported TAK Clients this user may see (Off / Selected Agencies / All Agencies).
+  const clientVisibilitySvc = require("./services/clientVisibility.service");
+  let clientVisibility = [];
+  try {
+    const localUserForClients =
+      u && u !== "bootstrap" ? await usersSvc.getLocalUserForAuth(user).catch(() => null) : null;
+    clientVisibility = clientVisibilitySvc.visibleClientsFor(
+      settingsSvc.getSettings() || {},
+      clientVisibilitySvc.viewerFor(user, localUserForClients)
+    );
+  } catch (err) {
+    console.warn("[setup-my-device] client visibility failed:", err?.message || err);
+    clientVisibility = [];
+  }
+  // ICU video stream QR (#251): shown when the user's agency (or global) has one.
+  // Admins configure it in Settings > Supported TAK Clients. The URL is fetched on click.
+  let videoStream = { available: false };
+  try {
+    const videoStreamSvc = require("./services/videoStreamQr.service");
+    const localUserForStream =
+      u && u !== "bootstrap" ? await usersSvc.getLocalUserForAuth(user).catch(() => null) : null;
+    videoStream = {
+      available: videoStreamSvc.isAvailableFor(
+        settingsSvc.getSettings() || {},
+        clientVisibilitySvc.viewerFor(user, localUserForStream)
+      ),
+    };
+  } catch (err) {
+    console.warn("[setup-my-device] video stream check failed:", err?.message || err);
+  }
   return res.render("setup-my-device", {
+    clientVisibility,
+    videoStream,
     takHost,
     takClientConnectionPort,
     enrollQrBootstrap,
@@ -2097,6 +2118,30 @@ app.get("/settings", requirePermission("page.settings"), (req, res) => {
   defaultAgencyTypes: agencyTypesSvc.DEFAULT_AGENCY_TYPES,
   configurableAgencyTypes: agencyTypesSvc.getConfigurableAgencyTypes(settings),
   atakApk: atakApkSvc.getApkInfo(),
+  // Supported TAK Clients → Video Streaming / ICU Off / Selected / All (#251).
+  videoStreamSummary: (() => {
+    try {
+      return require("./services/videoStreamQr.service").summaryOf(settings);
+    } catch (_) {
+      return { mode: "false", globalOn: false, agencies: [] };
+    }
+  })(),
+  // Supported TAK Clients → Selected Agencies picker (inactive ones too, so saved picks stay visible).
+  clientAgencies: (() => {
+    try {
+      return require("./services/agencies.service")
+        .load()
+        .map((a) => ({
+          suffix: String((a && a.suffix) || "").trim().toLowerCase(),
+          name: String((a && a.name) || (a && a.suffix) || "").trim(),
+          groupPrefix: String((a && a.groupPrefix) || "").trim(),
+          isActive: !(a && a.isActive === false),
+        }))
+        .filter((a) => a.suffix);
+    } catch (_) {
+      return [];
+    }
+  })(),
   portalDb: {
     host: "127.0.0.1",
     port: String(process.env.POSTGRES_HOST_PORT || "47193"),
@@ -2107,6 +2152,21 @@ app.get("/settings", requirePermission("page.settings"), (req, res) => {
   });
 });
 
+
+// Delete an uploaded logo file (data/branding/logo-*) unless it is keepName.
+function removeUploadedBrandLogo(logoUrl, keepName) {
+  const cleanUrl = String(logoUrl || "").split("?")[0].trim();
+  if (!cleanUrl.startsWith("/branding/")) return;
+  const name = path.basename(cleanUrl);
+  if (!name.startsWith("logo") || name === keepName) return;
+  try {
+    fs.unlinkSync(path.join(__dirname, "data", "branding", name));
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      console.warn("[settings] Failed to remove previous logo:", err);
+    }
+  }
+}
 
 app.post(
   "/settings",
@@ -2177,6 +2237,45 @@ app.post(
       if (wantsJson) {
         return res.json({ ok: true, resetAllEmailTemplates: true });
       }
+      return res.redirect("/settings");
+    }
+
+    // Remove the uploaded portal logo. Only clears BRAND_LOGO_URL.
+    const removeBrandLogoRaw = String(rawBody._removeBrandLogo || "")
+      .trim()
+      .toLowerCase();
+    if (["1", "true", "yes", "on"].includes(removeBrandLogoRaw)) {
+      const next = { ...currentSettings };
+      delete next.BRAND_LOGO_URL;
+      try {
+        settingsSvc.saveSettings(next);
+      } catch (err) {
+        console.error("[settings] remove logo failed:", err);
+        if (wantsJson) {
+          return res.status(500).json({ ok: false, error: err?.message || "Remove failed" });
+        }
+        return res.status(500).send("Failed to remove logo");
+      }
+      removeUploadedBrandLogo(currentSettings.BRAND_LOGO_URL);
+
+      try {
+        auditSvc.logEvent({
+          actor: req.authentikUser || null,
+          request: {
+            method: req.method,
+            path: req.originalUrl || req.path,
+            ip: req.ip,
+          },
+          action: "UPDATE_SETTINGS",
+          targetType: "settings",
+          targetId: "server",
+          details: { changedKeys: ["BRAND_LOGO_URL"], removeBrandLogo: true },
+        });
+      } catch (e) {
+        // never block settings save
+      }
+
+      if (wantsJson) return res.json({ ok: true, removeBrandLogo: true });
       return res.redirect("/settings");
     }
 
@@ -2260,6 +2359,29 @@ app.post(
       }
       merged[key] = bodySettings[key];
     });
+
+    // Supported TAK Clients agency lists: keep only real clients and real agencies.
+    // Runs after CUSTOM_TAK_CLIENTS so a removed custom client loses its list too.
+    if (
+      Object.prototype.hasOwnProperty.call(bodySettings, "ALLOWED_CLIENT_AGENCIES") ||
+      Object.prototype.hasOwnProperty.call(bodySettings, "CUSTOM_TAK_CLIENTS")
+    ) {
+      const clientVisibilitySvc = require("./services/clientVisibility.service");
+      let knownSuffixes = null;
+      try {
+        const agencyList = require("./services/agencies.service").load();
+        // An empty cache (DB not loaded yet) must not wipe saved lists.
+        if (agencyList.length) knownSuffixes = agencyList.map((a) => a && a.suffix);
+      } catch (_) {
+        knownSuffixes = null;
+      }
+      merged.ALLOWED_CLIENT_AGENCIES = JSON.stringify(
+        clientVisibilitySvc.normalizeAgencyLists(merged.ALLOWED_CLIENT_AGENCIES, {
+          settings: merged,
+          knownSuffixes,
+        })
+      );
+    }
 
     // Figure out if the user clicked a per-template "Save This Template" button.
     // When present, this is the filename of the template that was explicitly saved.
@@ -2416,27 +2538,10 @@ app.post(
     }
 
     if (logoFiles.length > 0) {
-      const previousLogoUrl = String(currentSettings.BRAND_LOGO_URL || "")
-        .split("?")[0]
-        .trim();
-      if (previousLogoUrl.startsWith("/branding/")) {
-        const previousLogoName = path.basename(previousLogoUrl);
-        const currentLogoName = path.basename(logoFiles[0].path);
-        if (
-          previousLogoName.startsWith("logo") &&
-          previousLogoName !== currentLogoName
-        ) {
-          try {
-            fs.unlinkSync(
-              path.join(__dirname, "data", "branding", previousLogoName)
-            );
-          } catch (err) {
-            if (err?.code !== "ENOENT") {
-              console.warn("[settings] Failed to remove previous logo:", err);
-            }
-          }
-        }
-      }
+      removeUploadedBrandLogo(
+        currentSettings.BRAND_LOGO_URL,
+        path.basename(logoFiles[0].path)
+      );
     }
 
     try {

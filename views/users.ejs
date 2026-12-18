@@ -154,7 +154,7 @@
         </div>
         <div id="createManagedAgenciesPickerRoot" class="ma-multiselect-wrap">
           <div class="ma-multiselect filter-multiselect">
-            <button type="button" class="btn filter-toggle ma-multiselect-toggle">Select agencies ▾</button>
+            <button type="button" class="btn filter-toggle ma-multiselect-toggle">Select agencies</button>
             <div class="filter-menu">
               <div class="filter-menu-inner">
                 <input type="text" class="ma-multiselect-search" placeholder="Search agencies…" autocomplete="off" />
@@ -289,6 +289,9 @@
 
   <div class="card usersExportCard">
     <div class="usersExportCardActions">
+      <% if (typeof emailEnabled !== "undefined" && emailEnabled) { %>
+      <button type="button" class="btn" id="bulkEmailLinksBtn">Email Device Links</button>
+      <% } %>
       <button type="button" class="btn" id="exportUsersCsvBtn">Export Users CSV</button>
     </div>
   </div>
@@ -331,15 +334,11 @@
               <label>Email</label>
               <div class="row editTopPanelEmailRow">
                 <input id="emailInput" type="email" />
-                <% if (!userPhoneFieldEnabled) { %>
-                <button class="btn" id="saveUserDetailsBtn" type="button">Update User Details</button>
-                <% } %>
               </div>
               <% if (userPhoneFieldEnabled) { %>
               <label class="editTopPanelPhoneLabel" for="phoneInput">Phone</label>
               <div class="row editTopPanelPhoneRow">
                 <input id="phoneInput" type="tel" placeholder="Optional" autocomplete="off" maxlength="40" />
-                <button class="btn" id="saveUserDetailsBtn" type="button">Update User Details</button>
               </div>
               <% } %>
               <span class="msg" id="nameMsg"></span>
@@ -470,7 +469,7 @@
             <span class="templateBarLabel">Managed Agencies</span>
 
             <div class="ma-multiselect filter-multiselect">
-              <button type="button" class="managedAgenciesBarToggle ma-multiselect-toggle">Select agencies ▾</button>
+              <button type="button" class="managedAgenciesBarToggle ma-multiselect-toggle">Select agencies</button>
               <div class="filter-menu">
                 <div class="filter-menu-inner">
                   <input type="text" class="ma-multiselect-search" placeholder="Search agencies…" autocomplete="off" />
@@ -491,6 +490,24 @@
   </div><!-- /modal -->
 </div><!-- /modalOverlay -->
 
+<!-- Edit User: closing with changes not yet applied -->
+<div class="modalOverlay" id="editUnsavedOverlay" style="display:none;">
+  <div class="modal editUnsavedModal" role="alertdialog" aria-modal="true" aria-labelledby="editUnsavedTitle" aria-describedby="editUnsavedText">
+    <div class="modalHeader">
+      <h2 id="editUnsavedTitle" style="margin:0;">Unsaved Changes</h2>
+    </div>
+    <div class="modalBody">
+      <p id="editUnsavedText" style="margin-top:0;">
+        You have changes that were not applied. Discard them or keep editing and click Apply Changes.
+      </p>
+      <div class="row editUnsavedActions">
+        <button class="btn" id="editUnsavedKeepBtn" type="button">Keep Editing</button>
+        <button class="btn danger" id="editUnsavedDiscardBtn" type="button">Discard Changes</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 
 <!-- User enrollment QR modal -->
 <div class="modalOverlay" id="userEnrollQrOverlay" style="display:none;">
@@ -500,22 +517,18 @@
       <button class="btn" id="userEnrollQrCloseBtn" type="button">Close</button>
     </div>
     <div class="modalBody">
-      <div class="userQrPairRow">
-        <div class="userQrPairCol">
-          <div class="userQrPairLabel">ATAK / TAK Aware</div>
-          <img id="userQrImg" alt="ATAK / TAK Aware Enrollment QR Code" class="userQrPairImg" />
-          <div class="row userQrPairActions">
-            <button class="btn success btnOpenInApp" type="button" id="userQrOpenBtn" disabled>Open In App</button>
-            <button class="btn" type="button" id="userQrCopyBtn" disabled>Copy URL</button>
-            <% if (typeof dataPackageAvailable !== "undefined" && dataPackageAvailable) { %>
-            <button class="btn success" type="button" id="userQrDataPackageBtn" disabled>Download Data Package</button>
-            <% } %>
-          </div>
-        </div>
-        <div class="userQrPairCol" id="userItakQrCol" style="display:none;">
-          <div class="userQrPairLabel">iTAK</div>
-          <img id="userItakQrImg" alt="iTAK Enrollment QR Code" class="userQrPairImg" />
-          <div class="msg userQrPairHint">Scan from inside the iTAK app.</div>
+      <div class="userQrSingleCol">
+        <div class="segmented userQrFormatPicker" id="userQrFormatPicker" role="radiogroup" aria-label="QR Format" hidden></div>
+        <img id="userQrImg" alt="Enrollment QR Code" class="userQrPairImg" />
+        <div class="row userQrPairActions">
+          <button class="btn success btnOpenInApp" type="button" id="userQrOpenBtn" disabled>Open In App</button>
+          <button class="btn" type="button" id="userQrCopyBtn" disabled>Copy URL</button>
+          <% if (typeof emailEnabled !== "undefined" && emailEnabled) { %>
+          <button class="btn userQrEmailBtn" type="button" id="userQrEmailBtn" disabled>Email To User</button>
+          <% } %>
+          <% if (typeof dataPackageAvailable !== "undefined" && dataPackageAvailable) { %>
+          <button class="btn success" type="button" id="userQrDataPackageBtn" disabled>Download Data Package</button>
+          <% } %>
         </div>
       </div>
       <div id="userQrCountdown" class="msg userQrPairCountdown" style="text-align:center;"></div>
@@ -541,6 +554,9 @@
         <div class="row userQrPairActions">
           <button class="btn success btnOpenInApp" type="button" id="userPrefQrOpenBtn" disabled>Open In App</button>
           <button class="btn" type="button" id="userPrefQrCopyBtn" disabled>Copy URL</button>
+          <% if (typeof emailEnabled !== "undefined" && emailEnabled) { %>
+          <button class="btn userQrEmailBtn" type="button" id="userPrefQrEmailBtn" disabled>Email To User</button>
+          <% } %>
         </div>
       </div>
       <div class="userQrDetailsSection">
@@ -552,6 +568,30 @@
   </div>
 </div>
 
+
+<% if (typeof emailEnabled !== "undefined" && emailEnabled) { %>
+<!-- Bulk email device links (#243): each user in the current search gets their own links -->
+<div class="modalOverlay" id="bulkEmailLinksOverlay" style="display:none;">
+  <div class="modal bulkEmailLinksModal" role="dialog" aria-modal="true" aria-labelledby="bulkEmailLinksTitle">
+    <div class="modalHeader">
+      <h2 id="bulkEmailLinksTitle" style="margin:0;">Email Device Links</h2>
+      <button class="btn" id="bulkEmailLinksCloseBtn" type="button">Close</button>
+    </div>
+    <div class="modalBody">
+      <div id="bulkEmailLinksCount" class="bulkEmailLinksCount">Finding users...</div>
+      <div class="bulkEmailLinksPicks">
+        <label class="bulkEmailLinksPick"><input type="checkbox" id="bulkEmailLinksEnroll" checked /> Enrollment Link</label>
+        <label class="bulkEmailLinksPick"><input type="checkbox" id="bulkEmailLinksPref" checked /> Preferences Link</label>
+      </div>
+      <div class="row bulkEmailLinksActions">
+        <button class="btn success" type="button" id="bulkEmailLinksSendBtn" disabled>Send</button>
+      </div>
+      <div id="bulkEmailLinksMsg" class="msg"></div>
+      <ul id="bulkEmailLinksErrors" class="bulkEmailLinksErrors"></ul>
+    </div>
+  </div>
+</div>
+<% } %>
 
 <script src="/managed-agencies-picker.js"></script>
 <script>
@@ -1444,7 +1484,9 @@ const usernameSpan = document.getElementById("usernameSpan");
 
 const emailInput = document.getElementById("emailInput");
 const phoneInput = document.getElementById("phoneInput");
-const saveUserDetailsBtn = document.getElementById("saveUserDetailsBtn");
+const editUnsavedOverlay = document.getElementById("editUnsavedOverlay");
+const editUnsavedKeepBtn = document.getElementById("editUnsavedKeepBtn");
+const editUnsavedDiscardBtn = document.getElementById("editUnsavedDiscardBtn");
 const pw1 = document.getElementById("pw1");
 const pw2 = document.getElementById("pw2");
 const pw1Toggle = document.getElementById("pw1Toggle");
@@ -1475,8 +1517,6 @@ const editManagedAgenciesWrap = document.getElementById("editManagedAgenciesWrap
 let editManagedSuffixes = new Set();
 let editManagedHomeSuffix = "";
 let editManagedPicker = null;
-let editManagedSaveTimer = null;
-let editManagedSaveInflight = false;
 let editManagedLastSavedKey = "";
 let editManagedAllAgencies = false;
 const ALL_AGENCIES_ADMIN_GROUP_NAME_LOWER = "authentik-allagencies-agencyadmin";
@@ -1503,10 +1543,12 @@ function initEditManagedPicker() {
     getAllAgencies: function () { return allAgenciesCache; },
     homeSuffix: function () { return editManagedHomeSuffix || getHomeSuffixForUser(selectedUser); },
     allowAllAgencies: function () { return IS_GLOBAL_ADMIN; },
+    // No auto-save: ticks only change the selection; Apply Changes saves role and agencies
+    // together (applyPermissionsSelection). Saving per tick raced fast clicks and un-ticked boxes.
     onChange: function (set, info) {
       editManagedSuffixes = set;
       editManagedAllAgencies = !!(info && info.allAgencies);
-      scheduleEditManagedSave();
+      refreshApplyChangesState();
     },
   });
 }
@@ -1565,74 +1607,6 @@ function getEditManagedSuffixesForSave() {
 function getEditManagedSuffixesFromContainer() {
   if (editManagedPicker) return editManagedPicker.getSelectedArray();
   return Array.from(editManagedSuffixes).filter(Boolean).sort();
-}
-
-async function saveEditManagedAgenciesAuto() {
-  if (!selectedUser || editManagedSaveInflight) return;
-  if (isEditingOwnAccount(selectedUser)) return;
-  if (!showsEditManagedAgenciesPicker(permissionsSelect?.value)) return;
-
-  const home = editManagedHomeSuffix || getHomeSuffixForUser(selectedUser);
-  const additional = getEditManagedSuffixesFromContainer();
-  const allAgencies = editManagedAllAgencies;
-  if (!home && !allAgencies) {
-    setMsgEl(actionMsg, "Cannot save managed agencies: user has no home agency.", false);
-    return;
-  }
-  if (additional.length < 1 && !allAgencies) {
-    setMsgEl(actionMsg, "Select at least one additional agency beyond the user's home agency.", false);
-    return;
-  }
-
-  const suffixes = allAgencies
-    ? ManagedAgenciesPicker.mergeWithHome([], home)
-    : getEditManagedSuffixesForSave();
-  const saveKey = managedSuffixesKey(suffixes, allAgencies);
-  if (saveKey === editManagedLastSavedKey) return;
-
-  editManagedSaveInflight = true;
-  setMsgEl(actionMsg, "Saving managed agencies...", true);
-  try {
-    const r = await fetch(
-      "/api/access-control/managed-agencies/" + encodeURIComponent(selectedUser.pk),
-      {
-        method: "PUT",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ managedAgencySuffixes: suffixes, allAgencies }),
-      }
-    );
-    const out = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(out.error || "Failed to save managed agencies.");
-
-    editManagedAllAgencies = !!out.allAgencies;
-    // All-agency admins report every agency as managed; keep the explicit picks only.
-    const managed = editManagedAllAgencies
-      ? suffixes
-      : Array.isArray(out.managedAgencySuffixes)
-      ? out.managedAgencySuffixes
-      : suffixes;
-    editManagedSuffixes = new Set(
-      ManagedAgenciesPicker.stripHomeFromManaged(managed, home)
-    );
-    editManagedLastSavedKey = managedSuffixesKey(managed, editManagedAllAgencies);
-    if (editManagedPicker) {
-      editManagedPicker.setSelected(editManagedSuffixes, { silent: true });
-      editManagedPicker.setAllAgencies(editManagedAllAgencies, { silent: true });
-    }
-    if (permissionsSelect) {
-      permissionsSelect.value = permissionsUiFromManagedCount(true, managed.length);
-    }
-    setMsgEl(actionMsg, "Managed agencies saved.", true);
-  } catch (err) {
-    setMsgEl(actionMsg, err?.message || "Failed to save managed agencies.", false);
-  } finally {
-    editManagedSaveInflight = false;
-  }
-}
-
-function scheduleEditManagedSave() {
-  clearTimeout(editManagedSaveTimer);
-  editManagedSaveTimer = setTimeout(saveEditManagedAgenciesAuto, 450);
 }
 
 function updateEditManagedAgenciesVisibility() {
@@ -1920,11 +1894,58 @@ const userQrCountdown = document.getElementById("userQrCountdown");
 const userEnrollQrMsg = document.getElementById("userEnrollQrMsg");
 const userPrefQrMsg = document.getElementById("userPrefQrMsg");
 const userEnrollQrTitle = document.getElementById("userEnrollQrTitle");
+const userQrFormatPicker = document.getElementById("userQrFormatPicker");
 const userPrefQrTitle = document.getElementById("userPrefQrTitle");
 
 let userQrCountdownTimer = null;
 let userEnrollQrCurrent = null;
 let userPrefQrCurrent = null;
+const userQrEmailBtn = document.getElementById("userQrEmailBtn");
+const userPrefQrEmailBtn = document.getElementById("userPrefQrEmailBtn");
+let userQrEmailTarget = null; // { userId, email } of the user whose QR modal is open
+
+// Email a user their enrollment and/or preferences link (#243). Throws with the server's message.
+async function postUserEmailLinks(userId, links) {
+  const res = await fetch("/api/users/email-links", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ userId, enroll: !!links.enroll, pref: !!links.pref }),
+  });
+  let data = {};
+  try { data = await res.json(); } catch { data = {}; }
+  if (!res.ok || !data || !data.ok) {
+    throw new Error((data && (data.error || data.message)) || "Failed to send email");
+  }
+  return data;
+}
+
+function resetUserQrEmailBtn(btn) {
+  if (!btn) return;
+  const hasEmail = !!(userQrEmailTarget && userQrEmailTarget.email);
+  btn.textContent = "Email To User";
+  btn.disabled = !hasEmail;
+  btn.title = hasEmail ? `Send to ${userQrEmailTarget.email}` : "No Email On File";
+}
+
+async function emailUserLinkFromModal(btn, msgEl, links) {
+  const target = userQrEmailTarget;
+  if (!btn || !target || !target.email) return;
+  btn.disabled = true;
+  btn.textContent = "Sending...";
+  try {
+    const out = await postUserEmailLinks(target.userId, links);
+    btn.textContent = "Sent";
+    setMsgEl(msgEl, `Emailed to ${out.email || target.email}.`, true);
+  } catch (err) {
+    resetUserQrEmailBtn(btn);
+    setMsgEl(msgEl, err?.message || String(err), false);
+  }
+}
+
+if (userQrEmailBtn) userQrEmailBtn.addEventListener("click", () =>
+  emailUserLinkFromModal(userQrEmailBtn, userEnrollQrMsg, { enroll: true }));
+if (userPrefQrEmailBtn) userPrefQrEmailBtn.addEventListener("click", () =>
+  emailUserLinkFromModal(userPrefQrEmailBtn, userPrefQrMsg, { pref: true }));
 
 function setUserEnrollQrModalTitle(name, username) {
   if (userEnrollQrTitle) {
@@ -2049,6 +2070,10 @@ function resetUserEnrollQrModal() {
   if (userQrCopyBtn) userQrCopyBtn.disabled = true;
   if (userQrDataPackageBtn) userQrDataPackageBtn.disabled = true;
   if (userQrCountdown) userQrCountdown.textContent = "";
+  if (userQrFormatPicker) {
+    userQrFormatPicker.innerHTML = "";
+    userQrFormatPicker.hidden = true;
+  }
   userEnrollQrCurrent = null;
   setUserEnrollQrModalTitle("", "");
 }
@@ -2062,12 +2087,50 @@ function resetUserPrefQrModal() {
   setUserPrefQrModalTitle("", "");
 }
 
+// Show one enroll QR format (standard tak:// URL, iTAK or a custom client). Open In App / Copy URL stay visible for every entry and use its own link.
+// iTAK: Copy URL copies the iTAK link (its QR payload); iTAK has no open-in-app URL scheme, so Open In App shows disabled (like Setup My Device).
+function selectUserEnrollQrFormat(formatId) {
+  const obj = userEnrollQrCurrent;
+  if (!obj) return;
+  const fmt = (obj.formats || []).find((f) => f.id === formatId) || (obj.formats || [])[0] || null;
+  obj.enrollUrl = fmt ? fmt.enrollUrl || "" : obj.enrollUrl;
+  if (userQrImg) {
+    userQrImg.src = fmt ? fmt.qrCode || "" : obj.qrCode || "";
+    userQrImg.alt = fmt ? fmt.label + " Enrollment QR Code" : "Enrollment QR Code";
+  }
+  if (userQrFormatPicker) {
+    userQrFormatPicker.querySelectorAll(".segBtn").forEach((btn) => {
+      const on = !!fmt && btn.dataset.format === fmt.id;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-checked", on ? "true" : "false");
+    });
+  }
+  const hasUrl = !!obj.enrollUrl;
+  const canOpen = hasUrl && !(fmt && fmt.canOpen === false);
+  obj.canOpen = canOpen;
+  if (userQrOpenBtn) {
+    userQrOpenBtn.disabled = !canOpen;
+    userQrOpenBtn.title = fmt && fmt.canOpen === false ? fmt.label + " Has No Open In App Link: Scan The QR" : "";
+  }
+  if (userQrCopyBtn) userQrCopyBtn.disabled = !hasUrl;
+  // The ICU video stream QR holds no enrollment token, so the token countdown doesn't apply to it.
+  if (userQrCountdown) userQrCountdown.hidden = !!(fmt && fmt.noExpiry);
+}
+
 function renderUserEnrollQr(obj) {
   userEnrollQrCurrent = obj;
 
   if (userQrImg) userQrImg.src = obj.qrCode || "";
   if (userItakQrImg) userItakQrImg.src = obj.itakQrCode || "";
   if (userItakQrCol) userItakQrCol.style.display = obj.itakQrCode ? "" : "none";
+
+  const formats = Array.isArray(obj.formats) ? obj.formats : [];
+  if (userQrFormatPicker) {
+    userQrFormatPicker.innerHTML = formats
+      .map((f) => `<button type="button" class="segBtn" role="radio" aria-checked="false" data-format="${escapeHtml(f.id)}">${escapeHtml(f.label)}</button>`)
+      .join("");
+    userQrFormatPicker.hidden = formats.length < 2;
+  }
 
   const chips = [];
   if (obj.username) chips.push(`<span class="chip">User: ${escapeHtml(obj.username)}</span>`);
@@ -2077,6 +2140,8 @@ function renderUserEnrollQr(obj) {
   if (userQrOpenBtn) userQrOpenBtn.disabled = !obj.enrollUrl;
   if (userQrCopyBtn) userQrCopyBtn.disabled = !obj.enrollUrl;
   if (userQrDataPackageBtn) userQrDataPackageBtn.disabled = !(DATA_PACKAGE_AVAILABLE && obj.userId);
+
+  if (formats.length) selectUserEnrollQrFormat(formats[0].id);
 
   setMsgEl(userEnrollQrMsg, "Enrollment QR ready.", true);
   startUserQrCountdown(obj.expiresAt);
@@ -2127,7 +2192,7 @@ async function fetchUserEnrollQrData(userId, username) {
     expiresAt: data.expiresAt,
     enrollUrl: data.enrollUrl,
     qrCode: data.qrCode,
-    itakQrCode: data.itakQrCode || "",
+    formats: Array.isArray(data.formats) ? data.formats : [],
   };
 }
 
@@ -2156,18 +2221,32 @@ async function fetchUserPreferenceQrData(userId) {
   };
 }
 
+// Clicking anywhere on a user row (not on a button, link or field) opens
+// Edit, the same as the row's Edit button. Rows with hidden actions don't.
+tbody.addEventListener("click", (e) => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+  if (t.closest("button, a, input, select, textarea, label")) return;
+  if (window.getSelection && String(window.getSelection()).length) return;
+  const row = t.closest("tr");
+  const editBtn = row && row.querySelector(".userEditBtn");
+  if (editBtn && !editBtn.disabled) editBtn.click();
+});
+
 // Event delegation for QR buttons in table
 tbody.addEventListener("click", async (e) => {
-  const enrollBtn = e.target && e.target.closest ? e.target.closest(".userEnrollQrBtn") : null;
-  const prefBtn = e.target && e.target.closest ? e.target.closest(".userPrefQrBtn") : null;
+  const enrollBtn = e.target && e.target.closest ? e.target.closest("button.userEnrollQrBtn") : null;
+  const prefBtn = e.target && e.target.closest ? e.target.closest("button.userPrefQrBtn") : null;
   if (!enrollBtn && !prefBtn) return;
 
   const userId = (enrollBtn || prefBtn).dataset.pk || (enrollBtn || prefBtn).dataset.userId || "";
   const username = (enrollBtn || prefBtn).dataset.username || "";
   const displayName = (enrollBtn || prefBtn).dataset.name || "";
+  userQrEmailTarget = { userId, email: String((enrollBtn || prefBtn).dataset.email || "").trim() };
 
   if (enrollBtn) {
     resetUserEnrollQrModal();
+    resetUserQrEmailBtn(userQrEmailBtn);
     setUserEnrollQrModalTitle(displayName, username);
     setMsgEl(userEnrollQrMsg, "Generating enrollment QR...", true);
     openUserEnrollQrModal();
@@ -2181,6 +2260,7 @@ tbody.addEventListener("click", async (e) => {
   }
 
   resetUserPrefQrModal();
+  resetUserQrEmailBtn(userPrefQrEmailBtn);
   setUserPrefQrModalTitle(displayName, username);
   setMsgEl(userPrefQrMsg, "Generating preferences QR...", true);
   openUserPrefQrModal();
@@ -2193,6 +2273,10 @@ tbody.addEventListener("click", async (e) => {
 });
 
 if (userEnrollQrCloseBtn) userEnrollQrCloseBtn.addEventListener("click", closeUserEnrollQrModal);
+if (userQrFormatPicker) userQrFormatPicker.addEventListener("click", (e) => {
+  const btn = e.target && e.target.closest ? e.target.closest(".segBtn[data-format]") : null;
+  if (btn) selectUserEnrollQrFormat(btn.dataset.format);
+});
 if (userEnrollQrOverlay) userEnrollQrOverlay.addEventListener("click", (e) => { if (e.target === userEnrollQrOverlay) closeUserEnrollQrModal(); });
 if (userPrefQrCloseBtn) userPrefQrCloseBtn.addEventListener("click", closeUserPrefQrModal);
 if (userPrefQrOverlay) userPrefQrOverlay.addEventListener("click", (e) => { if (e.target === userPrefQrOverlay) closeUserPrefQrModal(); });
@@ -2203,7 +2287,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 if (userQrOpenBtn) userQrOpenBtn.addEventListener("click", () => {
-  if (userEnrollQrCurrent && userEnrollQrCurrent.enrollUrl) openUrlInApp(userEnrollQrCurrent.enrollUrl);
+  if (userEnrollQrCurrent && userEnrollQrCurrent.canOpen !== false && userEnrollQrCurrent.enrollUrl) openUrlInApp(userEnrollQrCurrent.enrollUrl);
 });
 
 if (userQrCopyBtn) userQrCopyBtn.addEventListener("click", () => {
@@ -2400,16 +2484,19 @@ function renderResults(users){
         <td class="userActionsCell cardActionsCell">
           ${locked ? `<span class="muted">Actions Hidden</span>` : `
             <div class="userActionsRow cardActionsRow">
-              <button class="btn" onclick="editUser('${pk}')">Edit</button>
+              <button class="btn userEditBtn" type="button" aria-label="Edit" title="Edit" onclick="editUser('${pk}')"><span class="userBtnText">Edit</span></button>
               ${u.is_active ? `
                 <button class="btn success userEnrollQrBtn" type="button"
                   data-pk="${pk}" data-username="${escapeHtml(u.username)}"
-                  data-name="${escapeHtml(String(u.name || "").trim())}">Enroll QR</button>
+                  data-email="${email}" data-name="${escapeHtml(String(u.name || "").trim())}">Enroll<span class="userBtnQrWord"> QR</span></button>
                 <button class="btn btn-access userPrefQrBtn" type="button"
                   data-pk="${pk}" data-username="${escapeHtml(u.username)}"
-                  data-name="${escapeHtml(String(u.name || "").trim())}">Pref QR</button>
-              ` : ""}
-              <button class="${toggleBtnClass}" onclick="toggleUserFromTable('${pk}')"${selfLocked ? ` disabled title="${selfDisableTitle}"` : ""}>${toggleLabel}</button>
+                  data-email="${email}" data-name="${escapeHtml(String(u.name || "").trim())}">Pref<span class="userBtnQrWord"> QR</span></button>
+              ` : `
+                <span class="btn success userEnrollQrBtn userQrSlot" aria-hidden="true">Enroll<span class="userBtnQrWord"> QR</span></span>
+                <span class="btn btn-access userPrefQrBtn userQrSlot" aria-hidden="true">Pref<span class="userBtnQrWord"> QR</span></span>
+              `}
+              <button class="${toggleBtnClass} userToggleBtn" onclick="toggleUserFromTable('${pk}')"${selfLocked ? ` disabled title="${selfDisableTitle}"` : ""}>${toggleLabel}</button>
               <button class="btn danger" onclick="deleteUserFromTable('${pk}')"${selfLocked ? ` disabled title="You cannot delete your own account."` : ""}>Delete</button>
             </div>
           `}
@@ -2470,6 +2557,278 @@ function renderGroupChips(user){
     : `<span class="muted">None</span>`;
 }
 
+// ---------- Pending changes: nothing in this modal saves until Apply Changes ----------
+// (except the password panel, which has its own buttons). The form is compared with the
+// saved state (editBaseline); Apply Changes is enabled only when something differs, and
+// sends only what differs. Closing with differences asks to discard or keep editing.
+let editBaseline = null;
+let editBaselineWaiting = new Set();
+let editApplyInflight = false;
+
+const EDIT_DETAIL_KEYS = ["first", "last", "email", "phone"];
+
+function readEditForm() {
+  const home = editManagedHomeSuffix || getHomeSuffixForUser(selectedUser);
+  return {
+    first: String(firstNameInput?.value || "").trim(),
+    last: String(lastNameInput?.value || "").trim(),
+    email: String(emailInput?.value || "").trim(),
+    phone: phoneInput ? String(phoneInput.value || "").trim() : "",
+    radio: String(radioCallsignInput?.value || "").trim(),
+    template: String(templateApplySelect?.value || ""),
+    role: String(roleSelect?.value || ""),
+    permissions: String(permissionsSelect?.value || ""),
+    managed: managedSuffixesKey(
+      ManagedAgenciesPicker.mergeWithHome(Array.from(editManagedSuffixes || []), home),
+      editManagedAllAgencies
+    ),
+    groups: Array.from(pickedGroupIds || []).map(String).sort().join("|"),
+  };
+}
+
+/** Record the current form as saved, for the given fields (all when omitted). */
+function setEditBaseline(keys) {
+  const now = readEditForm();
+  if (!editBaseline) editBaseline = {};
+  for (const k of keys || Object.keys(now)) editBaseline[k] = now[k];
+}
+
+/** A part loaded after the first paint (templates, global-admin check) is now on screen. */
+function markEditBaselinePart(part, keys, userPk) {
+  if (!selectedUser || String(selectedUser.pk) !== String(userPk)) return;
+  if (!editBaselineWaiting.has(part)) return;
+  setEditBaseline(keys);
+  editBaselineWaiting.delete(part);
+  refreshApplyChangesState();
+}
+
+function changedEditKeys() {
+  if (!selectedUser || !editBaseline || editBaselineWaiting.size) return [];
+  const now = readEditForm();
+  return Object.keys(now).filter((k) => {
+    // Managed agencies only matter for Multi-Agency Admin.
+    if (k === "managed" && now.permissions !== "multi_agency_admin") return false;
+    return now[k] !== editBaseline[k];
+  });
+}
+
+function editHasPendingChanges() {
+  return changedEditKeys().length > 0;
+}
+
+function refreshApplyChangesState() {
+  if (!applyChangesBtn) return;
+  applyChangesBtn.disabled = editApplyInflight || !editHasPendingChanges();
+}
+
+function showEditUnsavedPrompt() {
+  if (!editUnsavedOverlay) return;
+  editUnsavedOverlay.style.display = "flex";
+  if (editUnsavedKeepBtn) editUnsavedKeepBtn.focus();
+}
+
+function hideEditUnsavedPrompt() {
+  if (editUnsavedOverlay) editUnsavedOverlay.style.display = "none";
+}
+
+function isEditUnsavedPromptOpen() {
+  return !!editUnsavedOverlay && editUnsavedOverlay.style.display !== "none";
+}
+
+/** Close, unless changes are pending: then ask to discard or keep editing. */
+function requestCloseEditModal() {
+  if (editApplyInflight) return;
+  if (editHasPendingChanges()) {
+    showEditUnsavedPrompt();
+    return;
+  }
+  closeModal();
+}
+
+if (editUnsavedKeepBtn) editUnsavedKeepBtn.addEventListener("click", hideEditUnsavedPrompt);
+if (editUnsavedDiscardBtn) {
+  editUnsavedDiscardBtn.addEventListener("click", () => {
+    hideEditUnsavedPrompt();
+    closeModal();
+  });
+}
+if (editUnsavedOverlay) {
+  editUnsavedOverlay.addEventListener("click", (e) => {
+    if (e.target === editUnsavedOverlay) hideEditUnsavedPrompt();
+  });
+}
+
+for (const input of [firstNameInput, lastNameInput, emailInput, phoneInput, radioCallsignInput]) {
+  if (input) input.addEventListener("input", refreshApplyChangesState);
+}
+for (const select of [templateApplySelect, roleSelect, permissionsSelect]) {
+  if (select) select.addEventListener("change", refreshApplyChangesState);
+}
+
+// ---------- User details (name, email, phone) ----------
+async function applyUserDetailsSelection(changed) {
+  if (!selectedUser) return { ok: false };
+  const form = readEditForm();
+  const pk = encodeURIComponent(selectedUser.pk);
+
+  const putJson = async (path, body, label) => {
+    let res;
+    try {
+      res = await fetch(`/api/users/${pk}/${path}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      setMsgEl(actionMsg, `Network error while updating ${label}.`, false);
+      return false;
+    }
+    const out = await readJsonSafe(res);
+    if (!res.ok) {
+      setMsgEl(
+        actionMsg,
+        (out.json && out.json.error) || `${label[0].toUpperCase()}${label.slice(1)} update failed (HTTP ${res.status})`,
+        false
+      );
+      return false;
+    }
+    return true;
+  };
+
+  if (changed.has("first") || changed.has("last")) {
+    if (!form.first && !form.last) {
+      setMsgEl(actionMsg, "Enter a first or last name.", false);
+      return { ok: false };
+    }
+    const newName = form.last ? `${form.last}, ${form.first}` : form.first;
+    if (!(await putJson("name", { name: newName }, "name"))) return { ok: false };
+    selectedUser.name = newName;
+    setEditBaseline(["first", "last"]);
+  }
+
+  if (changed.has("email")) {
+    if (form.email && emailInput && !emailInput.checkValidity()) {
+      setMsgEl(actionMsg, "Invalid email format.", false);
+      return { ok: false };
+    }
+    if (!(await putJson("email", { email: form.email }, "email"))) return { ok: false };
+    selectedUser.email = form.email;
+    setEditBaseline(["email"]);
+  }
+
+  if (changed.has("phone") && USER_PHONE_FIELD_ENABLED && phoneInput) {
+    if (!(await putJson("phone", { phone: form.phone }, "phone"))) return { ok: false };
+    const attrs = { ...(selectedUser.attributes || {}) };
+    if (form.phone) attrs.phone = form.phone;
+    else delete attrs.phone;
+    selectedUser.attributes = attrs;
+    setEditBaseline(["phone"]);
+  }
+
+  setEditUserModalTitle(selectedUser);
+  const patch = (u) =>
+    String(u.pk) === String(selectedUser.pk)
+      ? { ...u, name: selectedUser.name, email: selectedUser.email, attributes: selectedUser.attributes || u.attributes }
+      : u;
+  allUsers = (allUsers || []).map(patch);
+  const updatedVisible = (window.__lastUsers || []).map(patch);
+  window.__lastUsers = updatedVisible.slice();
+  renderResults(updatedVisible);
+  return { ok: true };
+}
+
+/** After a save: the user's template name, as the table and the next modal open read it. */
+function setSelectedUserTemplateName(name) {
+  if (!selectedUser) return;
+  const tmpl = String(name || "").trim() || "Manual Group Selection";
+  selectedUser.current_template = tmpl;
+  selectedUser.attributes = { ...(selectedUser.attributes || {}), current_template: tmpl };
+}
+
+// ---------- Groups (manual selection) ----------
+async function applyGroupsSelection() {
+  if (!selectedUser) return { ok: false };
+  const finalGroupIds = buildManualGroupIdsForSave();
+  try {
+    const res = await fetch(`/api/users/${encodeURIComponent(selectedUser.pk)}/groups`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ groupIds: finalGroupIds, currentTemplate: "Manual Group Selection" }),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setMsgEl(actionMsg, out.error || "Update groups failed", false);
+      return { ok: false };
+    }
+    const applied = Array.isArray(out.groups) ? out.groups.map(String) : finalGroupIds;
+    lastConfirmedGroupIds = applied.slice();
+    setSelectedUserTemplateName("Manual Group Selection");
+    paintLocalGroupSelection(applied, { updateLists: true });
+    return { ok: true };
+  } catch {
+    setMsgEl(actionMsg, "Network error while updating groups", false);
+    return { ok: false };
+  }
+}
+
+/** Apply Changes: save only what differs from the saved state, in a safe order. */
+async function applyEditChanges() {
+  if (!selectedUser || editApplyInflight) return;
+  const changed = new Set(changedEditKeys());
+  if (!changed.size) return;
+
+  editApplyInflight = true;
+  refreshApplyChangesState();
+  setMsgEl(actionMsg, "Applying changes...", true);
+  try {
+    if (EDIT_DETAIL_KEYS.some((k) => changed.has(k))) {
+      const r = await applyUserDetailsSelection(changed);
+      if (!r?.ok) return;
+      setEditBaseline(EDIT_DETAIL_KEYS);
+    }
+
+    // A template replaces the agency groups, so it wins over manual group picks.
+    let templateApplied = false;
+    if (changed.has("template") && templateApplySelect && templateApplySelect.value !== "manual") {
+      const r = await applyTemplateSelection({ silentSuccess: true });
+      if (!r?.ok) return;
+      templateApplied = !r.skipped;
+      setEditBaseline(["template", "groups"]);
+    }
+    // Manual groups, or a switch to Manual Group Selection with the same groups (that
+    // still has to save the template name).
+    const manualPicked = templateApplySelect && templateApplySelect.value === "manual";
+    if (!templateApplied && (changed.has("groups") || (changed.has("template") && manualPicked))) {
+      const r = await applyGroupsSelection();
+      if (!r?.ok) return;
+    }
+    if (!templateApplied) setEditBaseline(["template", "groups"]);
+
+    if (changed.has("permissions") || changed.has("managed")) {
+      const r = await applyPermissionsSelection({ silentSuccess: true });
+      if (!r?.ok) return;
+      setEditBaseline(["permissions", "managed", "groups"]);
+    }
+
+    if (changed.has("role")) {
+      const r = await applyRoleSelection({ silentSuccess: true });
+      if (!r?.ok) return;
+      setEditBaseline(["role"]);
+    }
+
+    if (changed.has("radio")) {
+      const r = await applyRadioCallsignSelection({ silentSuccess: true });
+      if (!r?.ok) return;
+      setEditBaseline(["radio"]);
+    }
+
+    setMsgEl(actionMsg, "Changes applied.", true);
+  } finally {
+    editApplyInflight = false;
+    refreshApplyChangesState();
+  }
+}
+
 function openModal(){
   modalOverlay.style.display = "flex";
   document.body.classList.add("noScroll");
@@ -2487,7 +2846,9 @@ function setEditUserModalLoading(on) {
 }
 
 function closeModal(){
-  cancelGroupAutosave({ bumpEpoch: true });
+  hideEditUnsavedPrompt();
+  editBaseline = null;
+  editBaselineWaiting = new Set();
   if (editManagedPicker) editManagedPicker.close();
   modalOverlay.style.display = "none";
   document.body.classList.remove("noScroll");
@@ -2500,15 +2861,19 @@ function closeModal(){
   renderRoleOptions(roleSelect, "Team Member");
 }
 
-closeBtn.onclick = closeModal;
-modalOverlay.addEventListener("click", (e) => { if (e.target === modalOverlay) closeModal(); });
+closeBtn.onclick = requestCloseEditModal;
+modalOverlay.addEventListener("click", (e) => { if (e.target === modalOverlay) requestCloseEditModal(); });
 window.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || modalOverlay.style.display === "none") return;
+  if (isEditUnsavedPromptOpen()) {
+    hideEditUnsavedPrompt();
+    return;
+  }
   if (editManagedPicker && document.querySelector(".ma-multiselect-menu.is-open")) {
     editManagedPicker.close();
     return;
   }
-  closeModal();
+  requestCloseEditModal();
 });
 
 // Load templates & default groups for a specific agency suffix
@@ -2520,7 +2885,7 @@ async function loadTemplatesForAgency(agencySuffix){
   if (!templateApplySelect) return;
 
   templateApplySelect.innerHTML = '<option value="">Loading templates...</option>';
-  if (applyChangesBtn) applyChangesBtn.disabled = true;
+  refreshApplyChangesState();
 
   const sfx = String(agencySuffix || "").trim();
   if (!sfx) {
@@ -2564,7 +2929,6 @@ async function loadTemplatesForAgency(agencySuffix){
     templateApplySelect.value = matchingTemplateKey || "manual";
     const currentRoleFromUser = selectedUser?.role || selectedUser?.attributes?.role;
     renderRoleOptions(roleSelect, currentRoleFromUser || roleSelect?.value || "Team Member");
-    if (applyChangesBtn) applyChangesBtn.disabled = false;
   } catch (err) {
     templateApplySelect.innerHTML = '<option value="">Failed to load templates</option>';
     console.error(err);
@@ -2576,7 +2940,62 @@ if (templateApplySelect) {
     const selectedKey = String(templateApplySelect.value || "");
     const tpl = (agencyTemplatesCache || []).find(t => String(t.key) === selectedKey);
     if (tpl) renderRoleOptions(roleSelect, tpl.role || "Team Member");
+    previewTemplateSelection();
   });
+}
+
+/** Group ids (picker ids) for a template's group names. Empty when none match. */
+async function templateGroupIdsFor(template) {
+  const names = Array.isArray(template?.groups) ? template.groups : [];
+  if (!names.length) return [];
+  await searchPortalGroups();
+  const nameToId = {};
+  for (const [id, name] of groupIndex.entries()) {
+    const n = String(name || "").trim().toLowerCase();
+    if (n) nameToId[n] = id;
+  }
+  return names
+    .map((gName) => nameToId[String(gName || "").trim().toLowerCase()] || null)
+    .filter(Boolean)
+    .map(String);
+}
+
+/** Show these group ids as the user's channels (chips + checkboxes). Local only. */
+function showPreviewGroups(ids) {
+  if (!selectedUser) return;
+  pickedGroupIds = new Set((ids || []).map(String));
+  selectedUser.groups = Array.from(pickedGroupIds);
+  selectedUser.__role = roleForUser(selectedUser);
+  renderGroupChips(selectedUser);
+  renderGroupsBox();
+  refreshApplyChangesState();
+}
+
+/**
+ * Template dropdown: live preview of the channels the template would give. Nothing saves
+ * until Apply Changes. Picking a group afterwards switches to Manual (syncPickedGroupsToUi).
+ * Back to the saved template shows the saved groups again, so nothing stays pending.
+ */
+async function previewTemplateSelection() {
+  if (!selectedUser || !templateApplySelect) return;
+  const key = String(templateApplySelect.value || "");
+  if (editBaseline && editBaseline.template !== undefined && key === editBaseline.template) {
+    showPreviewGroups(String(editBaseline.groups || "").split("|").filter(Boolean));
+    return;
+  }
+  // Manual Group Selection keeps the current picks.
+  if (!key || key === "manual") return;
+  const tpl = (agencyTemplatesCache || []).find((t) => String(t.key) === key);
+  if (!tpl) return;
+  const ids = await templateGroupIdsFor(tpl);
+  // The pick changed again while groups were loading.
+  if (String(templateApplySelect.value || "") !== key) return;
+  if (!ids.length) {
+    setMsgEl(actionMsg, "Template groups could not be matched to available groups.", false);
+    return;
+  }
+  setMsgEl(actionMsg, "");
+  showPreviewGroups(mergeTemplateApplyGroupIds(lastConfirmedGroupIds, ids));
 }
 
 // Groups list
@@ -2945,23 +3364,24 @@ function sameGroupIdSet(a, b) {
   return aa.every((id, i) => id === bb[i]);
 }
 
-let groupSaveTimer = null;
-let groupSaveInflight = false;
-let groupSavePending = false;
-let groupSaveEpoch = 0;
+// Groups save only on Apply Changes (applyGroupsSelection); there is no per-click autosave.
 let lastConfirmedGroupIds = [];
 
-function cancelGroupAutosave({ bumpEpoch = false } = {}) {
-  clearTimeout(groupSaveTimer);
-  groupSaveTimer = null;
-  groupSavePending = false;
-  if (bumpEpoch) groupSaveEpoch += 1;
-}
-
 function patchUserGroupsInLists(userPk, groups, role) {
+  const same = selectedUser && String(selectedUser.pk) === String(userPk);
   const patch = (u) =>
     String(u.pk) === String(userPk)
-      ? { ...u, groups, __role: role }
+      ? {
+          ...u,
+          groups,
+          __role: role,
+          ...(same
+            ? {
+                current_template: selectedUser.current_template ?? u.current_template,
+                attributes: selectedUser.attributes || u.attributes,
+              }
+            : {}),
+        }
       : u;
 
   allUsers = (allUsers || []).map(patch);
@@ -2984,106 +3404,15 @@ function paintLocalGroupSelection(groupIds, { message, ok = true, updateLists = 
   if (message) setMsgEl(actionMsg, message, ok);
 }
 
-function applyGroupSaveResult(requestedIds, { userPk, epoch } = {}) {
-  if (epoch != null && epoch !== groupSaveEpoch) return;
-  if (!selectedUser || String(selectedUser.pk) !== String(userPk)) return;
-
-  // This request landed — keep for accurate rollback even if the user kept editing.
-  lastConfirmedGroupIds = requestedIds.map(String);
-
-  // Checkbox picks are source of truth — never overwrite them from a save response.
-  // Only confirm UI/lists when the user has not kept editing since this request.
-  const currentPayload = buildManualGroupIdsForSave();
-  if (!sameGroupIdSet(currentPayload, requestedIds)) return;
-
-  paintLocalGroupSelection(requestedIds, {
-    message: "Groups updated.",
-    ok: true,
-    updateLists: true,
-  });
-}
-
-async function pumpGroupSave() {
-  if (!selectedUser || groupSaveInflight || !groupSavePending) return;
-
-  groupSavePending = false;
-  groupSaveInflight = true;
-  const userPk = String(selectedUser.pk);
-  const epoch = groupSaveEpoch;
-  const previousGroups = lastConfirmedGroupIds.slice();
-  const finalGroupIds = buildManualGroupIdsForSave();
-
-  paintLocalGroupSelection(finalGroupIds, {
-    message: "Updating groups...",
-    ok: true,
-    updateLists: true,
-  });
-
-  try {
-    const res = await fetch(`/api/users/${userPk}/groups`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        groupIds: finalGroupIds,
-        currentTemplate: "Manual Group Selection",
-      }),
-    });
-    const out = await res.json().catch(() => ({}));
-
-    if (epoch !== groupSaveEpoch) return;
-    if (!selectedUser || String(selectedUser.pk) !== userPk) return;
-
-    if (!res.ok) {
-      // Only roll back if the user has not changed picks since this failed request.
-      if (sameGroupIdSet(buildManualGroupIdsForSave(), finalGroupIds)) {
-        pickedGroupIds = new Set(previousGroups.map(String));
-        selectedUser.groups = previousGroups.slice();
-        renderGroupsBox();
-        paintLocalGroupSelection(previousGroups, {
-          message: out.error || "Update groups failed",
-          ok: false,
-          updateLists: true,
-        });
-      } else {
-        setMsgEl(actionMsg, out.error || "Update groups failed", false);
-      }
-      return;
-    }
-
-    applyGroupSaveResult(finalGroupIds, { userPk, epoch });
-  } catch (err) {
-    if (epoch !== groupSaveEpoch) return;
-    if (!selectedUser || String(selectedUser.pk) !== userPk) return;
-
-    if (sameGroupIdSet(buildManualGroupIdsForSave(), finalGroupIds)) {
-      pickedGroupIds = new Set(previousGroups.map(String));
-      selectedUser.groups = previousGroups.slice();
-      renderGroupsBox();
-      paintLocalGroupSelection(previousGroups, {
-        message: "Network error while updating groups",
-        ok: false,
-        updateLists: true,
-      });
-    } else {
-      setMsgEl(actionMsg, "Network error while updating groups", false);
-    }
-  } finally {
-    groupSaveInflight = false;
-    if (groupSavePending) void pumpGroupSave();
-  }
-}
-
-function scheduleGroupSave() {
-  clearTimeout(groupSaveTimer);
-  groupSaveTimer = setTimeout(() => {
-    groupSavePending = true;
-    void pumpGroupSave();
-  }, 150);
-}
-
 function syncPickedGroupsToUi() {
   if (!selectedUser) return;
+  // Local preview only; Apply Changes saves (applyGroupsSelection).
   paintLocalGroupSelection(buildManualGroupIdsForSave());
+  // Picking groups switches the template to manual. Back to the saved picks: back to the
+  // saved template too, so undoing a click leaves nothing pending.
+  if (editBaseline && templateApplySelect && readEditForm().groups === editBaseline.groups) {
+    templateApplySelect.value = editBaseline.template;
+  }
 }
 
 function renderGroupsBox(){
@@ -3128,7 +3457,7 @@ function renderGroupsBox(){
         pickedGroupIds.delete(id);
       }
       syncPickedGroupsToUi();
-      scheduleGroupSave();
+      refreshApplyChangesState();
     });
   });
 }
@@ -3143,14 +3472,14 @@ if (selectAllBtn) selectAllBtn.addEventListener("click", function() {
   );
   renderGroupsBox();
   syncPickedGroupsToUi();
-  scheduleGroupSave();
+  refreshApplyChangesState();
 });
 
 if (clearAllBtn) clearAllBtn.addEventListener("click", function() {
   pickedGroupIds = new Set();
   renderGroupsBox();
   syncPickedGroupsToUi();
-  scheduleGroupSave();
+  refreshApplyChangesState();
 });
 
 // Selected user in the modal
@@ -3292,7 +3621,6 @@ window.editUser = async (userPk) => {
   }
 
   // Avoid showing stale chips/permissions from a previous edit or incomplete row data.
-  cancelGroupAutosave({ bumpEpoch: true });
   if (firstNameInput) firstNameInput.value = "";
   if (lastNameInput) lastNameInput.value = "";
   if (emailInput) emailInput.value = "";
@@ -3302,6 +3630,11 @@ window.editUser = async (userPk) => {
   if (groupsInner) groupsInner.innerHTML = "";
   pickedGroupIds = new Set();
   lastConfirmedGroupIds = [];
+  // Saved state: taken after the paint below; template/role and the global-admin check load later.
+  hideEditUnsavedPrompt();
+  editBaseline = null;
+  editBaselineWaiting = new Set(["template", "permissions"]);
+  refreshApplyChangesState();
 
   selectedUser = { ...u };
   setEditUserModalTitle(u);
@@ -3338,15 +3671,19 @@ window.editUser = async (userPk) => {
   selectedUser = merged;
   setEditUserModalLoading(false);
   paintEditModalFromSelectedUser();
+  setEditBaseline();
 
   loadTemplatesForAgency(
     (selectedUser && selectedUser.attributes && selectedUser.attributes.agency) || ""
-  ).catch(() => {});
+  )
+    .catch(() => {})
+    .finally(() => markEditBaselinePart("template", ["template", "role"], pkStr));
 
+  let globalCheck = null;
   if (permissionsSelect) {
     const globalOptionExists = !!permissionsSelect.querySelector('option[value="global_admin"]');
     if (IS_GLOBAL_ADMIN && globalOptionExists) {
-      getGlobalAdminGroupIds()
+      globalCheck = getGlobalAdminGroupIds()
         .then((globalIds) => {
           if (!selectedUser || String(selectedUser.pk) !== pkStr) return;
           const hasGlobal = userHasAnyGroupId(selectedUser, globalIds);
@@ -3361,6 +3698,9 @@ window.editUser = async (userPk) => {
         .catch(() => {});
     }
   }
+  Promise.resolve(globalCheck).finally(() =>
+    markEditBaselinePart("permissions", ["permissions", "managed"], pkStr)
+  );
 };
 
 async function applyRadioCallsignSelection({ silentSuccess = false } = {}) {
@@ -3458,20 +3798,18 @@ async function applyPermissionsSelection({ silentSuccess = false } = {}) {
     }
     managedSuffixes = ManagedAgenciesPicker.mergeWithHome(allAgencies ? [] : additional, home);
   } else if (desired === "agency_admin") {
-    if (!managedSuffixes.length) {
-      const home = getHomeSuffixForUser(selectedUser);
-      if (home) managedSuffixes = [home];
-    }
-    if (!managedSuffixes.length) {
+    // Agency Admin = the home agency only. editManagedSuffixes holds the *additional* agencies
+    // (home stripped), so its first entry is never the home; sending it made the server add the
+    // home back and the user stayed a Multi-Agency Admin.
+    const home = editManagedHomeSuffix || getHomeSuffixForUser(selectedUser);
+    if (!home) {
       setMsgEl(actionMsg, "Cannot set Agency Admin: user has no home agency.", false);
       return { ok: false };
     }
-    if (managedSuffixes.length > 1) managedSuffixes = [managedSuffixes[0]];
+    managedSuffixes = [home];
   }
 
   if (!silentSuccess) setMsgEl(actionMsg, "Updating permissions...", true);
-
-  cancelGroupAutosave({ bumpEpoch: true });
 
   try {
     const payload = { role: desired };
@@ -3544,9 +3882,13 @@ async function applyPermissionsSelection({ silentSuccess = false } = {}) {
     renderGroupChips(selectedUser);
     renderGroupsBox();
     if (permissionsSelect && desired === "agency_admin") {
+      // editManagedSuffixes holds the additional agencies only; count the home agency too.
       permissionsSelect.value = permissionsUiFromManagedCount(
         true,
-        editManagedSuffixes.size
+        ManagedAgenciesPicker.mergeWithHome(
+          Array.from(editManagedSuffixes),
+          editManagedHomeSuffix || getHomeSuffixForUser(selectedUser)
+        ).length
       );
     }
     updateEditManagedAgenciesVisibility();
@@ -3926,120 +4268,6 @@ thead.addEventListener("click", (e) => {
 });
 
 // ---------- Update name + email ----------
-if (saveUserDetailsBtn) {
-  saveUserDetailsBtn.onclick = async () => {
-    if (!selectedUser) return;
-
-    setMsgEl(nameMsg, "");
-    setMsgEl(actionMsg, "");
-
-    const first = String(firstNameInput.value || "").trim();
-    const last = String(lastNameInput.value || "").trim();
-    if (!first && !last) {
-      return setMsgEl(nameMsg, "Enter a first or last name.", false);
-    }
-
-    const newName = last ? `${last}, ${first}` : first;
-    const email = String(emailInput.value || "").trim();
-
-    if (email && !emailInput.checkValidity()) {
-      return setMsgEl(nameMsg, "Invalid email format.", false);
-    }
-
-    let nameRes;
-    try {
-      nameRes = await fetch(`/api/users/${selectedUser.pk}/name`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newName }),
-      });
-    } catch {
-      return setMsgEl(nameMsg, "Network error while updating name.", false);
-    }
-
-    const nameOut = await readJsonSafe(nameRes);
-    if (!nameRes.ok) {
-      return setMsgEl(
-        nameMsg,
-        (nameOut.json && nameOut.json.error) || `Name update failed (HTTP ${nameRes.status})`,
-        false
-      );
-    }
-
-    let emailRes;
-    try {
-      emailRes = await fetch(`/api/users/${selectedUser.pk}/email`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email }),
-      });
-    } catch {
-      return setMsgEl(nameMsg, "Name updated, but network error while updating email.", false);
-    }
-
-    const emailOut = await readJsonSafe(emailRes);
-    if (!emailRes.ok) {
-      return setMsgEl(
-        nameMsg,
-        (emailOut.json && emailOut.json.error) || `Email update failed (HTTP ${emailRes.status})`,
-        false
-      );
-    }
-
-    if (USER_PHONE_FIELD_ENABLED && phoneInput) {
-      const phone = String(phoneInput.value || "").trim();
-      let phoneRes;
-      try {
-        phoneRes = await fetch(`/api/users/${selectedUser.pk}/phone`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ phone }),
-        });
-      } catch {
-        return setMsgEl(nameMsg, "Name and email updated, but network error while updating phone.", false);
-      }
-
-      const phoneOut = await readJsonSafe(phoneRes);
-      if (!phoneRes.ok) {
-        return setMsgEl(
-          nameMsg,
-          (phoneOut.json && phoneOut.json.error) || `Phone update failed (HTTP ${phoneRes.status})`,
-          false
-        );
-      }
-
-      const attrs = { ...(selectedUser.attributes || {}) };
-      if (phone) {
-        attrs.phone = phone;
-      } else {
-        delete attrs.phone;
-      }
-      selectedUser.attributes = attrs;
-    }
-
-    selectedUser.name = newName;
-    selectedUser.email = email;
-
-    const patch = (u) =>
-      String(u.pk) === String(selectedUser.pk)
-        ? {
-            ...u,
-            name: newName,
-            email,
-            attributes: selectedUser.attributes || u.attributes,
-          }
-        : u;
-
-    allUsers = (allUsers || []).map(patch);
-    const updatedVisible = (window.__lastUsers || []).map(patch);
-    window.__lastUsers = updatedVisible.slice();
-    renderResults(updatedVisible);
-
-    setMsgEl(nameMsg, "User details updated.", true);
-  };
-}
-
-
 // ---------- Reset password ----------
 resetPwBtn.onclick = async () => {
   if(!selectedUser) return;
@@ -4116,31 +4344,13 @@ async function applyTemplateSelection({ silentSuccess = false } = {}) {
     return { ok: true, skipped: true };
   }
 
-  cancelGroupAutosave({ bumpEpoch: true });
-
   const templateGroupNames = Array.isArray(template.groups) ? template.groups : [];
   if (!templateGroupNames.length) {
     setMsgEl(actionMsg, "This template has no groups configured.", false);
     return { ok: false };
   }
 
-  for (const gName of templateGroupNames) {
-    await searchPortalGroups(gName);
-  }
-
-  const nameToId = {};
-  for (const [id, name] of groupIndex.entries()) {
-    const n = String(name || "").trim().toLowerCase();
-    if (!n) continue;
-    nameToId[n] = id;
-  }
-
-  const newGroupIds = templateGroupNames
-    .map(gName => {
-      const key = String(gName || "").trim().toLowerCase();
-      return nameToId[key] || null;
-    })
-    .filter(Boolean);
+  const newGroupIds = await templateGroupIdsFor(template);
 
   if (!newGroupIds.length) {
     setMsgEl(actionMsg, "Template groups could not be matched to available groups.", false);
@@ -4148,8 +4358,8 @@ async function applyTemplateSelection({ silentSuccess = false } = {}) {
   }
 
   // Preserve internal/hidden groups and mutual aid channels; templates only replace portal-visible agency groups.
-  const currentIds = Array.isArray(selectedUser.groups) ? selectedUser.groups.map(x => String(x)) : [];
-  const finalGroupIds = mergeTemplateApplyGroupIds(currentIds, newGroupIds);
+  // Start from the saved groups (selectedUser.groups may hold the live preview).
+  const finalGroupIds = mergeTemplateApplyGroupIds(lastConfirmedGroupIds.map(String), newGroupIds);
 
   if (!silentSuccess) setMsgEl(actionMsg, "Applying template...", true);
 
@@ -4182,12 +4392,19 @@ async function applyTemplateSelection({ silentSuccess = false } = {}) {
   lastConfirmedGroupIds = Array.from(pickedGroupIds);
 
   selectedUser.__role = roleForUser(selectedUser);
+  setSelectedUserTemplateName(selectedTemplateName || "Manual Group Selection");
   renderGroupChips(selectedUser);
   renderGroupsBox();
 
   const patch = (u) =>
     String(u.pk) === String(selectedUser.pk)
-      ? { ...u, groups: selectedUser.groups, __role: selectedUser.__role }
+      ? {
+          ...u,
+          groups: selectedUser.groups,
+          __role: selectedUser.__role,
+          current_template: selectedUser.current_template ?? u.current_template,
+          attributes: selectedUser.attributes || u.attributes,
+        }
       : u;
 
   allUsers = (allUsers || []).map(patch);
@@ -4199,39 +4416,11 @@ async function applyTemplateSelection({ silentSuccess = false } = {}) {
   return { ok: true, templateApplied: true };
 }
 
-if (applyChangesBtn) applyChangesBtn.addEventListener("click", async () => {
-  if (!selectedUser) return;
-  setMsgEl(actionMsg, "Applying changes...", true);
-  applyChangesBtn.disabled = true;
-  try {
-    const templateRes = await applyTemplateSelection({ silentSuccess: true });
-    if (!templateRes?.ok) return;
+if (applyChangesBtn) applyChangesBtn.addEventListener("click", applyEditChanges);
 
-    const permRes = await applyPermissionsSelection({ silentSuccess: true });
-    if (!permRes?.ok) return;
-
-    const roleRes = await applyRoleSelection({ silentSuccess: true });
-    if (!roleRes?.ok) return;
-
-    const radioRes = await applyRadioCallsignSelection({ silentSuccess: true });
-    if (!radioRes?.ok) return;
-
-    setMsgEl(actionMsg, "Changes applied.", true);
-  } finally {
-    applyChangesBtn.disabled = false;
-  }
-});
-
-  async function loadAllUsers(){
-    if (usersSearchAbort) {
-      usersSearchAbort.abort();
-    }
-    usersSearchAbort = new AbortController();
-    const { signal } = usersSearchAbort;
-    const myRequestId = ++usersSearchRequestId;
-
-    setMsgEl(msg, "Loading users...", true);
-
+// The Users search filters (agency, template, search text, sort) as /api/users/search params.
+// Shared by the table and the bulk Email Device Links send.
+function currentUserSearchParams() {
   const params = new URLSearchParams({
     page: String(currentPage),
     pageSize: String(PAGE_SIZE),
@@ -4261,6 +4450,21 @@ if (applyChangesBtn) applyChangesBtn.addEventListener("click", async () => {
 
   const qVal = String(currentSearch || "").trim();
   if (qVal) params.set("q", qVal);
+  return params;
+}
+
+  async function loadAllUsers(){
+    if (usersSearchAbort) {
+      usersSearchAbort.abort();
+    }
+    usersSearchAbort = new AbortController();
+    const { signal } = usersSearchAbort;
+    const myRequestId = ++usersSearchRequestId;
+
+    setMsgEl(msg, "Loading users...", true);
+
+  const params = currentUserSearchParams();
+  const qVal = String(currentSearch || "").trim();
 
   let res;
   let out;
@@ -4356,6 +4560,140 @@ if (exportUsersCsvBtn) {
     }
   });
 }
+
+// -------------------- Bulk Email Device Links (#243) --------------------
+// Each active user with an email in the current search (agency / template / text filters,
+// all pages) gets their own enrollment and/or preferences link. One request per user.
+const bulkEmailLinksBtn = document.getElementById("bulkEmailLinksBtn");
+const bulkEmailLinksOverlay = document.getElementById("bulkEmailLinksOverlay");
+const bulkEmailLinksCloseBtn = document.getElementById("bulkEmailLinksCloseBtn");
+const bulkEmailLinksSendBtn = document.getElementById("bulkEmailLinksSendBtn");
+const bulkEmailLinksCount = document.getElementById("bulkEmailLinksCount");
+const bulkEmailLinksEnroll = document.getElementById("bulkEmailLinksEnroll");
+const bulkEmailLinksPref = document.getElementById("bulkEmailLinksPref");
+const bulkEmailLinksMsg = document.getElementById("bulkEmailLinksMsg");
+const bulkEmailLinksErrors = document.getElementById("bulkEmailLinksErrors");
+const BULK_EMAIL_CONCURRENCY = 3;
+let bulkEmailTargets = [];
+let bulkEmailRunId = 0; // bumped on close so a running send stops
+let bulkEmailRunning = false;
+
+async function collectBulkEmailTargets() {
+  const params = currentUserSearchParams();
+  params.set("pageSize", "100");
+  const targets = [];
+  let skipped = 0;
+  for (let page = 1; page <= 100; page++) {
+    params.set("page", String(page));
+    const res = await fetch(`/api/users/search?${params.toString()}`);
+    let data = {};
+    try { data = await res.json(); } catch { data = {}; }
+    if (!res.ok) throw new Error(data.error || "Failed to load users");
+    for (const u of Array.isArray(data.users) ? data.users : []) {
+      if (u && u.is_active && String(u.email || "").trim() && !userActionsLocked(u.username)) {
+        targets.push({ pk: u.pk, username: u.username });
+      } else {
+        skipped++;
+      }
+    }
+    if (!data.hasNext) break;
+  }
+  return { targets, skipped };
+}
+
+function refreshBulkEmailSendState() {
+  if (!bulkEmailLinksSendBtn) return;
+  const picked = !!(bulkEmailLinksEnroll?.checked || bulkEmailLinksPref?.checked);
+  bulkEmailLinksSendBtn.disabled = bulkEmailRunning || !picked || !bulkEmailTargets.length;
+}
+
+function closeBulkEmailLinksModal() {
+  if (!bulkEmailLinksOverlay) return;
+  bulkEmailRunId++;
+  bulkEmailRunning = false;
+  bulkEmailLinksOverlay.style.display = "none";
+  document.body.classList.remove("noScroll");
+}
+
+async function openBulkEmailLinksModal() {
+  if (!bulkEmailLinksOverlay) return;
+  const runId = ++bulkEmailRunId;
+  bulkEmailTargets = [];
+  bulkEmailRunning = false;
+  if (bulkEmailLinksErrors) bulkEmailLinksErrors.innerHTML = "";
+  setMsgEl(bulkEmailLinksMsg, "", true);
+  if (bulkEmailLinksCount) bulkEmailLinksCount.textContent = "Finding users...";
+  refreshBulkEmailSendState();
+  bulkEmailLinksOverlay.style.display = "flex";
+  document.body.classList.add("noScroll");
+  try {
+    const { targets, skipped } = await collectBulkEmailTargets();
+    if (runId !== bulkEmailRunId) return;
+    bulkEmailTargets = targets;
+    if (bulkEmailLinksCount) {
+      bulkEmailLinksCount.textContent =
+        `${targets.length} user(s) in the current search will get an email.` +
+        (skipped ? ` ${skipped} skipped (disabled or no email).` : "");
+    }
+  } catch (err) {
+    if (runId !== bulkEmailRunId) return;
+    if (bulkEmailLinksCount) bulkEmailLinksCount.textContent = "";
+    setMsgEl(bulkEmailLinksMsg, err?.message || String(err), false);
+  }
+  refreshBulkEmailSendState();
+}
+
+async function sendBulkEmailLinks() {
+  const links = { enroll: !!bulkEmailLinksEnroll?.checked, pref: !!bulkEmailLinksPref?.checked };
+  if (!links.enroll && !links.pref) return;
+  const runId = bulkEmailRunId;
+  const queue = bulkEmailTargets.slice();
+  const total = queue.length;
+  let sent = 0;
+  let failed = 0;
+  bulkEmailRunning = true;
+  refreshBulkEmailSendState();
+  if (bulkEmailLinksErrors) bulkEmailLinksErrors.innerHTML = "";
+  const progress = () => setMsgEl(bulkEmailLinksMsg, `Sending... ${sent + failed} of ${total}`, true);
+  progress();
+  async function worker() {
+    while (queue.length && runId === bulkEmailRunId) {
+      const t = queue.shift();
+      try {
+        await postUserEmailLinks(t.pk, links);
+        sent++;
+      } catch (err) {
+        failed++;
+        if (bulkEmailLinksErrors && runId === bulkEmailRunId) {
+          const li = document.createElement("li");
+          li.textContent = `${t.username}: ${err?.message || String(err)}`;
+          bulkEmailLinksErrors.appendChild(li);
+        }
+      }
+      if (runId === bulkEmailRunId) progress();
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(BULK_EMAIL_CONCURRENCY, total) }, worker));
+  if (runId !== bulkEmailRunId) return;
+  bulkEmailRunning = false;
+  setMsgEl(bulkEmailLinksMsg, `Sent ${sent} of ${total}.` + (failed ? ` ${failed} failed.` : ""), !failed);
+  refreshBulkEmailSendState();
+}
+
+if (bulkEmailLinksBtn) bulkEmailLinksBtn.addEventListener("click", openBulkEmailLinksModal);
+if (bulkEmailLinksCloseBtn) bulkEmailLinksCloseBtn.addEventListener("click", closeBulkEmailLinksModal);
+if (bulkEmailLinksOverlay) bulkEmailLinksOverlay.addEventListener("click", (e) => {
+  if (e.target === bulkEmailLinksOverlay && !bulkEmailRunning) closeBulkEmailLinksModal();
+});
+if (bulkEmailLinksSendBtn) bulkEmailLinksSendBtn.addEventListener("click", sendBulkEmailLinks);
+[bulkEmailLinksEnroll, bulkEmailLinksPref].forEach((cb) => {
+  if (cb) cb.addEventListener("change", refreshBulkEmailSendState);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && bulkEmailLinksOverlay && bulkEmailLinksOverlay.style.display !== "none" && !bulkEmailRunning) {
+    closeBulkEmailLinksModal();
+  }
+});
 
 (async () => {
   try {
@@ -4588,8 +4926,8 @@ if (exportUsersCsvBtn) {
   overflow: auto;
   border: 1px solid var(--line);
   background: var(--panel);
-  border-radius: 16px;
-  box-shadow: 0 12px 40px rgba(0,0,0,.45);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--elevate-lg);
 }
 
 /* Large screens: keep the edit-user dialog inside the overlay; only the groups list scrolls.
@@ -4702,13 +5040,13 @@ body.noScroll .main{
 .panel{
   border:1px solid var(--glass-border);
   background: var(--glass-fill);
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   padding: 12px;
 }
 
 .topPanels .panel.editTopPanel{
   padding: 8px 10px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
 }
 
 .editTopPanelGrid{
@@ -4785,7 +5123,7 @@ body.noScroll .main{
   padding: 10px;
   border: 1px solid var(--line);
   background: var(--glass-fill);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   min-height: 44px;
 }
 .chip{
@@ -4820,7 +5158,7 @@ th.sortable:hover{
   margin-top: 10px;
   border: 1px solid var(--line);
   background: var(--panel);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 10px;
 
   max-height: 320px;
@@ -4842,7 +5180,7 @@ th.sortable:hover{
   gap: 8px;
 
   padding: 6px 8px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
@@ -4868,7 +5206,7 @@ th.sortable:hover{
   display: flex;
   align-items: center;
   gap: 10px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--glass-border);
   background: var(--glass-fill);
 }
@@ -4908,6 +5246,31 @@ th.sortable:hover{
 
 .templateBarApplyBtn{
   margin-left: auto;
+}
+/* Greyed out until a change is pending (refreshApplyChangesState). */
+.templateBarApplyBtn:disabled{
+  opacity: .45;
+  cursor: not-allowed;
+  filter: grayscale(.6);
+}
+
+/* Closing Edit User with changes not applied */
+#editUnsavedOverlay{
+  z-index: 1100;
+}
+.editUnsavedModal{
+  width: min(460px, 96vw);
+}
+.editUnsavedActions{
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+@media (max-width: 640px){
+  .editUnsavedActions .btn{
+    flex: 1 1 100%;
+    min-height: 44px;
+  }
 }
 
 .createEmailPwdRow,
@@ -4986,7 +5349,7 @@ th.sortable:hover{
   border: 1px solid var(--line);
   color: var(--text);
   padding: 8px 10px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   font-size: 14px;
   font-weight: 400;
   font-family: inherit;
@@ -5028,8 +5391,7 @@ th.sortable:hover{
   align-items: center;
   justify-content: center;
   background: rgba(0,0,0,0.5);
-  border-radius: 0 0 12px 12px;
-  backdrop-filter: blur(2px);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
 }
 .editUserModalLoading[hidden]{
   display: none !important;
@@ -5037,7 +5399,7 @@ th.sortable:hover{
 .editUserModalLoadingCard{
   text-align: center;
   padding: 20px 28px;
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--panel, #1a1a1e);
   border: 1px solid var(--line, rgba(255,255,255,0.1));
   max-width: 320px;
@@ -5074,7 +5436,7 @@ th.sortable:hover{
     width: 100%;
     max-width: 100%;
     max-height: 100%;
-    border-radius: 12px;
+    border-radius: var(--radius-lg);
   }
   #modalOverlay .modalHeader{
     padding: 10px;
@@ -5257,7 +5619,12 @@ th.sortable:hover{
 }
 
 tr.row-disabled {
-  background: color-mix(in srgb, var(--muted) 16%, var(--card));
+  background: transparent;
+  color: var(--muted);
+}
+
+/* The list count is neutral information, not a success state. */
+#msg.msg.ok {
   color: var(--muted);
 }
 
@@ -5304,11 +5671,12 @@ tr.row-disabled td {
     grid-template-columns: 1fr 1fr;
     grid-template-areas:
       "title title"
-      "agency template"
-      "name email"
+      "name agency"
+      "template template"
+      "email email"
       "actions actions";
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: var(--radius-lg);
     background: var(--panel);
     overflow: hidden;
   }
@@ -5324,7 +5692,7 @@ tr.row-disabled td {
   .listCardTable tbody td {
     display: block;
     border-top: none;
-    padding: 8px 12px;
+    padding: 4px 12px;
     word-break: normal;
     overflow-wrap: anywhere;
     min-width: 0 !important;
@@ -5335,12 +5703,16 @@ tr.row-disabled td {
   .listCardTable tbody td[data-label]::before {
     content: attr(data-label);
     display: block;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.03em;
     color: var(--muted);
-    margin-bottom: 4px;
+    margin-bottom: 2px;
+  }
+
+  .usersListTable tbody td[data-label] {
+    font-size: 14px;
   }
 
   .listCardTable .cardTitleCell::before,
@@ -5382,7 +5754,7 @@ tr.row-disabled td {
   }
 
   .listCardTable .cardActionsCell {
-    padding-top: 10px;
+    padding-top: 8px;
     padding-bottom: 12px;
   }
 
@@ -5412,9 +5784,17 @@ tr.row-disabled td {
     padding: 8px 0;
   }
 
-  /* Edit full width; QR pair + toggle/delete share rows below */
-  .usersListTable .cardActionsRow > .btn:first-child {
-    grid-column: 1 / -1;
+  /* Users: actions wrap as a compact strip (Edit / Enroll QR / Pref QR on
+     the first row, Disable / Delete below) instead of one button per line. */
+  .usersListTable .cardActionsRow {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .usersListTable .cardActionsRow .btn {
+    flex: 1 1 28%;
+    width: auto !important;
   }
 
   #searchForm select,
@@ -5442,6 +5822,61 @@ tr.row-disabled td {
 .usersExportCardActions {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .usersExportCardActions .btn {
+    flex: 1 1 100%;
+  }
+}
+
+.bulkEmailLinksModal {
+  max-width: 480px;
+}
+
+.bulkEmailLinksCount {
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+}
+
+.bulkEmailLinksPicks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  margin-bottom: 14px;
+}
+
+.bulkEmailLinksPick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  cursor: pointer;
+}
+
+.bulkEmailLinksActions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 640px) {
+  .bulkEmailLinksActions .btn {
+    flex: 1 1 100%;
+  }
+}
+
+.bulkEmailLinksErrors {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  max-height: 200px;
+  overflow-y: auto;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.bulkEmailLinksErrors:empty {
+  display: none;
 }
 
 /* Pagination controls */
@@ -5528,7 +5963,7 @@ tr.row-disabled td {
   max-width: 280px;
   width: 100%;
   height: auto;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   display: block;
   margin: 0 auto;
 }
@@ -5550,8 +5985,53 @@ tr.row-disabled td {
   padding-right: 10px;
 }
 
-.userQrPairActions .btn#userQrDataPackageBtn {
+.userQrPairActions .btn#userQrDataPackageBtn,
+.userQrPairActions .btn.userQrEmailBtn {
   flex: 1 1 100%;
+}
+
+.userQrFormatPicker[hidden] {
+  display: none !important;
+}
+
+/* Enroll QR format picker: connected toggle like Settings > Off / Selected / All, one short row. */
+.userQrFormatPicker {
+  flex-wrap: nowrap;
+  gap: 0;
+  width: 100%;
+  max-width: 100%;
+  margin: 0 auto 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.userQrFormatPicker .segBtn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  font-size: 0.85rem;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.userQrFormatPicker .segBtn + .segBtn {
+  border-left: 1px solid var(--line);
+}
+
+.userQrFormatPicker .segBtn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+}
+
+.userQrFormatPicker .segBtn:focus-visible {
+  outline: 2px solid var(--btn);
+  outline-offset: -2px;
 }
 
 .userQrPairCountdown {
@@ -5585,13 +6065,3 @@ tr.row-disabled td {
 }
 </style>
 
-<style>
-.userReqBanner{
-  padding: 12px 14px;
-  border-radius: 12px;
-  font-weight: 800;
-  color: #ffffff;
-  background: #1a49af;
-  display:block;
-}
-</style>

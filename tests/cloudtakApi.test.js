@@ -427,6 +427,18 @@ function installFakeFetch() {
       const savedToken = settings.CLOUDTAK_API_TOKEN;
       settings = { ...settings, CLOUDTAK_API_TOKEN: "" };
       await assert.rejects(() => marketplace.performInstall({ id: "job-api5", kind: "install" }, plugin), /installs over the CloudTAK API.*Nothing was changed/);
+      // #247: Uninstall with no API connection refuses too: bundle stays listed, row kept, no SSH.
+      installed = { plugins: { demo: { sha: "abc1234567", dest: "demo", installedAt: "2026-01-01", installMethod: "api", bundleName: "demo" } } };
+      plugins = [{ id: "id-demo", name: "demo", version: "1.2.0", enabled: true }];
+      await assert.rejects(() => marketplace.performUninstall({ id: "job-api5u" }, "demo", plugin), /Set the API connection.*Nothing was changed/);
+      assert.strictEqual(installed.plugins.demo.bundleName, "demo", "installed row kept");
+      assert.strictEqual(plugins.length, 1, "bundle still published");
+      // Same for a plugin no longer in the catalog (found by its row).
+      await assert.rejects(() => marketplace.performUninstall({ id: "job-api5v", pluginId: "demo" }, "demo", null), /Nothing was changed/);
+      assert.ok(installed.plugins.demo, "row kept");
+      assert.strictEqual(sshCalls.length, 0, "no SSH when the uninstall is refused");
+      installed = { plugins: {} };
+      plugins = [];
       // CloudTAK older than 14.2: same.
       settings = { ...settings, CLOUDTAK_API_TOKEN: savedToken };
       serverVersion = "14.1.1";
@@ -627,9 +639,9 @@ function installFakeFetch() {
         const helperSrc = fs2.readFileSync(path2.join(__dirname, "..", "host-helpers", "marketplace-helper"), "utf8");
         const cmd = helperSrc.slice(helperSrc.indexOf("cmd_reclaim() {"), helperSrc.indexOf('echo "reclaim ok"'));
         assert.ok(!/mkdir -p/.test(cmd), "helper reclaim never mkdir -p as root");
-        assert.match(cmd, /install -d -o "\$user" -g "\$group" -m 0755 "\$d"/);
-        assert.match(cmd, /elif \[ -d "\$\(dirname "\$d"\)" \]; then/);
-        assert.match(helperSrc, /^HELPER_VERSION=9$/m);
+        assert.match(cmd, /mkdir -m 0755 -- "\$leaf" && chown -h -- "\$user:\$group" "\$leaf"/);
+        assert.match(cmd, /enter_dir_below "\$real" "\$\(dirname "\$rel"\)" \|\| exit 0/);
+        assert.match(helperSrc, /^HELPER_VERSION=12$/m);
       }
 
       // ---- Plugin removed from the catalog: "no longer supported" card, uninstall only ----

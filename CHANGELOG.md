@@ -11,30 +11,114 @@ All notable changes to this project will be documented in this file.  Minor qual
 
 ## Version History
 
-### v2.0.44 - IN PROGRESS
+### v2.1.11 - IN PROGRESS
 🎉 `New Feature` - API tokens and a local MCP server (`tools/mcp-server`) let scripts and AI agents propose new users, agencies, mutual aid, agency groups, templates and bulk group adds. Global admins create tokens under Server Settings → API Tokens (agency scope, expiry, and each extra permission off by default) and approve or reject every proposal under Server Settings → API Requests; an approved request runs once, within 30 minutes, and only if nothing changed since approval. A token is never a global admin, can't create admin users, can't use protected, private, hidden or existing mutual aid groups in group, template or bulk add requests, and every change is in the Audit Log under the token's name. Needs the `/api/v1` route in Caddy (see `docs/API-AND-MCP.md`)<br>
 🐛 `Bug Fix` - Agency admins can no longer change groups, templates or user group memberships for groups their agencies don't manage, rename a group to an admin or mutual aid name, or move a group to another agency without also setting its type. Integrations and SSH settings are global-admin only<br>
-🔌 `Plugin Update` - Air Aware 3.0 installs from the CloudTAK Marketplace as a plugin only: no server route and no CloudTAK rebuild. The Marketplace turns on CloudTAK's plugin proxy and allows the four sources Air Aware needs (mapdepot.takwerx.org, tfr.faa.gov, services6.arcgis.com, aviationweather.gov). Updating from 2.x removes the old server route once. Users load it under Settings → Plugins<br>
-✨ `Enhancement` - CloudTAK Plugin Marketplace installs, updates and removes phone-ready plugins (LiveWX, Rubber Sheet, Measure, Air Aware) only through the CloudTAK API: no SSH and no CloudTAK rebuild. Plugins that also have server routes (Quick Point Dropper, Sidebar Configurator, Terrain Data Downloader) publish their UI over the API and skip the SSH install and rebuild when only the UI changed. When a plugin's newest release drops its server-side files, the Marketplace notices and moves it to API-only on the next Update, with no catalog change needed. The catalog now names each plugin's bundle file exactly, so source archives (Dispatcher, CrossTAK) are no longer mistaken for phone bundles. After an API install the job log reminds admins that each user loads the plugin under Settings → Plugins<br>
-🎉 `New Feature` - Backend Change - The CloudTAK marketplace helper (now version 8) has a new `cloudtak-api` command that prints the infra-TAK CloudTAK URL and token from `/etc/infratak/cloudtak-api.json`, and TAK Portal now uses it to fill in the CloudTAK API connection on infra-TAK hosts when no token is saved (manual paste still works). It takes no arguments, makes no network call, and refuses unless the file is a regular, root-owned file with mode 0600 or tighter in a root-owned directory chain. Version 8 also removes the helper's `self-install` command, which let the SSH account replace the root-run helper; infra-TAK keeps its own pinned helper (#201)<br>
-✨ `Enhancement` - On TAK Server 5.6 or newer, TAK Portal now uses TAK's own APIs instead of SSH for several certificate jobs, and falls back to SSH when the API path can't be used. New integration certs are signed through the API: the private key is made in the portal and never stored on the TAK host. The integration then signs in as itself, because TAK only signs for the signed-in user. Those certs are also revoked through the API. Enrollment packages and the integration cert zip build their truststores from the TAK CA chain, checked against the configured TAK CA, instead of reading `.p12` files over SSH. The restart health check now uses the lighter `/api/version`. The SSH test also checks that the portal's TAK admin certificate works. Older servers, servers with signing turned off, and certs made earlier with `makeCert.sh` keep using SSH. Set `TAK_USE_MARTI_CERT_APIS=false` to always use SSH (#195)<br>
-🐛 `Bug Fix` - CloudTAK Marketplace Uninstall now stops and removes the plugin container and image for plugins whose compose file has no top-level `services:` line (like Print). Before, `cloudtak-print` kept running and came back after a reboot (#197)<br>
-✨ `Enhancement` - Data Sync and Data Package Manager now fit phone screens: bulk actions, group search and Select All / Clear All buttons stack instead of overflowing, and the mission/package cards wrap long dates and sizes (#193)<br>
-⬆️ `Dependency Update` - TAK Portal container now runs on Node.js 26 (was 22): Docker base image moved to `node:26-alpine` (pinned by digest) and the minimum Node version is now 26 (#166)<br>
-🎉 `New Feature` - Live Map can use your own ATAK-style icon sets. Settings → Live Map → Custom Icon Sets lets an admin import an iconset ZIP (PNG icons plus `iconset.xml`) and remove it again. Markers whose `usericon` path points at the imported set show its icons, other markers keep the generic fallback, and imported sets are stored on the data volume so they survive restarts and updates. Uploads are admin-only and checked for safe paths, PNG-only files and size limits. An optional Auto-Import Icon Sets switch also imports iconset ZIPs found in data packages and Data Sync missions (#143)<br>
-⬆️ `Dependency Update` - Backend Change - Upgraded `archiver` from 7 to 8 (ESM-only). Enrollment, preference, data, backup and plugin packages are built through one small wrapper, so the generated zips are unchanged. Node 22.12 or newer is now required (#175)<br>
-🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace API connection URL check no longer uses a slow-to-evaluate pattern on a very long run of trailing slashes (CodeQL js/polynomial-redos).<br>
-🐛 `Bug Fix` - Backend Change - CloudTAK Marketplace no longer mails root a sudo security notice several times per update on hosts with narrow grants (like infra-TAK). It used to try a passwordless `cp` over the marketplace helper before every elevated step, which those grants always refuse. It now skips the refresh when the installed helper already matches, tries at most once per run, and updates the helper through its own new `self-install` verb (the helper is now version 6). An older helper without that verb is left in place with a log message: update it through infra-TAK, or re-run the TAK Portal SSH handshake on Portal-managed hosts. The remaining `true` checks before using a stored sudo password are also gone, and a stored password that sudo rejects is now tried once per run with a clear log message instead of on every elevated step (each wrong attempt also mails root) (#178)<br>
-✨ `Enhancement` - CloudTAK Marketplace now respects each plugin's minimum CloudTAK version. If your CloudTAK is older than a plugin needs, the update is no longer offered (not in Update All or update emails), a fresh install is refused before anything on the host changes, and the plugin card says "Update needs CloudTAK vX" (#189)<br>
-🎉 `New Feature` - CloudTAK API connection: in Settings → CloudTAK Plugin Marketplace → API connection (above SSH), paste the CloudTAK URL and an admin API token (stored encrypted) so TAK Portal can talk to CloudTAK directly instead of only over SSH. The CloudTAK Marketplace page shows a red banner when the connection is not set up or is failing (#132)<br>
-🎉 `New Feature` - CloudTAK Marketplace now installs, updates, and removes plugins that ship a phone bundle (CloudTAK 14.2+) entirely over the CloudTAK API, with no SSH, no source patching and no rebuild. The bundle is checked (sha256) and enabled automatically so it shows up under Settings → Plugins in the iOS and Android apps. Plugins that also need server routes or sidecars keep installing over SSH and get their phone bundle published too (#190)<br>
-✨ `Enhancement` - Plugins installed over SSH show an Update when a phone-capable release exists. Updating publishes the bundle first, then removes the old SSH-installed files and moves the plugin to the API. If publishing fails nothing is removed (#190)<br>
-✨ `Enhancement` - Check for Updates is faster for plugins that run through the CloudTAK API. It asks CloudTAK what is installed (one call) and compares it with the latest release bundle, with no commit lookups, and skips the SSH host scan when every installed plugin runs through the API<br>
-✨ `Enhancement` - CloudTAK Marketplace now puts CloudTAK's `package.json` back to its committed version when a job ends, fails or is cancelled. The build-only edits it makes (lint and type-check scripts, a temporary PDF.js dependency) no longer stay on the host. Git checkouts only<br>
-✨ `Enhancement` - CloudTAK Marketplace has a Clean Up Existing button. It lists old SSH-installed files (plugin folders, route files, persisted runtime, compose overlays, source clones) still on the CloudTAK host for plugins that now run through the API, and removes them as one queued job followed by a single rebuild. It also removes the duplicate compiled-in web copy of plugins that still use server routes but have a published phone bundle (the plugin showed twice in CloudTAK: sidebar and Settings → Plugins). Other SSH-installed plugins and plugins found on the host are never touched<br>
-✨ `Enhancement` - When an SSH-installed plugin with server routes publishes its phone bundle, the old compiled-in web copy is removed in the same job, so the plugin no longer appears twice in CloudTAK. Server routes and sidecars stay<br>
-✨ `Enhancement` - CloudTAK Marketplace cards show a green "v14 Enabled" pill on plugins that ship a phone bundle (CloudTAK 14.2+ architecture). Legacy web-only plugins get no pill (#190)<br>
-✨ `Enhancement` - When a TAK Portal user is removed, their CloudTAK profile is erased through the CloudTAK API (disabling a user leaves their CloudTAK profile alone) (needs the CloudTAK API token; switch off with `CLOUDTAK_USER_SYNC`). A missing profile counts as done, and a CloudTAK error is audited but never blocks the change (#132)<br>
+
+### v2.1.10 - 12/15/26
+🎉 `New Feature` - Admin-set video stream QR for the ICU ATAK plugin (#251)<br>
+✨ `Enhancement` - Data packages: replace the TAK row to change groups or title (#285)<br>
+✨ `Enhancement` - Marketplace Update CloudTAK button keeps plugin changes across updates (#273)<br>
+✨ `Enhancement` - Blue notice banners now follow your chosen accent color<br>
+✨ `Enhancement` - Settings button to remove the uploaded portal logo<br>
+✨ `Enhancement` - Email enrollment and preference links to users from Users page (#243)<br>
+✨ `Enhancement` - Data Packages and Data Sync show channel counts<br>
+🐛 `Bug Fix` - Marketplace CloudTAK rebuild retries the data.zip download (#275)<br>
+🐛 `Bug Fix` - Marketplace keeps Update when a restart cuts off the rebuild (#286)<br>
+🐛 `Bug Fix` - Data package group and title edits save on TAK Server 5.8 (#285)<br>
+⬆️ `Dependency Update` - Bump axios from 1.21.1 to 1.22.0<br>
+⬆️ `Dependency Update` - Bump undici from 8.13.1 to 8.14.1<br>
+⬆️ `Dependency Update` - Bump @tak-ps/node-tak from 12.38.0 to 12.42.0<br>
+⬆️ `Dependency Update` - Bump maplibre-gl from 6.19.0 to 6.22.0<br>
+⬆️ `Dependency Update` - Bump nodemailer from 10.6.3 to 10.6.6<br>
+
+### v2.1.9 - 12/11/26
+🎉 `New Feature` - Appearance menu: per-device theme and accent, replaces color/font settings<br>
+✨ `Enhancement` - Make the pre-push hook run on macOS and skip Linux-only helper test there<br>
+✨ `Enhancement` - Refreshed portal design: new layout, type and controls<br>
+🐛 `Bug Fix` - Marketplace shows each plugin's latest GitHub release version<br>
+🐛 `Bug Fix` - Live Map shows patched users only in their own channels<br>
+🔒 `Security` - Update protobufjs to fix three moderate advisories<br>
+🔒 `Security` - Live Map and Data Packages limit packages and markers to user's channels<br>
+⬆️ `Dependency Update` - protobufjs updated to 8.8.1 for two denial-of-service fixes<br>
+
+### v2.1.8 - 12/9/26
+🔒 `Security` - Agency admins can no longer change Global Admins or gain admin rights<br>
+🔒 `Security` - Docker image updated to Node.js 26.15.0 security release (#267)<br>
+
+### v2.1.7 - 12/8/26
+🎉 `New Feature` - Plugin Manager moves all plugins to a new ATAK version<br>
+✨ `Enhancement` - Plugin Manager redesigned: plugins grouped by ATAK build, with Update all<br>
+✨ `Enhancement` - Users Enroll QR can switch between TAK Aware / ATAK, iTAK and custom clients (#252)<br>
+✨ `Enhancement` - Edit User shows a live preview of a template's channels<br>
+🐛 `Bug Fix` - Plugin Manager TAK.gov and TAKwerx lists now default to latest ATAK<br>
+🐛 `Bug Fix` - Adding a plugin's new ATAK build no longer deletes other builds<br>
+🐛 `Bug Fix` - Worker no longer crash-loops on a duplicate mutual-aid save (#255)<br>
+🐛 `Bug Fix` - Replay v2 Marketplace install no longer fails CloudTAK lint on 14.4+ (#257)<br>
+🐛 `Bug Fix` - Marketplace uninstall fails instead of leaving the CloudTAK bundle (#259)<br>
+🐛 `Bug Fix` - Changing a user's template now saves the template name to Authentik<br>
+⬆️ `Dependency Update` - Bump jimp from 1.6.1 to 2.3.0<br>
+⬆️ `Dependency Update` - Bump nodemailer from 10.6.1 to 10.6.3<br>
+⬆️ `Dependency Update` - Bump sharp from 0.35.5 to 0.35.6<br>
+⬆️ `Dependency Update` - Bump marked from 18.3.0 to 18.4.0<br>
+⬆️ `Dependency Update` - Bump milsymbol from 3.0.5 to 3.0.6<br>
+
+### v2.1.6 - 12/6/26
+🐛 `Bug Fix` - Marketplace Uninstall refuses without the CloudTAK API connection (#247)<br>
+🐛 `Bug Fix` - Dashboard user counts now match the Users list (#249)<br>
+⬆️ `Dependency Update` - Bump minimatch from 11.0.9 to 11.0.10<br>
+
+### v2.1.5 - 12/5/26
+🎉 `New Feature` - Supported TAK Clients can be limited to selected agencies (#231)<br>
+✨ `Enhancement` - Agencies get a permanent ID stamped on users and admin groups (#230)<br>
+✨ `Enhancement` - Users on a template carry its colour override as agency colour (#230)<br>
+✨ `Enhancement` - Quick Point Dropper now installs over the CloudTAK API only<br>
+🐛 `Bug Fix` - Agency colour changes now update existing users (#230)<br>
+🐛 `Bug Fix` - County edits on State/Federal agencies no longer change other agencies (#235)<br>
+🐛 `Bug Fix` - Agency State dropdown now has separate USA and FED values (#237)<br>
+🐛 `Bug Fix` - Marketplace "no CloudTAK checkout" error now names the host searched (#238)<br>
+🐛 `Bug Fix` - Fixes failed admin group rename dropping agency admins' access (#236)<br>
+🐛 `Bug Fix` - Fixes worker freezing when a template change updates many users (#244)<br>
+
+### v2.1.4 - 12/3/26
+🐛 `Bug Fix` - Fixes tak.gov plugin downloads failing for linked accounts (#222)<br>
+🐛 `Bug Fix` - Fixes TAKwerx plugin list hitting GitHub rate limits<br>
+🐛 `Bug Fix` - Timed-out Marketplace installs now stop the host build (#224)<br>
+🐛 `Bug Fix` - Fixes Marketplace API installs failing with blank error during CloudTAK restart (#225)<br>
+
+### v2.1.3 - 12/2/26
+✨ `Enhancement` - Edit User saves only on Apply Changes, with unsaved-changes warning<br>
+🔒 `Security` - Existing group names containing `|` can no longer grant admin<br>
+🐛 `Bug Fix` - Fixes an auto-save condition that was breaking the ability to promote users to admins<br>
+🐛 `Bug Fix` - Uninstalling Replay no longer leaves CloudTAK unable to rebuild<br>
+🐛 `Bug Fix` - Marketplace removes old LiveWX server route breaking CloudTAK 14.6 builds<br>
+
+### v2.1.2 - 12/2/26
+🐛 `Bug Fix` - Marketplace uninstall now removes the plugin image and leftover containers (#217)<br>
+🐛 `Bug Fix` - Integration cert API signing works with Let's Encrypt certificate on 8446 (#218)<br>
+🐛 `Bug Fix` - Marketplace helper (v11) no longer follows links in the CloudTAK folder when removing, installing or reclaiming plugins (#201)<br>
+
+### v2.1.1 - 12/1/26
+✨ `Enhancement` - Live Map mission attachments open in a new tab when clicked<br>
+🐛 `Bug Fix` - Channel patch no longer shows a person twice to users in both channels<br>
+🐛 `Bug Fix` - A damaged settings.json is no longer overwritten with defaults (#213)<br>
+
+### v2.1.0 - 12/1/26
+🎉 `New Feature` - CloudTAK Marketplace installs, updates and removes phone-bundle plugins (CloudTAK 14.2+) through the CloudTAK API, with no SSH or rebuild (#190)<br>
+🎉 `New Feature` - CloudTAK API connection in Settings → CloudTAK Plugin Marketplace (URL + admin token), with a banner when it is not working (#132)<br>
+🎉 `New Feature` - Live Map custom ATAK icon sets: import an iconset ZIP under Settings → Live Map (#143)<br>
+✨ `Enhancement` - TAK Server 5.6+ signs and revokes integration certs through TAK's API instead of SSH, falling back to SSH when needed (#195)<br>
+✨ `Enhancement` - CloudTAK Marketplace skips updates a plugin's minimum CloudTAK version rules out (#189)<br>
+✨ `Enhancement` - Removing a TAK Portal user also erases their CloudTAK profile (#132)<br>
+✨ `Enhancement` - Plugins removed from the Marketplace catalog can no longer be installed or updated, only removed<br>
+🔌 `Plugin Update` - Air Aware 3.0 installs as a plugin only, with no server route or rebuild<br>
+🐛 `Bug Fix` - Live Map only overlays georeferenced images; other mission attachments are listed (#203)<br>
+🐛 `Bug Fix` - Marketplace no longer lists CloudTAK 14.5's built-in plugins as installed<br>
+🐛 `Bug Fix` - Marketplace jobs no longer break CloudTAK `./cloudtak.sh update` with permission errors<br>
+🐛 `Bug Fix` - Marketplace uninstall now removes the plugin's Docker container, such as `cloudtak-print` (#197)<br>
+🐛 `Bug Fix` - Marketplace root access on a separate CloudTAK SSH host no longer fails or mails root (#178)<br>
+🐛 `Bug Fix` - Marketplace cards no longer show stale Update buttons after a job completes<br>
+⬆️ `Dependency Update` - Node.js 26 base image, minimum Node now 26 (#166)<br>
 
 ### v2.0.43 - 11/25/26
 ✨ `Enhancement` - Settings → SMS now has an SMS Consent Notice toggle. When on, you type your own notice and Request Access shows it under the optional Phone Number field with a checkbox the user must tick to agree before submitting a phone number (#142)<br>

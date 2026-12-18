@@ -507,14 +507,26 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk, createC
     const clearTimers = () => {
       while (timers.length) clearTimeout(timers.pop());
     };
-    const cancelledPayload = () => ({
+    let timedOut = false;
+    const timedOutPayload = () => ({
       ok: false,
-      cancelled: true,
-      message: "Cancelled.",
+      message: "SSH command timed out.",
       stdout: "",
       stderr: "",
       exitCode: null,
     });
+    // After a timeout the stream-close and ready paths must still report the timeout.
+    const cancelledPayload = () =>
+      timedOut
+        ? timedOutPayload()
+        : {
+            ok: false,
+            cancelled: true,
+            message: "Cancelled.",
+            stdout: "",
+            stderr: "",
+            exitCode: null,
+          };
     const done = (payload) => {
       if (finished || handingOff) return;
       finished = true;
@@ -548,12 +560,24 @@ function execOverSsh(connectConfig, command, timeoutMs = 30000, onChunk, createC
     activeAbort = abort;
 
     const t = setTimeout(() => {
-      done({
-        ok: false,
-        message: "SSH command timed out.",
-        stdout: "",
-        stderr: "",
-        exitCode: null,
+      // Stop the remote command too (#224). Closing the connection alone leaves a docker
+      // build running on the host, which then recreates the container the cleanup removed.
+      if (finished || handingOff) return;
+      timedOut = true;
+      cancelled = true; // done() destroys the connection instead of ending it politely
+      if (!stream) {
+        done(timedOutPayload());
+        return;
+      }
+      sendRemoteInterrupt(stream, "INT");
+      later(800, () => {
+        if (finished || handingOff) return;
+        sendRemoteInterrupt(stream, "TERM");
+        later(800, () => {
+          if (finished || handingOff) return;
+          sendRemoteInterrupt(stream, "KILL");
+          done(timedOutPayload());
+        });
       });
     }, timeoutMs);
 
@@ -1101,6 +1125,18 @@ function completedRun(result) {
   return !!result && !result.cancelled && Number.isInteger(result.exitCode);
 }
 
+/** Names the host a failed CloudTAK detect searched, and what to change (#238). */
+function detectFailHostNote(cfg) {
+  const where = cfg && cfg.host ? ` (${cfg.host})` : "";
+  if (cfg && cfg.source === "tak") {
+    return (
+      `Searched the TAK Server SSH connection${where}. If CloudTAK runs on another server, ` +
+      "set up the CloudTAK SSH connection in Settings → CloudTAK Plugin Marketplace."
+    );
+  }
+  return `Searched the CloudTAK SSH connection${where}. No CloudTAK folder was found on that host.`;
+}
+
 async function detectCheckout() {
   // Non-login shell: the script sets its own PATH (infra-TAK shims) and a login
   // shell would run ~/.bash_logout, whose failure can poison the exit status.
@@ -1112,7 +1148,13 @@ async function detectCheckout() {
   // A DETECT_OK line means the script finished; trust it even if exit != 0.
   if (!result.ok && !(line && completedRun(result))) return result;
   if (!line) {
-    return { ok: false, message: result.stdout || result.message || "Detect failed." };
+    const out = String(result.stdout || "");
+    return {
+      ok: false,
+      message: /DETECT_FAIL/.test(out)
+        ? `${out.trimEnd()}\n${detectFailHostNote(getConnectConfig())}`
+        : out || result.message || "Detect failed.",
+    };
   }
   const pathMatch = line.match(/path=(\S+)/);
   const composeMatch = line.match(/compose=(\S+)/);
@@ -1289,6 +1331,7 @@ module.exports = {
   probeCheckoutScript,
   completedRun,
   detectCheckout,
+  detectFailHostNote,
   testConnection,
   shellQuote,
   resolvedCheckoutPath,

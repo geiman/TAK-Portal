@@ -1612,6 +1612,7 @@ async function createUser(
   const attributes = {
     agency: agency.suffix,
     agency_name: agency.name,
+    ...(agency.id ? { agency_id: String(agency.id) } : {}),
 
     badge_number: normalizedBadge,
     agency_abbreviation: String(agency.groupPrefix || ""),
@@ -1632,6 +1633,8 @@ async function createUser(
   if (templateNameUsed) {
     attributes.created_template = templateNameUsed;
     attributes.current_template = templateNameUsed;
+    attributes.agency_color =
+      withEffectiveAgencyColor(attributes).agency_color || attributes.agency_color;
   }
   if (creationMethod) {
     attributes.created_method = String(creationMethod);
@@ -2047,6 +2050,8 @@ async function createIntegrationUser(
   });
   if (integrationType === "agency" && agencySuffixNorm) {
     attributes.agency = agencySuffixNorm;
+    const integrationAgency = agenciesStore.findAgencyBySuffix(agencySuffixNorm);
+    if (integrationAgency?.id) attributes.agency_id = String(integrationAgency.id);
   }
   if (createdBy && createdBy.username) {
     attributes.created_by_username = String(createdBy.username);
@@ -2837,8 +2842,11 @@ function getAgencyActiveConcurrency() {
   return Number.isFinite(envVal) && envVal > 0 && envVal <= 25 ? envVal : defaultLimit;
 }
 
+// Each user update is one db.withTransaction (one pool connection). Keep the
+// default below the worker pool (8, services/db.js) so template sync leaves
+// connections for the heartbeat and the outbox drain (#244).
 function getTemplateSyncConcurrency() {
-  const defaultLimit = 10;
+  const defaultLimit = 4;
   const envVal = getInt("TEMPLATE_SYNC_CONCURRENCY", defaultLimit);
   return Number.isFinite(envVal) && envVal > 0 && envVal <= 25 ? envVal : defaultLimit;
 }
@@ -3222,6 +3230,30 @@ async function resolveAuthentikGroupPksForAssignment(groupIds) {
   return [...new Set(pks)];
 }
 
+/**
+ * Attributes with agency_color set to what the user should carry: the colour
+ * override of their current template, else the agency colour (#230). Returns
+ * the attributes unchanged when the agency is unknown or has no colour.
+ */
+function withEffectiveAgencyColor(attrs) {
+  const a = attrs && typeof attrs === "object" ? attrs : {};
+  try {
+    const sfx = String(a.agency || "").trim().toLowerCase();
+    const agency = sfx ? agenciesStore.findAgencyBySuffix(sfx) : null;
+    const base = String(agency?.color || "").trim();
+    if (!base) return a;
+    const colorSvc = require("./agencyColorPropagate.service");
+    const color = colorSvc.effectiveAgencyColor(
+      base,
+      a.current_template,
+      colorSvc.templateColorOverrides(sfx)
+    );
+    return color ? { ...a, agency_color: color } : a;
+  } catch (_) {
+    return a;
+  }
+}
+
 async function setUserGroups(userId, groupIds, opts = {}) {
   const userBefore = await assertUserNotActionLocked(userId, opts);
   let ids = Array.isArray(groupIds)
@@ -3247,10 +3279,10 @@ async function setUserGroups(userId, groupIds, opts = {}) {
       userBefore && userBefore.attributes && typeof userBefore.attributes === "object"
         ? userBefore.attributes
         : {};
-    payload.attributes = {
+    payload.attributes = withEffectiveAgencyColor({
       ...beforeAttrs,
       current_template: currentTemplate || "Manual Group Selection",
-    };
+    });
   }
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
   let writtenPks = groupPks;
@@ -4692,7 +4724,7 @@ async function loadCurrentTemplateMatchContext() {
 
 async function persistUserCurrentTemplate(user, desired) {
   const attrs = user?.attributes && typeof user.attributes === "object" ? user.attributes : {};
-  const nextAttrs = { ...attrs, current_template: desired };
+  const nextAttrs = withEffectiveAgencyColor({ ...attrs, current_template: desired });
   await db.withTransaction(async (c) => {
     await directoryRepo.updateLocalUser(user.uuid || user.id, { attributes: nextAttrs }, c);
     if (user.authentik_pk) {
@@ -5100,6 +5132,7 @@ module.exports = {
   // preference data / QR (Users page + setup-my-device)
   getPreferenceDataForUser,
   buildPreferenceQrForUser,
+  buildUserAccountWelcomeEmailVars,
 
   // user ops
   userExists,
@@ -5158,6 +5191,7 @@ module.exports = {
   getUsersByUsernames,
   buildUsersExportCsv,
   bulkSetCurrentTemplateForAgencyUsers,
+  withEffectiveAgencyColor,
   syncUsersForTemplateSave,
   syncUsersForBulkTemplateGroupUpdates,
   syncUsersForBulkTemplateGroupDelta,

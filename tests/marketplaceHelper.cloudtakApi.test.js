@@ -6,18 +6,19 @@ const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
-// The helper uses GNU stat (-c), so it only runs on Linux hosts; macOS stat lacks -c.
-if (process.platform !== "linux" || typeof process.getuid !== "function") {
-  console.log("marketplaceHelper.cloudtakApi tests skipped (needs Linux)");
-  process.exit(0);
-}
-
 const helperSrc = fs.readFileSync(path.join(__dirname, "..", "host-helpers", "marketplace-helper"), "utf8");
 assert.match(helperSrc, /^CLOUDTAK_API_FILE=\/etc\/infratak\/cloudtak-api\.json$/m);
 assert.match(helperSrc, /^CLOUDTAK_API_OWNER_UID=0$/m);
 assert.match(helperSrc, /^CLOUDTAK_API_CHAIN_TOP=\/$/m);
 assert.match(helperSrc, /cloudtak-api\) cmd_cloudtak_api/);
-assert.match(helperSrc, /^HELPER_VERSION=9$/m);
+assert.match(helperSrc, /^HELPER_VERSION=12$/m);
+
+// cmd_cloudtak_api uses GNU `stat -c` and /proc/$$/fd, which exist only on Linux
+// (its only real host). macOS (BSD stat, no /proc) and Windows can't run it.
+if (process.platform !== "linux" || typeof process.getuid !== "function") {
+  console.log("marketplaceHelper.cloudtakApi runtime tests skipped (needs Linux)");
+  process.exit(0);
+}
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ctapi-"));
 const dir = path.join(root, "infratak");

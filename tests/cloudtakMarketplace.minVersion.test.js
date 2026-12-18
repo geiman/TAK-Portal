@@ -90,7 +90,7 @@ assert.strictEqual(m.updateBlockedMessage("", "14.2.0"), "", "unknown server ver
   assert.ok(iApi > 0 && iSsh > iApi, "API connection section sits before the SSH section in Settings");
   assert.ok(!view.includes("mpApiBox") && !view.includes("mpApiToken"), "no API token form on the Marketplace page");
   assert.match(view, /id="mpApiBanner"[^>]*class="mp-banner error"|class="mp-banner error"[^>]*id="mpApiBanner"/);
-  assert.match(view, /\.mp-banner\.error\s*\{[^}]*#c0392b/);
+  assert.match(view, /\.mp-banner\.error\s*\{[^}]*var\(--danger\)/);
   assert.match(view, /api-connection\?test=1/);
   const srv = fs.readFileSync(path.join(__dirname, "..", "server.js"), "utf8");
   assert.match(srv, /api-connection\(\\\/test\)\?/);
@@ -124,17 +124,23 @@ assert.strictEqual(m.updateBlockedMessage("", "14.2.0"), "", "unknown server ver
     assert.ok(p && p.bundle, id + " declares a bundle");
     assert.deepStrictEqual({ n: p.bundle.name, a: p.bundle.asset }, { n: id, a: id + "-{version}.tar.gz" }, id + " bundle name/asset");
   }
-  for (const id of ["livewx", "rubber-sheet", "measure", "air-aware"]) assert.strictEqual(bundleSvc.installPath(byId(id)), "api", id + " is API-only");
-  for (const id of ["quick-point-dropper", "sidebar-configurator", "terrain-data-downloader"]) {
+  for (const id of ["livewx", "rubber-sheet", "measure", "air-aware", "quick-point-dropper"]) assert.strictEqual(bundleSvc.installPath(byId(id)), "api", id + " is API-only");
+  for (const id of ["sidebar-configurator", "terrain-data-downloader"]) {
     assert.ok(byId(id).routes, id + " keeps its routes");
     assert.strictEqual(bundleSvc.installPath(byId(id)), "hybrid", id + " stays hybrid");
   }
   for (const id of ["dispatcher", "crosstak"]) assert.strictEqual(byId(id).bundle, null, id + " ships only a source tarball: no bundle");
+  // #211: the listing must disclose that Travel Time sends the CloudTAK token to an outside WiSAR server.
+  assert.strictEqual(
+    byId("search-containment").description,
+    "Find trail-network containment points on a search boundary (ATAK Chokepoint-style). Sends your CloudTAK sign-in token to an outside WiSAR server when you use Travel Time.",
+    "search-containment listing discloses the token sent to WiSAR"
+  );
   // Every catalog plugin's install path is pinned here. Adding or moving a plugin means updating this table
-  // (see docs/cloudtak-marketplace.md), so a catalog edit can never change a path by accident.
+  // (see docs/internal/cloudtak-marketplace.md), so a catalog edit can never change a path by accident.
   const expectedPaths = {
     livewx: "api", "rubber-sheet": "api", measure: "api",
-    "quick-point-dropper": "hybrid", "sidebar-configurator": "hybrid", "terrain-data-downloader": "hybrid", "air-aware": "api",
+    "quick-point-dropper": "api", "sidebar-configurator": "hybrid", "terrain-data-downloader": "hybrid", "air-aware": "api",
     helloworld: "legacy", udash: "legacy", print: "legacy", cellphone: "legacy", d4h: "legacy", "location-search": "legacy",
     "incident-manager": "legacy", dispatcher: "legacy", replay: "legacy", skydio: "legacy", "search-containment": "legacy",
     "wmd-plotter": "legacy", crosstak: "legacy", "cam-depot": "legacy",

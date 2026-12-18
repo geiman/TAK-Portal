@@ -12,6 +12,7 @@ const mutualAidStore = require("../services/mutualAid.store");
 const channelPatchStore = require("../services/channelPatch.store");
 const channelPatchAccess = require("../services/channelPatchAccess.service");
 const { isGroupHidden, MUTUAL_AID_GROUP_PREFIX } = require("../services/portalHidden.util");
+const manageScope = require("../services/userManageScope.service");
 
 async function annotateGroupsWithScopedPatchPeers(authUser, groupsList) {
   try {
@@ -40,6 +41,20 @@ function stripTakPrefix(name) {
 
 function toErrorPayload(err) {
   return toSafeApiError(err);
+}
+
+/**
+ * Scoped admins may only change members of (or delete) groups they can modify,
+ * and never admin-role groups. Sends the refusal and returns true when refused.
+ */
+async function refuseGroupMemberChange(req, res, groupId) {
+  const authUser = req.authentikUser || null;
+  if (accessSvc.getAgencyAccess(authUser).isGlobalAdmin) return false;
+  const group = await groups.getGroupById(groupId).catch(() => null);
+  const out = manageScope.checkCanChangeGroupMembers(authUser, group);
+  if (out.ok) return false;
+  res.status(out.status).json({ error: out.error });
+  return true;
 }
 
 async function getGroupNameSafe(groupId) {
@@ -679,6 +694,7 @@ router.get("/:groupId/impact", async (req, res) => {
 router.delete("/:groupId", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
+    if (await refuseGroupMemberChange(req, res, req.params.groupId)) return;
     const before = await groups.getGroupById(req.params.groupId).catch(() => null);
     // Agency admins may only delete groups they may change.
     if (!accessSvc.getAgencyAccess(authUser).isGlobalAdmin && (!before || !accessSvc.canUserModifyGroup(authUser, before))) {
@@ -704,6 +720,7 @@ router.delete("/:groupId", async (req, res) => {
 router.post("/mass-assign", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
+    if (await refuseGroupMemberChange(req, res, req.body?.groupId)) return;
     const targetGroupName = await getGroupNameSafe(req.body?.groupId);
     const sourceMode = auditDetails.inferMassAssignSourceMode(req.body);
     const out = await groups.massAssignUsersToGroup({
@@ -739,6 +756,7 @@ router.post("/mass-assign/start", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
     const payload = req.body || {};
+    if (await refuseGroupMemberChange(req, res, payload.groupId)) return;
     const targetGroupName = await getGroupNameSafe(payload.groupId);
     const sourceMode =
       payload.sourceMode === "group" || payload.sourceMode === "users" || payload.sourceMode === "agency"
@@ -868,6 +886,7 @@ router.post("/mass-assign/start", async (req, res) => {
 router.post("/mass-unassign", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
+    if (await refuseGroupMemberChange(req, res, req.body?.groupId)) return;
     const targetGroupName = await getGroupNameSafe(req.body?.groupId);
     const sourceMode = auditDetails.inferMassAssignSourceMode(req.body);
     const out = await groups.massUnassignUsersFromGroup({
@@ -903,6 +922,7 @@ router.post("/mass-unassign/start", async (req, res) => {
   try {
     const authUser = req.authentikUser || null;
     const payload = req.body || {};
+    if (await refuseGroupMemberChange(req, res, payload.groupId)) return;
     const targetGroupName = await getGroupNameSafe(payload.groupId);
     const sourceMode =
       payload.sourceMode === "group" || payload.sourceMode === "users" || payload.sourceMode === "agency"

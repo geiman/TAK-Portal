@@ -21,6 +21,7 @@ const db = require("../services/db");
   agenciesStore.load = () => [];
   // No admin group yet, so the agency create goes on to createGroup.
   directoryRepo.getGroupById = async () => null;
+  directoryRepo.getAgencyAdminGroupByAgencyId = async () => null;
   let groupWrites = 0;
   groupsSvc.createGroup = async () => {
     groupWrites += 1;
@@ -143,12 +144,19 @@ const db = require("../services/db");
   audited.length = 0;
   groupsSvc.createGroup = async () => { throw new Error("group name already exists"); };
   directoryRepo.getGroupById = async (n) => ({ pk: "adm", name: n, attributes: { created_type: "Agency", created_type_detail: input.name } });
+  // Stamping the found admin group with the agency id is a local write: allowed, not a new group.
+  const realStampTx = db.withTransaction;
+  const realUpdateLocalGroup = directoryRepo.updateLocalGroup;
+  db.withTransaction = async (fn) => fn({});
+  directoryRepo.updateLocalGroup = async () => null;
   autoGroups.ensureAutoCreateGroupsForAgency = async () => ({ stopped: true, createdGroups: [] });
   await assert.rejects(
     agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan, stillRunning: async () => true }),
     (e) => e.code === "STOPPED" && !/AgencyAdmin/.test(e.message) && /no new groups/.test(e.message)
   );
   assert.deepStrictEqual(audited, []);
+  db.withTransaction = realStampTx;
+  directoryRepo.updateLocalGroup = realUpdateLocalGroup;
 
   autoGroups.ensureAutoCreateGroupsForAgency = realAutoGroups;
   autoDataSync.ensureAutoCreateDataSyncForAgency = realAutoDataSync;

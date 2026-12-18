@@ -4,7 +4,7 @@
 # Do not add shell/eval; validate every argument.
 set -euo pipefail
 
-HELPER_VERSION=9
+HELPER_VERSION=12
 CADDY_SITES_D="${TAK_PORTAL_CADDY_SITES_D:-/etc/caddy/sites.d}"
 
 die() {
@@ -62,6 +62,73 @@ is_safe_dest() {
   [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ ]]
 }
 
+# The checkout and everything in it belong to the (non-root) portal user, who can put a
+# link anywhere in it. Root never acts on a checkout path by name. Instead it resolves the
+# checkout once (physical_dir), then cd's into each folder below it with enter_dir_below,
+# which refuses links and then checks where it really landed. After that, rm/chown/tar act
+# on "./name" from that folder, so a link swapped in later cannot send them anywhere else.
+
+# Physical path of an existing directory (all links resolved).
+physical_dir() {
+  (cd -P -- "$1" 2>/dev/null && pwd -P)
+}
+
+# cd into <base>/<rel> (rel is slash-separated, from this script or validated input).
+# Returns 1 when a folder is missing, 2 when one is a link or the landing place is wrong.
+enter_dir_below() {
+  local base="$1" rel="$2" part want
+  cd -P -- "$base" 2>/dev/null || return 1
+  [ "$(pwd -P)" = "$base" ] || return 2
+  want="$base"
+  local IFS=/
+  for part in $rel; do
+    case "$part" in "" | .) continue ;; ..) return 2 ;; esac
+    [ ! -L "$part" ] || return 2
+    [ -d "$part" ] || return 1
+    cd -P -- "$part" 2>/dev/null || return 1
+    want="$want/$part"
+  done
+  [ "$(pwd -P)" = "$want" ] || return 2
+}
+
+# Run a command as the owner of <path>. Root must not run git inside a repo someone else
+# owns: repo config (core.fsmonitor and friends) would then run as root. Returns 125 when
+# that is not possible here.
+run_as_owner_of() {
+  local ref="$1" ids
+  shift
+  if [ -O "$ref" ]; then
+    "$@"
+    return
+  fi
+  command -v setpriv >/dev/null 2>&1 || return 125
+  ids="$(stat -c '%u:%g' -- "$ref" 2>/dev/null)" || return 125
+  setpriv --reuid="${ids%%:*}" --regid="${ids#*:}" --clear-groups -- \
+    env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/ LC_ALL=C GIT_CONFIG_NOSYSTEM=1 "$@"
+}
+
+# 0 when <rel> is part of CloudTAK itself and must never be deleted.
+# With git: tracked by the checkout (git runs as the repo owner). Without git, or when git
+# cannot answer: app/src/plugins when its index.ts declares corePlugins (CloudTAK 14.5+).
+# Same rule as ctak_is_core_path in TAK Portal.
+is_cloudtak_core_path() {
+  local real="$1" rel="$2" out
+  if [ -d "$real/.git" ] && [ ! -L "$real/.git" ] && command -v git >/dev/null 2>&1; then
+    # safe.directory='*' is only for odd ownership reporting (Windows); git already runs as the owner.
+    if out="$(run_as_owner_of "$real/.git" git -C "$real" -c safe.directory='*' ls-files -- "$rel" 2>/dev/null)"; then
+      [ -n "$out" ]
+      return
+    fi
+  fi
+  case "$rel" in
+    app/src/plugins/*)
+      (enter_dir_below "$real" app/src/plugins && [ -f index.ts ] && [ ! -L index.ts ] && grep -q 'corePlugins' index.ts) 2>/dev/null
+      return
+      ;;
+  esac
+  return 1
+}
+
 cmd_version() {
   echo "tak-portal-marketplace-helper $HELPER_VERSION"
 }
@@ -86,23 +153,33 @@ cmd_reclaim() {
   # Existing paths: hand back to the user. Missing paths: create them already owned by the
   # user, and only under a parent that exists, so no root-owned folder is left in the checkout
   # (it would block the operator's own git pull once CloudTAK ships files there).
-  local d
-  for d in \
-    "$ct/app/plugins" "$ct/api/web/plugins" \
-    "$ct/app/src/plugins" "$ct/api/web/src/plugins" \
-    "$ct/api/stateless/routes" \
-    "$ct/api/stateless/lib" "$ct/api/stateful/lib" "$ct/api/test" \
-    "$ct/cloudtak-marketplace-plugins"; do
-    if [ -L "$d" ]; then
-      continue
-    elif [ -e "$d" ]; then
-      chown -R "$user:$group" "$d"
-      chmod -R u+rwX "$d"
-    elif [ -d "$(dirname "$d")" ]; then
-      install -d -o "$user" -g "$group" -m 0755 "$d"
-    fi
+  # Links anywhere on a path are skipped, never followed (see enter_dir_below).
+  local real rel
+  real="$(physical_dir "$ct")" || die "cloudtak path missing: $ct"
+  [ -f "$real/api/package.json" ] || die "not a CloudTAK checkout (missing api/package.json): $ct"
+  for rel in \
+    app/plugins api/web/plugins \
+    app/src/plugins api/web/src/plugins \
+    api/stateless/routes \
+    api/stateless/lib api/stateful/lib api/test \
+    cloudtak-marketplace-plugins; do
+    (
+      enter_dir_below "$real" "$(dirname "$rel")" || exit 0
+      leaf="${rel##*/}"
+      if [ -L "$leaf" ]; then
+        exit 0
+      elif [ -d "$leaf" ]; then
+        enter_dir_below "$real" "$rel" || exit 0
+        chown -R "$user:$group" .
+        chmod -R u+rwX .
+      elif [ ! -e "$leaf" ]; then
+        # mkdir never follows a link; chown -h never follows one swapped in after it.
+        mkdir -m 0755 -- "$leaf" && chown -h -- "$user:$group" "$leaf"
+      fi
+    )
   done
-  chown "$user:$group" "$ct"/docker-compose.plugin-*.yml "$ct"/docker-compose.marketplace.yml 2>/dev/null || true
+  # chown -h: a compose file that is a link changes only the link, never its target.
+  (cd -P -- "$real" && [ "$(pwd -P)" = "$real" ] && chown -h -- "$user:$group" ./docker-compose.plugin-*.yml ./docker-compose.marketplace.yml) 2>/dev/null || true
   echo "reclaim ok"
 }
 
@@ -243,6 +320,89 @@ docker_compose_with_pull_retry() {
   done
   return 1
 }
+
+# CloudTAK's Dockerfile downloads data.zip once with no retry, so one dropped
+# download failed the whole rebuild (#275). Fetch it here with retries, put it at
+# api/data.zip and build with USE_LOCAL_ZIP=true. Best effort: on any problem the
+# build downloads it itself as before. Sets CTAK_DATA_ZIP_ARGS (extra build args).
+# CTAK_DATA_ZIP_RETRY_SLEEP is seconds between tries (default 5; tests use 0).
+# Args: checkout path, then the compose -f args (an overlay that sets the data
+# build args itself is left alone).
+CTAK_DATA_ZIP_ARGS=()
+cloudtak_data_zip_prefetch() {
+  local ct="$1"; shift
+  local df="$ct/Dockerfile" dest="$ct/api/data.zip" mark="$ct/api/.data.zip.marketplace"
+  local url="" tmp="" f p attempt=1 max=4 sleep_s ok
+  CTAK_DATA_ZIP_ARGS=()
+  sleep_s="${CTAK_DATA_ZIP_RETRY_SLEEP:-5}"
+  case "$sleep_s" in
+    ''|*[!0-9]*) sleep_s=5 ;;
+  esac
+  [ -f "$df" ] && [ -d "$ct/api" ] || return 0
+  grep -q 'USE_LOCAL_ZIP' "$df" || return 0
+  grep -qE '^[[:space:]]*COPY[[:space:]]+api/data\.zip' "$df" || return 0
+  for f in "$@"; do
+    [ "$f" = "-f" ] && continue
+    case "$f" in /*) p="$f" ;; *) p="$ct/$f" ;; esac
+    if [ -f "$p" ] && grep -qE 'DATA_SOURCE_URL|USE_LOCAL_ZIP' -- "$p"; then
+      return 0
+    fi
+  done
+  # An api/data.zip we did not put there is the operator's; leave it.
+  if [ -e "$dest" ] && [ ! -f "$mark" ]; then
+    return 0
+  fi
+  url=$(sed -n -E 's/^[[:space:]]*ARG[[:space:]]+DATA_SOURCE_URL=//p' "$df" | head -n 1)
+  url=$(printf '%s' "$url" | sed -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')
+  case "$url" in
+    https://*) ;;
+    *) return 0 ;;
+  esac
+  case "$url" in
+    *[[:space:]\'\"\`\$\\]*) return 0 ;;
+  esac
+  command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || return 0
+  tmp=$(mktemp 2>/dev/null) || return 0
+  while [ "$attempt" -le "$max" ]; do
+    ok=0
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL --connect-timeout 30 --max-time 600 -o "$tmp" "$url" && ok=1
+    else
+      wget -q -T 60 -O "$tmp" "$url" && ok=1
+    fi
+    if [ "$ok" -eq 1 ] && [ "$(head -c 2 "$tmp" 2>/dev/null)" = "PK" ]; then
+      if : > "$mark" 2>/dev/null && mv -f "$tmp" "$dest" 2>/dev/null; then
+        chmod 644 "$dest" "$mark" 2>/dev/null || true
+        chown --reference="$ct/api" "$dest" "$mark" 2>/dev/null || true
+        CTAK_DATA_ZIP_ARGS=(--build-arg USE_LOCAL_ZIP=true)
+        echo "Downloaded CloudTAK data.zip ahead of the build."
+        return 0
+      fi
+      rm -f "$tmp" 2>/dev/null || true
+      rm -f "$mark" 2>/dev/null || true
+      return 0
+    fi
+    if [ "$attempt" -lt "$max" ]; then
+      echo "CloudTAK data.zip download failed; retrying (attempt $attempt of $max)." >&2
+      if [ "$sleep_s" != 0 ]; then
+        sleep "$sleep_s"
+      fi
+    fi
+    attempt=$((attempt + 1))
+  done
+  rm -f "$tmp" 2>/dev/null || true
+  echo "CloudTAK data.zip download failed $max times; the build will try it once more." >&2
+  return 0
+}
+
+# Remove the data.zip that cloudtak_data_zip_prefetch placed (never the operator's).
+cloudtak_data_zip_cleanup() {
+  local ct="$1"
+  if [ -f "$ct/api/.data.zip.marketplace" ]; then
+    rm -f -- "$ct/api/data.zip" "$ct/api/.data.zip.marketplace" 2>/dev/null || true
+  fi
+  return 0
+}
 # END docker_pull_retry
 
 cmd_rebuild() {
@@ -262,8 +422,15 @@ cmd_rebuild() {
   export COMPOSE_ANSI=never
   export COMPOSE_PROGRESS=plain
   export DOCKER_BUILDKIT=1
+  cloudtak_data_zip_prefetch "$ct" "${args[@]}"
   echo "=== CloudTAK rebuild: docker compose build --no-cache (live output below) ==="
-  docker_compose_with_pull_retry docker compose --progress=plain "${args[@]}" build --no-cache "$svc"
+  local build_ec=0
+  set +e
+  docker_compose_with_pull_retry docker compose --progress=plain "${args[@]}" build --no-cache ${CTAK_DATA_ZIP_ARGS[@]+"${CTAK_DATA_ZIP_ARGS[@]}"} "$svc"
+  build_ec=$?
+  set -e
+  cloudtak_data_zip_cleanup "$ct"
+  [ "$build_ec" -eq 0 ] || exit "$build_ec"
   echo "CloudTAK image build finished."
   echo "=== CloudTAK rebuild: recreating containers ==="
   docker_compose_with_pull_retry docker compose --progress=plain "${args[@]}" up -d --force-recreate "$svc"
@@ -414,17 +581,29 @@ cmd_rm_plugin() {
   is_abs_no_dotdot "$ct" || die "invalid cloudtak path"
   is_safe_dest "$dest" || die "invalid plugin dest"
   require_checkout_package_json "$ct"
-  local target
-  for target in \
-    "$ct/app/plugins/$dest" \
-    "$ct/api/web/plugins/$dest" \
-    "$ct/app/src/plugins/$dest" \
-    "$ct/api/web/src/plugins/$dest"
-  do
-    if [ -e "$target" ] || [ -L "$target" ]; then
-      rm -rf "$target"
-      echo "removed $target"
+  local real parent target rc
+  real="$(physical_dir "$ct")" || die "cloudtak path missing: $ct"
+  [ -f "$real/api/package.json" ] || die "not a CloudTAK checkout (missing api/package.json): $ct"
+  for parent in app/plugins api/web/plugins app/src/plugins api/web/src/plugins; do
+    target="$ct/$parent/$dest"
+    # Never delete CloudTAK's own files (14.5+ ships core plugins in app/src/plugins).
+    if is_cloudtak_core_path "$real" "$parent/$dest"; then
+      echo "kept $target (part of CloudTAK)"
+      continue
     fi
+    rc=0
+    (
+      enter_dir_below "$real" "$parent" || exit $?
+      if [ -e "$dest" ] || [ -L "$dest" ]; then
+        rm -rf -- "./$dest" || exit 3
+        echo "removed $target"
+      fi
+    ) || rc=$?
+    case "$rc" in
+      0 | 1) ;;
+      2) die "refusing $target: a folder on its path is a link" ;;
+      *) die "could not remove $target" ;;
+    esac
   done
 }
 
@@ -443,18 +622,37 @@ cmd_install_plugin() {
     *) die "staging must be .../.cache/cloudtak-marketplace/$plugin_id" ;;
   esac
 
+  local real staging_real
+  real="$(physical_dir "$ct")" || die "cloudtak path missing: $ct"
+  [ -f "$real/api/package.json" ] || die "not a CloudTAK checkout (missing api/package.json): $ct"
+  staging_real="$(physical_dir "$staging")" || die "staging missing: $staging"
+  case "$staging_real" in
+    */.cache/cloudtak-marketplace/"$plugin_id") ;;
+    *) die "staging must be .../.cache/cloudtak-marketplace/$plugin_id" ;;
+  esac
+
   local web_rel="app"
-  if [ -d "$ct/app/plugins" ] || [ -d "$ct/app/src" ]; then
+  if [ -d "$real/app/plugins" ] || [ -d "$real/app/src" ]; then
     web_rel="app"
-  elif [ -d "$ct/api/web/plugins" ] || [ -d "$ct/api/web" ]; then
+  elif [ -d "$real/api/web/plugins" ] || [ -d "$real/api/web" ]; then
     web_rel="api/web"
   fi
   local target="$ct/$web_rel/plugins/$dest"
-  mkdir -p "$(dirname "$target")"
-  rm -rf "$target"
-  mkdir -p "$target"
-  cp -a "$staging"/. "$target"/
-  rm -rf "$target/.git" "$target/.ctak-normalize-plugin.sh" "$target/.ctak-runtime-plugin.sh" 2>/dev/null || true
+  # Read the staging tree from inside it and write from inside the verified target, so no
+  # link in either tree can make root read or write somewhere else.
+  (
+    cd -P -- "$staging_real" 2>/dev/null && [ "$(pwd -P)" = "$staging_real" ] || exit 2
+    tar -cf - .
+  ) | (
+    enter_dir_below "$real" "$web_rel" || exit 2
+    if [ ! -e plugins ] && [ ! -L plugins ]; then mkdir plugins || exit 3; fi
+    enter_dir_below "$real" "$web_rel/plugins" || exit 2
+    rm -rf -- "./$dest" || exit 3
+    mkdir -- "$dest" || exit 3
+    enter_dir_below "$real" "$web_rel/plugins/$dest" || exit 2
+    tar -xf - || exit 3
+    rm -rf ./.git ./.ctak-normalize-plugin.sh ./.ctak-runtime-plugin.sh 2>/dev/null || true
+  ) || die "could not install $plugin_id into $target (missing folder, or a folder on its path is a link)"
   echo "installed $plugin_id -> $target"
 }
 

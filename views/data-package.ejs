@@ -169,7 +169,7 @@
 <style>
   .data-packages-page.main { min-width: 0; max-width: 100%; box-sizing: border-box; }
   .data-packages-page .card, .data-packages-page .data-packages-table-scroll { min-width: 0; max-width: 100%; box-sizing: border-box; }
-  .data-packages-status.msg { margin-left: 0; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); }
+  .data-packages-status.msg { margin-left: 0; padding: 12px 14px; border-radius: var(--radius-lg); border: 1px solid var(--line); }
   .data-packages-status.bad { border-color: rgba(255,80,80,.45); background: rgba(255,80,80,.08); }
   .data-packages-page .data-packages-create-top {
     display: grid;
@@ -187,7 +187,7 @@
     width: 100%;
     box-sizing: border-box;
   }
-  @media (max-width: 1000px) {
+  @media (max-width: 990px) {
     .data-packages-page .data-packages-create-top {
       grid-template-columns: 1fr;
       align-items: stretch;
@@ -253,12 +253,6 @@
     column-width: 280px;
     column-gap: 14px;
     column-count: 4;
-  }
-  .data-packages-channel-item {
-    line-height: 1.35;
-  }
-  .data-packages-channel-item + .data-packages-channel-item {
-    margin-top: 2px;
   }
   #packageModal.modalOverlay {
     align-items: flex-start;
@@ -401,7 +395,7 @@
         "expiration updated updated"
         "actions actions actions";
       border: 1px solid var(--line);
-      border-radius: 12px;
+      border-radius: var(--radius-lg);
       background: var(--panel);
       overflow: hidden;
     }
@@ -670,12 +664,8 @@
   function formatChannelsCellHtml(channelNames) {
     var names = Array.isArray(channelNames) ? channelNames : [];
     if (!names.length) return "<span class=\"muted\">—</span>";
-    if (names.length === 1) return esc(names[0]);
-    return names
-      .map(function (n) {
-        return '<div class="data-packages-channel-item">' + esc(n) + "</div>";
-      })
-      .join("");
+    var label = names.length === 1 ? "1 Channel" : names.length + " Channels";
+    return '<span title="' + esc(names.join(", ")) + '">' + label + "</span>";
   }
 
   function canonicalGroupKey(name) {
@@ -876,7 +866,7 @@
 
     var bEdit = document.createElement("button");
     bEdit.type = "button";
-    bEdit.className = "btn";
+    bEdit.className = "btn btn-edit";
     bEdit.textContent = "Edit";
     bEdit.disabled = !hash || !!isArchived;
     bEdit.addEventListener("click", function () { openEditPackage(hash, title); });
