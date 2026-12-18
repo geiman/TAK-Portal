@@ -404,6 +404,23 @@ router.get("/agency-admin-group-ids", async (req, res) => {
   }
 });
 
+// The Users page must know the all-agencies admin group's id to recognise an
+// existing All-agencies admin: /agency-admin-group-ids only covers per-agency groups.
+router.get("/all-agencies-admin-group-id", async (req, res) => {
+  try {
+    const directoryRepo = require("../services/directoryRepo.service");
+    const want = accessSvc.ALL_AGENCIES_ADMIN_GROUP_NAME.toLowerCase();
+    const found = await directoryRepo.getGroupsByNames([accessSvc.ALL_AGENCIES_ADMIN_GROUP_NAME]);
+    const g = (Array.isArray(found) ? found : []).find(
+      (x) => !x?.pending_delete && String(x?.name || "").trim().toLowerCase() === want
+    );
+    const pk = g ? String(g.pk ?? g.id ?? "").trim() || null : null;
+    res.json({ pk });
+  } catch (err) {
+    res.status(500).json({ error: toErrorPayload(err) });
+  }
+});
+
 router.post("/", async (req, res) => {
   try {
     const payload = req.body || {};
@@ -1533,6 +1550,19 @@ async function scopeUserGroupChange(req, res, { mode, groupIds }) {
     res.status(403).json({ error: "You do not have permission to change membership of one or more of those groups.", groupIds: ids });
     return null;
   };
+  // Every scoped change is checked again inside the write itself (setUserGroups
+  // keepGroups), with the user's lock held, on the user and memberships as they
+  // are then. For a replace it also decides which memberships the admin can't
+  // change are kept, so a change another admin just made stays.
+  req.groupChangeRecheck = async (current, change = {}) => {
+    const out = await manageScope.checkChangeUnderLock(authUser, current, change);
+    if (!out.ok) {
+      const e = new Error(out.error);
+      e.status = out.status;
+      throw e;
+    }
+    return out.keep;
+  };
   if (mode === "remove") {
     const bad = requested.filter((id) => !may(id));
     return bad.length ? deny(bad) : requested;
@@ -1541,12 +1571,11 @@ async function scopeUserGroupChange(req, res, { mode, groupIds }) {
   const bad = added.filter((id) => !may(id));
   if (bad.length) return deny(bad);
   if (mode === "add") return requested;
-  // replace: memberships in groups they can't change are kept. That is
-  // decided inside the write itself (setUserGroups keepGroups), on the
-  // memberships as they are then, so a change another admin just made stays.
-  req.keepGroupsForReplace = (current) => current.filter((g) => !accessSvc.canUserModifyGroup(authUser, g));
   // Kept memberships are not removals, so the scope check below must count them as staying.
-  req.keptGroupIdsForReplace = before.filter((id) => !may(id));
+  // Same rule as the locked re-check: groups outside their scope and admin-role groups stay.
+  req.keptGroupIdsForReplace = before.filter(
+    (id) => !may(id) || manageScope.isAdminRoleGroupName(byKey.get(keyOf.get(id))?.name)
+  );
   return requested;
 }
 
@@ -1568,7 +1597,7 @@ router.put("/:userId/groups", async (req, res) => {
     const writtenIds = await users.setUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
       ...(preserveMutualAidGroups ? { preserveMutualAidGroups: true } : {}),
-      ...(req.keepGroupsForReplace ? { keepGroups: req.keepGroupsForReplace } : {}),
+      ...(req.groupChangeRecheck ? { keepGroups: req.groupChangeRecheck } : {}),
     });
     // Prefer the IDs we actually wrote — Authentik read-after-write can lag.
     const appliedGroupIds = Array.isArray(writtenIds)
@@ -1594,7 +1623,7 @@ router.put("/:userId/groups", async (req, res) => {
     });
     res.json({ success: true, groups: appliedGroupIds });
   } catch (err) {
-    res.status(400).json({ error: toErrorPayload(err) });
+    res.status(err?.status >= 400 && err.status < 500 ? err.status : 400).json({ error: toErrorPayload(err) });
   }
 });
 
@@ -1616,7 +1645,7 @@ router.post("/:userId/groups", async (req, res) => {
     const writtenIds = await users.setUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
       ...(preserveMutualAidGroups ? { preserveMutualAidGroups: true } : {}),
-      ...(req.keepGroupsForReplace ? { keepGroups: req.keepGroupsForReplace } : {}),
+      ...(req.groupChangeRecheck ? { keepGroups: req.groupChangeRecheck } : {}),
     });
     // Prefer the IDs we actually wrote — Authentik read-after-write can lag.
     const appliedGroupIds = Array.isArray(writtenIds)
@@ -1641,7 +1670,7 @@ router.post("/:userId/groups", async (req, res) => {
     });
     res.json({ success: true, groups: appliedGroupIds });
   } catch (err) {
-    res.status(400).json({ error: toErrorPayload(err) });
+    res.status(err?.status >= 400 && err.status < 500 ? err.status : 400).json({ error: toErrorPayload(err) });
   }
 });
 
@@ -1659,6 +1688,7 @@ router.post("/:userId/groups/add", async (req, res) => {
     const addedLabels = await resolveGroupLabels(groupIds);
     const out = await users.addUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
+      ...(req.groupChangeRecheck ? { keepGroups: req.groupChangeRecheck } : {}),
     });
     const user = await users.getUserById(req.params.userId).catch(() => null);
     const finalIds = Array.isArray(out) ? out.map(String) : groupIds.map(String);
@@ -1680,7 +1710,7 @@ router.post("/:userId/groups/add", async (req, res) => {
     });
     res.json({ success: true, groups: out });
   } catch (err) {
-    res.status(400).json({ error: toErrorPayload(err) });
+    res.status(err?.status >= 400 && err.status < 500 ? err.status : 400).json({ error: toErrorPayload(err) });
   }
 });
 
@@ -1698,6 +1728,7 @@ router.post("/:userId/groups/remove", async (req, res) => {
     const removedLabels = await resolveGroupLabels(groupIds);
     const out = await users.removeUserGroups(req.params.userId, groupIds, {
       ...(hasCurrentTemplate ? { currentTemplate } : {}),
+      ...(req.groupChangeRecheck ? { keepGroups: req.groupChangeRecheck } : {}),
     });
     const user = await users.getUserById(req.params.userId).catch(() => null);
     const finalIds = Array.isArray(out) ? out.map(String) : [];
@@ -1719,7 +1750,7 @@ router.post("/:userId/groups/remove", async (req, res) => {
     });
     res.json({ success: true, groups: out });
   } catch (err) {
-    res.status(400).json({ error: toErrorPayload(err) });
+    res.status(err?.status >= 400 && err.status < 500 ? err.status : 400).json({ error: toErrorPayload(err) });
   }
 });
 

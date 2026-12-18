@@ -218,9 +218,19 @@ function request(server, method, path, body) {
     r = await request(serverU, "PUT", "/api/users/u1/groups", { groupIds: [] });
     assert.strictEqual(calls.at(-1).fn, "setUserGroups");
     assert.deepStrictEqual(calls.at(-1).ids, []);
-    assert.deepStrictEqual(calls.at(-1).keepGroups([GROUPS[0], GROUPS[2]]).map((g) => g.pk), ["3"]);
+    assert.deepStrictEqual((await calls.at(-1).keepGroups([GROUPS[0], GROUPS[2]], { requestedPks: [], user: USERS.u1 })).map((g) => g.pk), ["3"]);
     r = await request(serverU, "POST", "/api/users/u1/groups/remove", { groupIds: ["1"] });
-    assert.deepStrictEqual({ ...calls.at(-1) }, { fn: "removeUserGroups", id: "u1", ids: ["1"] });
+    {
+      const { keepGroups, ...rest } = calls.at(-1);
+      assert.deepStrictEqual(rest, { fn: "removeUserGroups", id: "u1", ids: ["1"] });
+      // Re-checked under the lock: removing a group the admin may not change is refused there too.
+      assert.strictEqual(typeof keepGroups, "function", "remove is re-checked inside the write");
+      await assert.rejects(
+        keepGroups([GROUPS[0], GROUPS[2]], { mode: "remove", removeIds: ["3"], user: USERS.u1 }),
+        (e) => e.status === 403
+      );
+      assert.deepStrictEqual(await keepGroups([GROUPS[0], GROUPS[2]], { mode: "remove", removeIds: ["1"], user: USERS.u1 }), []);
+    }
   } finally {
     serverU.close();
   }

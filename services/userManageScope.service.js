@@ -62,10 +62,15 @@ async function checkCanManageUser(authUser, userId) {
     return deny(403, "You do not have access to that user.");
   }
 
-  const roles = authzRoles.computePortalRolesFromGroupNames(await loadGroupNames(user));
-  if (roles.isGlobalAdmin) {
-    return deny(403, "Only a Global Admin can change a Global Admin.");
-  }
+  const refusal = targetRoleRefusal(access, await loadGroupNames(user));
+  if (refusal) return deny(403, refusal);
+  return { ok: true, user, access };
+}
+
+/** Why a scoped admin may not act on a user holding these groups, or null. */
+function targetRoleRefusal(access, groupNames) {
+  const roles = authzRoles.computePortalRolesFromGroupNames(groupNames);
+  if (roles.isGlobalAdmin) return "Only a Global Admin can change a Global Admin.";
   if (roles.isAgencyAdmin) {
     const mine = new Set(
       (access.allowedAgencySuffixes || []).map(accessSvc.normalizeSuffix).filter(Boolean)
@@ -74,13 +79,10 @@ async function checkCanManageUser(authUser, userId) {
       .map(accessSvc.normalizeSuffix)
       .filter((s) => s && !mine.has(s));
     if (outside.length) {
-      return deny(
-        403,
-        "This admin manages agencies outside yours. Ask a Global Admin to make this change."
-      );
+      return "This admin manages agencies outside yours. Ask a Global Admin to make this change.";
     }
   }
-  return { ok: true, user, access };
+  return null;
 }
 
 /** Why a scoped admin may not add or remove this group, or null when allowed. */
@@ -155,6 +157,59 @@ async function checkGroupChange(authUser, user, change = {}) {
   return { ok: true };
 }
 
+/**
+ * A scoped admin's group change (replace, add or remove), re-checked inside
+ * the write with the target user's membership lock held. The checks before
+ * the write ran on state that may have changed since (say a Global Admin
+ * promoted the user or moved them to another agency), so: refuse if the user
+ * is now out of this admin's reach (agency or role); refuse groups that are
+ * now additions the admin may not make; refuse removing groups the admin may
+ * not remove; and, for a replace, keep every current group the admin may not
+ * remove (admin-role groups and groups outside their scope).
+ * @param {object[]} current  the user's current groups (rows read under the lock)
+ * @param {{mode?: "replace"|"add"|"remove", requestedPks?: string[], removeIds?: string[], client?: object, user?: object}} change
+ *   requestedPks: Authentik group pks to set (replace) or add; removeIds: ids to remove;
+ *   user: the target user, read under the same lock
+ * @returns {Promise<{ok:true,keep:object[]}|{ok:false,status:number,error:string}>}
+ */
+async function checkChangeUnderLock(authUser, current, change = {}) {
+  const access = accessSvc.getAgencyAccess(authUser);
+  const groups = Array.isArray(current) ? current : [];
+  if (access.isGlobalAdmin) return { ok: true, keep: [] };
+  const mode = change.mode === "add" || change.mode === "remove" ? change.mode : "replace";
+  if (!change.user || !accessSvc.isUserInAllowedAgencies(authUser, change.user)) {
+    return deny(403, "You do not have access to that user.");
+  }
+  const refusal = targetRoleRefusal(access, groups.map((g) => g?.name).filter(Boolean));
+  if (refusal) return deny(403, refusal);
+
+  const tokensOf = (g) => [g?.pk, g?.authentik_pk, g?.uuid, g?.id].map((t) => String(t ?? "").trim()).filter(Boolean);
+
+  if (mode === "remove") {
+    const drop = new Set(idList(change.removeIds));
+    for (const g of groups) {
+      if (!tokensOf(g).some((t) => drop.has(t))) continue;
+      const why = groupChangeRefusal(authUser, g);
+      if (why) return deny(403, why);
+    }
+    return { ok: true, keep: [] };
+  }
+
+  const have = new Set(groups.flatMap(tokensOf));
+  const added = idList(change.requestedPks).filter((pk) => !have.has(pk));
+  if (added.length) {
+    const rows = (await directoryRepo.getGroupsByPks(added, change.client)) || [];
+    for (const pk of added) {
+      const g = rows.find((r) => tokensOf(r).includes(pk));
+      if (!g) return deny(400, `Group not found: ${pk}`);
+      const why = groupChangeRefusal(authUser, g);
+      if (why) return deny(403, why);
+    }
+  }
+  const keep = mode === "replace" ? groups.filter((g) => groupChangeRefusal(authUser, g)) : [];
+  return { ok: true, keep };
+}
+
 /** Groups picked for a new user (manual selection): each must be one the admin may assign. */
 async function checkAssignableGroupIds(authUser, groupIds) {
   const access = accessSvc.getAgencyAccess(authUser);
@@ -192,4 +247,5 @@ module.exports = {
   checkAssignableGroupIds,
   checkCanChangeGroupMembers,
   checkTemplateGroupNames,
+  checkChangeUnderLock,
 };

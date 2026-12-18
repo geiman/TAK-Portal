@@ -1519,8 +1519,11 @@ let editManagedHomeSuffix = "";
 let editManagedPicker = null;
 let editManagedLastSavedKey = "";
 let editManagedAllAgencies = false;
-const ALL_AGENCIES_ADMIN_GROUP_NAME_LOWER = "authentik-allagencies-agencyadmin";
+const ALL_AGENCIES_ADMIN_GROUP_NAME = "authentik-AllAgencies-AgencyAdmin";
+const ALL_AGENCIES_ADMIN_GROUP_NAME_LOWER = ALL_AGENCIES_ADMIN_GROUP_NAME.toLowerCase();
 let allAgenciesAdminGroupPk = null;
+// False until /all-agencies-admin-group-id answers: role changes wait for it.
+let allAgenciesAdminLookupOk = false;
 
 function userHasAllAgenciesAdminGroup(user) {
   if (allAgenciesAdminGroupPk == null) return false;
@@ -3115,6 +3118,8 @@ async function fetchAllGroupsIncludingHidden(){
   const abbrs = (allAgenciesCache || [])
     .map((a) => String(a?.groupPrefix || "").trim())
     .filter(Boolean);
+  // The endpoint refuses an empty list; with no agencies there are no per-agency groups.
+  if (!abbrs.length) return [];
   const res = await fetch(
     "/api/users/agency-admin-group-ids?abbreviations=" + encodeURIComponent(abbrs.join(","))
   );
@@ -3134,6 +3139,28 @@ async function fetchAllGroupsIncludingHidden(){
   }
   allGroupsIncludingHiddenCache = groups;
   return allGroupsIncludingHiddenCache;
+}
+
+/**
+ * The all-agencies admin group's id, for recognising an All-agencies admin. Its own lookup:
+ * it has no agency abbreviation, and the per-agency index can be filled by other paths.
+ * On failure the id stays unknown and role changes stay blocked (applyPermissionsSelection)
+ * rather than treating a possible All-agencies admin as a plain one; the next call retries.
+ */
+async function ensureAllAgenciesAdminGroupPk(){
+  if (allAgenciesAdminLookupOk) return allAgenciesAdminGroupPk;
+  try {
+    const res = await fetch("/api/users/all-agencies-admin-group-id");
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.error || "HTTP " + res.status);
+    allAgenciesAdminGroupPk = out && out.pk ? String(out.pk) : null;
+    allAgenciesAdminLookupOk = true;
+  } catch (err) {
+    console.error("Failed to load the all-agencies admin group:", err?.message || err);
+    allAgenciesAdminGroupPk = null;
+    allAgenciesAdminLookupOk = false;
+  }
+  return allAgenciesAdminGroupPk;
 }
 
 function getUserAgencyAbbreviation(user){
@@ -3177,9 +3204,7 @@ async function ensureAgencyAdminGroupIdIndex(){
     const nameLower = rawName.toLowerCase();
 
     if (!rawName) continue;
-    if (nameLower === ALL_AGENCIES_ADMIN_GROUP_NAME_LOWER && pk != null) {
-      allAgenciesAdminGroupPk = String(pk);
-    }
+    if (nameLower === ALL_AGENCIES_ADMIN_GROUP_NAME_LOWER) continue; // not an agency's admin group
     // Match patterns like:
     // - authentik-<COUNTY>-<ABBR>-AgencyAdmin
     // - authentik-<ABBR>-AgencyAdmin
@@ -3654,6 +3679,7 @@ window.editUser = async (userPk) => {
       })(),
       ensureAgencyAdminIdsForUsers([u]),
       ensureAgencyAdminGroupIdIndex(),
+      ensureAllAgenciesAdminGroupPk(),
       // Chips gate on visibleGroupIds — must be loaded before paint.
       searchPortalGroups(),
     ]);
@@ -3774,6 +3800,13 @@ async function applyPermissionsSelection({ silentSuccess = false } = {}) {
   }
 
   if (!silentSuccess) setMsgEl(actionMsg, "");
+
+  // Without the all-agencies group id an All-agencies admin looks like a plain one, and
+  // saving would replace their all-agencies access with explicit agencies.
+  if (!allAgenciesAdminLookupOk) {
+    setMsgEl(actionMsg, "Could not check for All-agencies admin access. Reload the page and try again.", false);
+    return { ok: false };
+  }
 
   const desiredUi = (permissionsSelect && permissionsSelect.value) || "user";
   const desired = permissionsBackendRole(desiredUi);

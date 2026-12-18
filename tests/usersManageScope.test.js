@@ -270,6 +270,52 @@ const PER_USER_ROUTES = [
     assert.deepStrictEqual(calls, []);
   }
 
+  // 4b. A replace is re-checked inside the write, on memberships read under the user's lock:
+  // what changed after the first checks (a promotion, a lost group) can't slip through.
+  {
+    let captured = null;
+    const realSet = usersSvc.setUserGroups;
+    usersSvc.setUserGroups = async (_id, ids, opts) => { captured = opts; return ids; };
+    res = await call(usersRouter, "put", "/:userId/groups", { user: afdAdmin, params: { userId: "smith-afd" }, body: { groupIds: ["g-afd-ops"] } });
+    assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body));
+    usersSvc.setUserGroups = realSet;
+    const keep = captured.keepGroups;
+    const smith = USERS["smith-afd"];
+    const recheck = (current, o) => keep(current, { user: smith, ...o });
+    const G = (k) => GROUPS[k];
+    // Unchanged since the check: hidden (out-of-scope) group kept, nothing refused.
+    assert.deepStrictEqual((await recheck([G("g-afd-ops"), G("g-hidden")], { requestedPks: ["g-afd-ops"] })).map((g) => g.pk), ["g-hidden"]);
+    // Promoted to Global Admin meanwhile: refused.
+    await assert.rejects(recheck([G("g-afd-ops"), G("g-global")], { requestedPks: ["g-afd-ops"] }), (e) => e.status === 403 && /Global Admin/.test(e.message));
+    // Made admin of an agency outside mine meanwhile: refused.
+    await assert.rejects(recheck([G("g-afd-ops"), G("g-bpd-admin")], { requestedPks: ["g-afd-ops"] }), (e) => e.status === 403);
+    // Moved to an agency outside mine meanwhile: refused (the user row is re-read under the lock).
+    await assert.rejects(recheck([G("g-afd-ops")], { requestedPks: ["g-afd-ops"], user: { ...smith, agency: "bpd" } }), (e) => e.status === 403);
+    await assert.rejects(recheck([G("g-afd-ops")], { requestedPks: ["g-afd-ops"], user: null }), (e) => e.status === 403);
+    // Made a same-scope agency admin meanwhile: the admin group is kept, not removed.
+    assert.deepStrictEqual((await recheck([G("g-afd-ops"), G("g-afd-admin")], { requestedPks: ["g-afd-ops"] })).map((g) => g.pk), ["g-afd-admin"]);
+    // A requested group the user lost meanwhile is now an addition and is checked as one.
+    await assert.rejects(recheck([], { requestedPks: ["g-bpd-ops"] }), (e) => e.status === 403);
+    assert.deepStrictEqual(await recheck([], { requestedPks: ["g-afd-ops"] }), []);
+    // Add and remove are re-checked the same way.
+    await assert.rejects(recheck([G("g-global")], { mode: "add", requestedPks: ["g-afd-ems"] }), (e) => e.status === 403);
+    await assert.rejects(recheck([G("g-afd-ops")], { mode: "add", requestedPks: ["g-bpd-ops"] }), (e) => e.status === 403);
+    assert.deepStrictEqual(await recheck([G("g-afd-ops")], { mode: "add", requestedPks: ["g-afd-ems"] }), []);
+    await assert.rejects(recheck([G("g-afd-ops"), G("g-afd-admin")], { mode: "remove", removeIds: ["g-afd-admin"] }), (e) => e.status === 403);
+    await assert.rejects(recheck([G("g-afd-ops")], { mode: "remove", removeIds: ["g-afd-ops"], user: { ...smith, agency: "bpd" } }), (e) => e.status === 403);
+    assert.deepStrictEqual(await recheck([G("g-afd-ops"), G("g-hidden")], { mode: "remove", removeIds: ["g-afd-ops"] }), []);
+    // The add/remove routes pass the re-check into the write.
+    for (const [routePath, verb, ids] of [["/:userId/groups/add", "addUserGroups", ["g-afd-ems"]], ["/:userId/groups/remove", "removeUserGroups", []]]) {
+      let opts = null;
+      const real = usersSvc[verb];
+      usersSvc[verb] = async (_id, list, o) => { opts = o; return list; };
+      res = await call(usersRouter, "post", routePath, { user: afdAdmin, params: { userId: "smith-afd" }, body: { groupIds: ids } });
+      usersSvc[verb] = real;
+      assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body));
+      assert.strictEqual(typeof opts.keepGroups, "function", `${verb} gets the locked re-check`);
+    }
+  }
+
   // 5. Templates: no admin groups from scoped admins, no agency-less templates.
   templates = [
     { name: "Ops", agencySuffix: "afd", role: "Team Member", groups: ["AFD Ops"] },

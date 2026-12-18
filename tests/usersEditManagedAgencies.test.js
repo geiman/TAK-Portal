@@ -42,6 +42,7 @@ function sandbox(overrides) {
     editManagedSaveInflight: false,
     editManagedLastSavedKey: "",
     editManagedAllAgencies: false,
+    allAgenciesAdminLookupOk: true,
     editManagedHomeSuffix: "ffgwd",
     editManagedSuffixes: new Set(["gfd", "hwsar"]),
     editManagedPicker: null,

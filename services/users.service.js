@@ -3260,47 +3260,86 @@ async function setUserGroups(userId, groupIds, opts = {}) {
     ? groupIds.map(x => String(x).trim()).filter(Boolean)
     : [];
 
-  if (opts.preserveMutualAidGroups) {
-    const mutualAidGroupIds = mutualAidStore.getMutualAidGroupIdSet();
-    const before = Array.isArray(userBefore?.groups)
-      ? userBefore.groups.map((x) => String(x).trim()).filter(Boolean)
-      : [];
-    const preserved = before.filter((id) => mutualAidGroupIds.has(id));
-    ids = Array.from(new Set([...ids, ...preserved]));
-  }
 
+  // opts.mode: "replace" (default) sets exactly these groups; "add" / "remove"
+  // apply them to the memberships read under the lock (addUserGroups /
+  // removeUserGroups), so a change made meanwhile is not undone.
+  const mode = opts.mode === "add" || opts.mode === "remove" ? opts.mode : "replace";
+  const removeIds = mode === "remove" ? ids : [];
   // Always send Authentik group pks to the worker — never portal-only UUIDs.
-  const groupPks = await resolveAuthentikGroupPksForAssignment(ids);
+  const groupPks = mode === "remove" ? [] : await resolveAuthentikGroupPksForAssignment(ids);
 
   const payload = { groups: groupPks };
-  if (Object.prototype.hasOwnProperty.call(opts || {}, "currentTemplate")) {
-    const currentTemplate = String(opts.currentTemplate || "").trim();
-    const beforeAttrs =
-      userBefore && userBefore.attributes && typeof userBefore.attributes === "object"
-        ? userBefore.attributes
-        : {};
-    payload.attributes = withEffectiveAgencyColor({
-      ...beforeAttrs,
-      current_template: currentTemplate || "Manual Group Selection",
-    });
-  }
+  const setsTemplate = Object.prototype.hasOwnProperty.call(opts || {}, "currentTemplate");
   const wait = opts.waitForOutbox !== false && opts.bulk !== true;
   let writtenPks = groupPks;
   const outboxId = await db.withTransaction(async (c) => {
     let finalPks = groupPks;
-    // opts.keepGroups(currentGroups) -> groups to keep: decided on the
-    // memberships as they are now, with the user's membership lock held, so a
-    // change another admin made a moment ago isn't undone by this replace.
-    if (typeof opts.keepGroups === "function") {
-      const uid = userBefore.uuid || userBefore.id;
-      await directoryRepo.lockUsersForMembershipChange([String(uid)], c);
+    // Lock first, then read the user: the template attributes and opts.keepGroups
+    // both work from the row as it is now, not as it was before the lock wait.
+    const uid = userBefore.uuid || userBefore.id;
+    await directoryRepo.lockUsersForMembershipChange([String(uid)], c);
+    const userNow = await directoryRepo.getUserById(String(uid), c);
+    // Deleted (or being deleted) while this waited on the lock: write nothing.
+    if (!userNow || userNow.pending_delete) {
+      const e = new Error("User not found.");
+      e.status = 404;
+      throw e;
+    }
+    if (setsTemplate) {
+      const currentTemplate = String(opts.currentTemplate || "").trim();
+      const nowAttrs =
+        userNow && userNow.attributes && typeof userNow.attributes === "object" ? userNow.attributes : {};
+      payload.attributes = withEffectiveAgencyColor({
+        ...nowAttrs,
+        current_template: currentTemplate || "Manual Group Selection",
+      });
+    }
+    // opts.keepGroups(currentGroups, { requestedPks, client, user }) -> groups
+    // to keep: decided on the memberships as they are now, with the user's
+    // membership lock held, so a change another admin made a moment ago isn't
+    // undone by this replace. It may throw to refuse; the transaction rolls back.
+    // Replace with preserveMutualAidGroups keeps the user's mutual aid memberships
+    // as they are under the lock (not as they were before the wait).
+    const preserveMutualAid = mode === "replace" && !!opts.preserveMutualAidGroups;
+    if (typeof opts.keepGroups === "function" || mode !== "replace" || preserveMutualAid) {
       const cur = await c.query(
         "SELECT g.* FROM group_members gm JOIN groups g ON g.id = gm.group_id WHERE gm.user_id = $1 AND g.pending_delete = false",
         [uid]
       );
-      const keep = opts.keepGroups(cur.rows.map(directoryRepo.rowToGroup)) || [];
-      const keepPks = keep.map((g) => (g.authentik_pk != null ? String(g.authentik_pk) : null)).filter(Boolean);
-      finalPks = [...new Set([...groupPks.map(String), ...keepPks])];
+      const current = cur.rows.map(directoryRepo.rowToGroup);
+      const keep =
+        typeof opts.keepGroups === "function"
+          ? (await opts.keepGroups(current, {
+              mode,
+              requestedPks: groupPks.map(String),
+              removeIds,
+              client: c,
+              user: userNow,
+            })) || []
+          : [];
+      const pkOf = (g) => (g.authentik_pk != null ? String(g.authentik_pk) : null);
+      if (mode === "replace") {
+        let preserved = [];
+        if (preserveMutualAid) {
+          const ma = new Set([...mutualAidStore.getMutualAidGroupIdSet()].map(String));
+          preserved = current
+            .filter((g) => [g.pk, g.authentik_pk, g.uuid, g.id].some((t) => t != null && ma.has(String(t))))
+            .map(pkOf)
+            .filter(Boolean);
+        }
+        finalPks = [...new Set([...groupPks.map(String), ...keep.map(pkOf).filter(Boolean), ...preserved])];
+      } else {
+        const unsynced = current.filter((g) => !pkOf(g)).map((g) => g.name || g.uuid || g.id);
+        if (unsynced.length) {
+          throw new Error(`Cannot assign group(s) still syncing to Authentik: ${unsynced.slice(0, 8).join(", ")}`);
+        }
+        const drop = new Set(removeIds.map(String));
+        const remaining = current
+          .filter((g) => ![g.pk, g.authentik_pk, g.uuid, g.id].some((t) => t != null && drop.has(String(t))))
+          .map(pkOf);
+        finalPks = [...new Set([...remaining, ...groupPks.map(String)])];
+      }
     }
     writtenPks = finalPks;
     await directoryRepo.setUserMemberships(userBefore.uuid || userBefore.id, finalPks, c);
@@ -4336,7 +4375,8 @@ async function syncUsersForBulkTemplateGroupDelta({
   };
 }
 
-// Add groups to a user (merge)
+// Add groups to a user (merge). The merge is done on the memberships read
+// under the user's lock inside setUserGroups, not on an earlier read.
 async function addUserGroups(userId, groupIds, opts = {}) {
   await assertUserNotActionLocked(userId);
   const idsToAdd = Array.isArray(groupIds)
@@ -4346,33 +4386,17 @@ async function addUserGroups(userId, groupIds, opts = {}) {
   if (!idsToAdd.length)
     return (await getUserById(userId)).groups || [];
 
-  const user = await getUserById(userId);
-  const current = Array.isArray(user.groups)
-    ? user.groups.map(x => String(x))
-    : [];
-
-  const merged = Array.from(new Set([...current, ...idsToAdd]));
-  await setUserGroups(userId, merged, opts);
-  return merged;
+  return setUserGroups(userId, idsToAdd, { ...opts, mode: "add" });
 }
 
-// Remove groups from a user
+// Remove groups from a user, from the memberships read under the user's lock.
 async function removeUserGroups(userId, groupIds, opts = {}) {
   await assertUserNotActionLocked(userId);
-  const idsToRemove = new Set(
-    Array.isArray(groupIds)
-      ? groupIds.map(x => String(x).trim()).filter(Boolean)
-      : []
-  );
-
-  const user = await getUserById(userId);
-  const current = Array.isArray(user.groups)
-    ? user.groups.map(x => String(x))
+  const idsToRemove = Array.isArray(groupIds)
+    ? groupIds.map(x => String(x).trim()).filter(Boolean)
     : [];
 
-  const remaining = current.filter(id => !idsToRemove.has(String(id)));
-  await setUserGroups(userId, remaining, opts);
-  return remaining;
+  return setUserGroups(userId, idsToRemove, { ...opts, mode: "remove" });
 }
 
 let USERS_CACHE = null;
