@@ -39,8 +39,9 @@ Oh My Pi talking to a model served by oMLX.
 - **Optional permissions.** Creating agencies needs an All agencies token with
   *Can create agencies*. Creating mutual aid needs *Can create mutual aid*.
   Creating groups needs *Can create agency groups*; templates need *Can create
-  templates*, and making one an agency's default also needs *Can set an
-  agency's default template*. These are off unless you
+  templates*, making one an agency's default also needs *Can set an
+  agency's default template*, and adding a shared channel the agency doesn't use
+  yet also needs *Can use shared groups in templates*. These are off unless you
   tick them, and a token sending anything but `true`/`false` for one is refused.
 - **Groups.** The API only makes plain Agency groups, named
   `<agency abbreviation> <title>` (title in plain ASCII), for an active agency in the token's scope. It
@@ -49,7 +50,10 @@ Oh My Pi talking to a model served by oMLX.
 - **Templates.** Every group in an API template must exist (one match, ignoring
   case and spacing), not be protected, and either belong to an agency in the
   token's scope or be a shared group the agency's existing templates already
-  use. The approval page warns when the template becomes the default of an
+  use. With *Can use shared groups in templates* it may also be a shared `tak_`
+  channel new to the agency (needed for a new agency's first template); the
+  approval page names those. Groups without the `tak_` prefix and TAK Server role
+  groups (`tak_ROLE_...`) still have to be added by an admin. The approval page warns when the template becomes the default of an
   agency that auto-approves access requests.
 - **Bulk add.** With *Can add users to groups in bulk*, a token can propose adding
   users to one group it may write to (an unprotected group owned by an agency in
@@ -82,7 +86,7 @@ Oh My Pi talking to a model served by oMLX.
 ## 1. Deploy
 
 Update the portal as usual. Migrations `014_api_tokens.sql` to
-`017_api_request_error_detail.sql` run automatically at startup. They create the
+`020_api_token_shared_groups.sql` run automatically at startup. They create the
 `api_tokens` and `api_requests` tables, two indexes on `users`, the token
 permission columns (all off for existing tokens) and the admin-only error detail
 column. You don't need any new settings or
@@ -229,7 +233,7 @@ All requests use `Authorization: Bearer tpk_...` and send and receive JSON.
 | `POST /api/v1/agencies/validate` | agency object | Needs *Can create agencies*. Only the agency fields below are used |
 | `GET /api/v1/groups` | `?q=&scope=&page=&pageSize=` (max 100) | Groups the token can see, each with `apiWritable` and `protected`. Private and mutual aid groups are left out, so pages can be short; follow `hasNext` |
 | `POST /api/v1/groups/validate` | `{ agency or agencySuffix, title, description? }` | Needs *Can create agency groups*. Proposes the group `<abbreviation> <title>` |
-| `POST /api/v1/templates/validate` | `{ agency or agencySuffix, name, groups: [names], role?, isDefault? }` | Needs *Can create templates* (and *Can set an agency's default template* for `isDefault`) |
+| `POST /api/v1/templates/validate` | `{ agency or agencySuffix, name, groups: [names], role?, isDefault? }` | Needs *Can create templates* (*Can set an agency's default template* for `isDefault`, *Can use shared groups in templates* for a shared channel new to the agency) |
 | `POST /api/v1/group-members/validate` | `{ group, fromGroups or fromAgencies or usernames }` | Needs *Can add users to groups in bulk*. `group` is an ID or exact name |
 | `GET /api/v1/mutual-aid` | | Passwords and enrollment QR data removed |
 | `POST /api/v1/mutual-aid/validate` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |

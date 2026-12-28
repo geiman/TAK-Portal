@@ -16,7 +16,7 @@ const file = path.join(__dirname, "..", "views", "api-tokens.ejs");
 const src = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 
 // Every permission the create request sends has its own switch.
-const PERMS = ["allAgencies", "canCreateAgencies", "canCreateMutualAid", "canCreateGroups", "canCreateTemplates", "canSetDefaultTemplate", "canAssignGroups"];
+const PERMS = ["allAgencies", "canCreateAgencies", "canCreateMutualAid", "canCreateGroups", "canCreateTemplates", "canSetDefaultTemplate", "canUseSharedGroups", "canAssignGroups"];
 for (const p of PERMS) {
   assert.match(src, new RegExp(`class="settings-toggle is-off" data-perm="${p}" aria-pressed="false"`), `${p} is a switch`);
   if (p !== "allAgencies") assert.match(src, new RegExp(`${p}: [^\\n]*isOn\\("${p}"\\)`), `${p} is sent from its switch`);
@@ -27,6 +27,8 @@ assert.doesNotMatch(src, /apit-checks|id="apitAll"/, "old checkbox row is gone")
 // Dependent switches lock off when their prerequisite is off, and are only sent with it.
 assert.match(src, /setLocked\("canCreateAgencies", !all\)/);
 assert.match(src, /setLocked\("canSetDefaultTemplate", !isOn\("canCreateTemplates"\)\)/);
+assert.match(src, /setLocked\("canUseSharedGroups", !isOn\("canCreateTemplates"\)\)/);
+assert.match(src, /canUseSharedGroups: isOn\("canCreateTemplates"\) && isOn\("canUseSharedGroups"\)/);
 assert.match(src, /canCreateAgencies: all && isOn\("canCreateAgencies"\)/);
 assert.match(src, /canSetDefaultTemplate: isOn\("canCreateTemplates"\) && isOn\("canSetDefaultTemplate"\)/);
 

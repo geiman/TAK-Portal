@@ -182,7 +182,7 @@ export function buildServer(portal) {
     "list_groups",
     {
       title: "List groups",
-      description: "List groups this token can see. Each has apiWritable (the API may add members to it) and protected. Template use is separate: request_template accepts an apiWritable group, or a shared group (county, state, region) that the agency's existing templates already use; request_template reports any group it can't use. Private and mutual aid groups are not listed. Pages can be short; follow hasNext.",
+      description: "List groups this token can see. Each has apiWritable (the API may add members to it) and protected. Template use is separate: request_template accepts an apiWritable group, or a shared group (county, state, region) that the agency's existing templates already use (any shared TAK channel if whoami shows canUseSharedGroups); request_template reports any group it can't use. Private and mutual aid groups are not listed. Pages can be short; follow hasNext.",
       inputSchema: {
         query: z.string().max(100).optional().describe("Search text."),
         page: z.number().int().min(1).max(1000).optional(),
@@ -215,7 +215,7 @@ export function buildServer(portal) {
     "request_template",
     {
       title: "Propose template",
-      description: "Propose a user template for an agency: the groups every user made from it joins. Each group must be one list_groups shows as apiWritable, or a shared group the agency's templates already use. Making it the agency's default needs a token allowed to set default templates. Nothing is created until a person approves the returned requestId.",
+      description: "Propose a user template for an agency: the groups every user made from it joins. Each group must be one list_groups shows as apiWritable, or a shared group the agency's templates already use. If whoami shows canUseSharedGroups, a shared TAK channel the agency doesn't use yet is accepted too. Making it the agency's default needs a token allowed to set default templates. Nothing is created until a person approves the returned requestId.",
       inputSchema: z
         .object({
           agency: z.string().describe("Agency suffix, abbreviation or exact name."),

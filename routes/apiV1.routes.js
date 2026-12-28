@@ -123,6 +123,7 @@ router.get("/me", (req, res) => {
         canCreateGroups: !!t.canCreateGroups,
         canCreateTemplates: !!t.canCreateTemplates,
         canSetDefaultTemplate: !!t.canSetDefaultTemplate,
+        canUseSharedGroups: !!t.canUseSharedGroups,
         canAssignGroups: !!t.canAssignGroups,
       },
     },

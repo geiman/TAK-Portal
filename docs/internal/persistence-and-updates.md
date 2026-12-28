@@ -2,7 +2,7 @@
 
 ## Schema and migrations
 
-- `db/migrations/NNN_*.sql`, applied in numeric order by `db.migrate()` (each file in a transaction, recorded in `schema_migrations`). **Add a new file; never edit a shipped one.** Next number = highest existing + 1 (latest at time of writing: 019).
+- `db/migrations/NNN_*.sql`, applied in numeric order by `db.migrate()` (each file in a transaction, recorded in `schema_migrations`). **Add a new file; never edit a shipped one.** Next number = highest existing + 1 (latest at time of writing: 020).
 - **Trap: `schema_migrations` is keyed by number, not file name.** If two branches use the same number, a database that recorded one skips the other without an error. Merging upstream into the fork did this twice: `018` repeats upstream's 011/012 and `019` repeats `013_agency_id` (its number was taken by the token API). `014_api_tokens` shares 14 on purpose, so databases that ran upstream's 013 still get it. After a merge, renumber or repeat any clash; `tests/migrationNumbers.test.js` fails on a new one.
 - Web runs `migrate()`; the worker only calls `db.waitForSchema()` (blocks until `schema_migrations` ≥ latest file id, 120 s timeout). A migration that is slow or fails keeps the worker waiting.
 - Use `IF NOT EXISTS` / idempotent SQL; a half-applied deployment must be re-runnable.

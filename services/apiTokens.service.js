@@ -53,6 +53,7 @@ const PERMISSION_FLAGS = {
   canCreateTemplates: "can_create_templates",
   canAssignGroups: "can_assign_groups",
   canSetDefaultTemplate: "can_set_default_template",
+  canUseSharedGroups: "can_use_shared_groups",
 };
 
 function rowToPublic(row) {
@@ -113,6 +114,9 @@ function normalizeCreateInput(input = {}, agencies = agenciesStore.load()) {
   }
   if (perms.canSetDefaultTemplate && !perms.canCreateTemplates) {
     throw bad("Setting the default template needs Can create templates.");
+  }
+  if (perms.canUseSharedGroups && !perms.canCreateTemplates) {
+    throw bad("Using shared groups in templates needs Can create templates.");
   }
 
   let expiresAt = null;

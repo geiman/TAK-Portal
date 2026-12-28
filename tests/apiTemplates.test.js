@@ -57,6 +57,12 @@ const GROUPS = [
   { pk: "g8", name: "tak_RCSO Old", attributes: {} }, // legacy, owned by prefix only
   agencyGroup("g9", "tak_RCSO Dup", "Riverbend County Sheriff"),
   agencyGroup("g10", "RCSO  dup", "Riverbend County Sheriff"),
+  { pk: "g11", name: "Grafana Admins", attributes: {} }, // another app's group
+  { pk: "g12", name: "tak_ROLE_ADMIN", attributes: {} }, // TAK Server admins
+  { pk: "g13", name: "tak_Interagency Ops", attributes: {} },
+  { pk: "g14", name: "tak_Shared Secret", attributes: { private: "yes" } },
+  agencyGroup("g15", "tak_Gone Ops", "Deleted Agency"),
+  { pk: "g16", name: "tak_Stale Ops", attributes: { agency_id: "11111111-2222-4333-8444-555555555555" } },
 ];
 db.query = async (sql, params) => {
   if (/FROM groups/.test(sql)) {
@@ -116,6 +122,37 @@ const { validate, execute } = ACTIONS.create_template;
   await refuse({ agency: "rcso", name: "X", groups: ["RCSO Night"], isDefault: "true" }, /true or false/);
   await refuse({ agency: "rcso", name: "X", groups: ["RCSO Night"], colorOverride: "Red" }, /not accepted/);
   await refuse({ agency: "oth", name: "X", groups: ["RCSO Night"] }, /not found/);
+  // Shared channel the agency doesn't use yet: only with its own permission,
+  // and the approver is told it's new.
+  const us = token({ can_use_shared_groups: true });
+  const first = { agency: "rfd", name: "First", groups: ["tak_RFD Main", "tak_Interagency Ops"] }; // rfd has no templates
+  await refuse(first, /isn't in any of.*Can use shared groups/);
+  const vs = await validate(first, us);
+  assert.deepStrictEqual(vs.plan.template.approvedGroupIds, ["g3", "g13"]);
+  assert.ok(vs.preview.warnings.some((w) => /New to Riverbend Fire.*tak_Interagency Ops/.test(w) && !/RFD Main/.test(w)));
+  // One already in use isn't called new.
+  const vu = await validate({ agency: "rcso", name: "X", groups: ["tak_TN Interop"] }, us);
+  assert.ok(!vu.preview.warnings.some((w) => /New to/.test(w)));
+  // Approved while another template used it, then that template dropped it: the
+  // plan differs, so execute's digest check refuses it.
+  assert.ok(!("newSharedGroups" in vu.plan));
+  const patrolGroups = TEMPLATES[0].groups;
+  TEMPLATES[0].groups = ["tak_RCSO Patrol"];
+  const later = await validate({ agency: "rcso", name: "X", groups: ["tak_TN Interop"] }, us);
+  TEMPLATES[0].groups = patrolGroups;
+  assert.deepStrictEqual(later.plan.newSharedGroups, ["tak_TN Interop"]);
+  const digest = (plan) => require("../services/apiRequests.service").planDigest({ action: "create_template", tokenId: "t1", plan });
+  assert.notStrictEqual(digest(later.plan), digest(vu.plan));
+  // The permission opens nothing else.
+  await refuse({ agency: "rcso", name: "X", groups: ["Grafana Admins"] }, /isn't a shared TAK channel/, us);
+  await refuse({ agency: "rcso", name: "X", groups: ["tak_ROLE_ADMIN"] }, /isn't a shared TAK channel/, us);
+  // Marked as an agency's, but that agency is gone: not shared.
+  await refuse({ agency: "rcso", name: "X", groups: ["tak_Gone Ops"] }, /isn't a shared TAK channel/, us);
+  await refuse({ agency: "rcso", name: "X", groups: ["tak_Stale Ops"] }, /isn't a shared TAK channel/, us);
+  await refuse({ agency: "rcso", name: "X", groups: ["ROLE_ADMIN"] }, /isn't a shared TAK channel/, us);
+  await refuse({ agency: "rcso", name: "X", groups: ["tak_Shared Secret"] }, /private/, us);
+  await refuse({ agency: "rcso", name: "X", groups: ["tak_RCSO Old"] }, /isn't marked as an agency group/, us);
+  await refuse({ agency: "rcso", name: "X", groups: ["tak_OTH Main"] }, /can't access/, us);
   // Default template needs its own permission.
   await refuse({ agency: "rcso", name: "X", groups: ["RCSO Night"], isDefault: true }, /cannot set an agency's default/);
   const ud = token({ can_set_default_template: true });

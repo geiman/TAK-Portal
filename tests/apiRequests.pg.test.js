@@ -41,6 +41,17 @@ async function run() {
       [id, crypto.randomBytes(16).toString("hex")]
     );
   }
+  // Every permission flag has a column and survives a round trip; off by default.
+  const apiTokens = require("../services/apiTokens.service");
+  const flags = Object.keys(apiTokens.PERMISSION_FLAGS);
+  const full = await apiTokens.createToken({ name: "all on", allAgencies: true, ...Object.fromEntries(flags.map((k) => [k, true])) });
+  const stored = apiTokens.rowToPublic(await apiTokens.findActiveToken(full.token));
+  const plain = (await apiTokens.listTokens()).find((t) => t.id === "tok_a");
+  for (const k of flags) {
+    assert.strictEqual(stored[k], true, `${k} stored`);
+    assert.strictEqual(plain[k], false, `${k} off by default`);
+  }
+
   const tokA = { id: "tok_a", name: "A" };
   const tokB = { id: "tok_b", name: "B" };
   const base = { action: "create_users", payload: { users: [] }, plan: { users: [{ username: "x" }] }, preview: {} };

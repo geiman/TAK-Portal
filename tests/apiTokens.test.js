@@ -151,6 +151,11 @@ async function request(server, method, path, { token, body } = {}) {
     () => apiTokens.normalizeCreateInput({ name: "x", allAgencies: true, canSetDefaultTemplate: true }),
     /needs Can create templates/
   );
+  assert.throws(
+    () => apiTokens.normalizeCreateInput({ name: "x", allAgencies: true, canUseSharedGroups: true }),
+    /needs Can create templates/
+  );
+  assert.strictEqual(apiTokens.rowToPublic(row({ can_use_shared_groups: true })).canUseSharedGroups, true);
   const withPerms = apiTokens.normalizeCreateInput({
     name: "x", agencySuffixes: ["rcso"], canCreateGroups: true, canCreateTemplates: true, canSetDefaultTemplate: true, canAssignGroups: true,
   });

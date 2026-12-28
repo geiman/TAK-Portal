@@ -126,6 +126,10 @@
             <div class="apit-perm-text"><strong>Set an agency's default template</strong><span class="apit-hint">Needs Create templates.</span></div>
             <button type="button" class="settings-toggle is-off" data-perm="canSetDefaultTemplate" aria-pressed="false" aria-label="Set an agency's default template"></button>
           </div>
+          <div class="apit-perm">
+            <div class="apit-perm-text"><strong>Use shared groups in templates</strong><span class="apit-hint">Needs Create templates. Adds shared channels an agency doesn't use yet.</span></div>
+            <button type="button" class="settings-toggle is-off" data-perm="canUseSharedGroups" aria-pressed="false" aria-label="Use shared groups in templates"></button>
+          </div>
         </div>
       </div>
 
@@ -193,6 +197,7 @@
     $("apitAgencyPick").style.display = all ? "none" : "";
     setLocked("canCreateAgencies", !all);
     setLocked("canSetDefaultTemplate", !isOn("canCreateTemplates"));
+    setLocked("canUseSharedGroups", !isOn("canCreateTemplates"));
     // Name the picked agencies so a wrong tick is easy to spot before creating.
     const picked = agencyChecks().filter((c) => c.checked).map((c) => c.closest(".apit-item").textContent.trim().replace(/\s+/g, " "));
     $("apitAgencyCount").textContent = picked.length
@@ -270,6 +275,7 @@
         t.canCreateGroups ? ["groups"] : [],
         t.canCreateTemplates ? ["templates"] : [],
         t.canSetDefaultTemplate ? ["default template"] : [],
+        t.canUseSharedGroups ? ["shared groups"] : [],
         t.canAssignGroups ? ["bulk add"] : []
       ).join(", ");
       const action = t.status === "active"
@@ -306,6 +312,7 @@
         canCreateGroups: isOn("canCreateGroups"),
         canCreateTemplates: isOn("canCreateTemplates"),
         canSetDefaultTemplate: isOn("canCreateTemplates") && isOn("canSetDefaultTemplate"),
+        canUseSharedGroups: isOn("canCreateTemplates") && isOn("canUseSharedGroups"),
         canAssignGroups: isOn("canAssignGroups"),
       };
       const out = await api("/api/settings/api-tokens", { method: "POST", body: JSON.stringify(body) });

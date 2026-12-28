@@ -4,7 +4,8 @@
 // which groups every user made from it joins, so each group must be one the
 // API may hand out: not protected, not owned by an out-of-scope agency, and
 // either owned by an in-scope agency (API-writable) or a shared group this
-// agency's existing templates already use (set up by an admin).
+// agency's existing templates already use (set up by an admin). A token with
+// canUseSharedGroups may also use a shared channel the agency doesn't use yet.
 
 const agenciesStore = require("./agencies.service");
 const accessSvc = require("./access.service");
@@ -76,6 +77,18 @@ function usedByAgencyTemplates(groupName, agencySuffix, templates) {
   );
 }
 
+// Having no owning agency doesn't make a group a shared channel: Authentik also
+// holds other apps' groups (no tak_ prefix) and TAK Server's own role groups
+// (tak_ROLE_ADMIN makes its members TAK admins). A group marked as an agency's
+// whose agency can't be found (deleted, renamed) isn't shared either. Only an
+// admin may add those.
+function isSharedChannel(group) {
+  const name = String(group?.name || "").trim();
+  const attrs = group?.attributes || {};
+  if (norm(attrs.created_type) === "agency" || norm(attrs.agency_id)) return false;
+  return /^tak_/i.test(name) && !/^tak_\s*role_/i.test(name);
+}
+
 async function validateTemplate(body, authUser) {
   const apiActions = require("./apiActions.service");
   const input = pickTemplateInput(body);
@@ -126,6 +139,7 @@ async function validateTemplate(body, authUser) {
   const errors = [];
   const groups = [];
   const shared = [];
+  const newShared = [];
   for (const w of wanted) {
     const matches = found.filter((g) => groupsSvc.groupNameKey(g.name) === w.key);
     if (!matches.length) {
@@ -153,12 +167,22 @@ async function validateTemplate(body, authUser) {
     }
     const writable = groupPolicy.isApiWritableGroup(g, authUser, { agencies });
     if (!writable && !usedByAgencyTemplates(g.name, sfx, templates)) {
-      errors.push(
-        owners.length
-          ? `Group "${g.name}" isn't marked as an agency group; an admin must add it to a template first.`
-          : `Shared group "${g.name}" isn't in any of ${agency.name}'s templates yet; an admin must add it first.`
-      );
-      continue;
+      if (owners.length) {
+        errors.push(`Group "${g.name}" isn't marked as an agency group; an admin must add it to a template first.`);
+        continue;
+      }
+      if (!isSharedChannel(g)) {
+        errors.push(`Group "${g.name}" isn't a shared TAK channel; an admin must add it to a template first.`);
+        continue;
+      }
+      if (!authUser.apiToken?.canUseSharedGroups) {
+        errors.push(
+          `Shared group "${g.name}" isn't in any of ${agency.name}'s templates yet; ` +
+            "an admin must add it first, or use a token with Can use shared groups in templates."
+        );
+        continue;
+      }
+      newShared.push(g.name);
     }
     if (!owners.length) shared.push(g.name);
     groups.push({ id: String(g.pk), name: String(g.name).trim() });
@@ -180,9 +204,13 @@ async function validateTemplate(body, authUser) {
     template,
     replacesDefault: currentDefault,
     agencyAutoApprovesRequests: agency.autoApproveRequests === true,
+    // In the plan, not just a warning: a channel that becomes new to the agency
+    // after approval changes the digest, so it needs approving again.
+    ...(newShared.length ? { newSharedGroups: newShared } : {}),
   };
   const warnings = [];
   if (shared.length) warnings.push(`Includes shared groups no agency owns: ${shared.join(", ")}.`);
+  if (newShared.length) warnings.push(`New to ${agency.name}, not in any of its templates yet: ${newShared.join(", ")}.`);
   if (isDefault) {
     warnings.push(
       currentDefault
