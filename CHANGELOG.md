@@ -11,12 +11,56 @@ All notable changes to this project will be documented in this file.  Minor qual
 
 ## Version History
 
-### v2.1.12 - IN PROGRESS
-🐛 `Bug Fix` - Users page recognises an existing All-agencies admin, so saving their role no longer swaps all-agencies access for a list of agencies<br>
-🔒 `Security` - Agency admin group changes on a user are checked again at write time, so a promotion, agency move or deletion made meanwhile can't be bypassed or undone<br>
+### v2.1.15 - IN PROGRESS
 🎉 `New Feature` - API tokens and a local MCP server (`tools/mcp-server`) let scripts and AI agents propose new users, agencies, mutual aid, agency groups, templates and bulk group adds. Global admins create tokens under Server Settings → API Tokens (agency scope, expiry, and each extra permission off by default) and approve or reject every proposal under Server Settings → API Requests; an approved request runs once, within 30 minutes, and only if nothing changed since approval. A token is never a global admin, can't create admin users, can't use protected, private, hidden or existing mutual aid groups in group, template or bulk add requests, and every change is in the Audit Log under the token's name. Needs the `/api/v1` route in Caddy (see `docs/API-AND-MCP.md`)<br>
+✨ `Enhancement` - Retry mutual aid expiry delete after failure<br>
+✨ `Enhancement` - Stop database save errors from crashing the portal<br>
+✨ `Enhancement` - Forward only validated hash in sync/content (CodeQL 240)<br>
+🐛 `Bug Fix` - Editing or deleting mutual aid no longer erases new deployments (#266)<br>
+🐛 `Bug Fix` - Connected clients recover after TAK certificate or CA changes (#269)<br>
+🐛 `Bug Fix` - CSV user import handles quoted fields containing commas<br>
+🐛 `Bug Fix` - Mutual Aid QR Save Image button no longer squished<br>
+🐛 `Bug Fix` - Fix bulk add by source group failing with ambiguous column error<br>
+🐛 `Bug Fix` - Users page recognises an existing All-agencies admin, so saving their role no longer swaps all-agencies access for a list of agencies<br>
 🐛 `Bug Fix` - Agency admins can no longer change groups, templates or user group memberships for groups their agencies don't manage, rename a group to an admin or mutual aid name, or move a group to another agency without also setting its type. Integrations and SSH settings are global-admin only<br>
 🐛 `Bug Fix` - New agencies no longer vanish after a skipped database update<br>
+🔒 `Security` - Escape user and group names in Access Control and Email pages<br>
+🔒 `Security` - Group delete preview respects agency admin scope<br>
+🔒 `Security` - Group members mutual aid list hides unviewable deployments and logins<br>
+🔒 `Security` - TAK.gov plugin download only accepts tak.gov URLs<br>
+🔒 `Security` - Agency admins can no longer make device links for Global Admins<br>
+🔒 `Security` - Mutual Aid page no longer exposes portal secrets<br>
+🔒 `Security` - Agency admin group changes on a user are checked again at write time, so a promotion, agency move or deletion made meanwhile can't be bypassed or undone<br>
+
+### v2.1.14 - 12/24/26
+✨ `Enhancement` - Escape ui-preview page list output (CodeQL XSS)<br>
+🐛 `Bug Fix` - Fix CodeQL alerts in ui-preview, CSV parser and test<br>
+🐛 `Bug Fix` - Fix bulk add/remove group on templates failing<br>
+🔒 `Security` - Agency admins can only change agencies they manage<br>
+🔒 `Security` - Fix script injection through user names in audit log<br>
+🔒 `Security` - Access Control blocks editing your own permission overrides<br>
+🔒 `Security` - Data Sync search, download and upload respect agency groups<br>
+🔒 `Security` - Account lookup requires approved email domains<br>
+
+### v2.1.13 - 12/23/26
+✨ `Enhancement` - Remove dead code and merge duplicate helpers; add nano-coding skill<br>
+✨ `Enhancement` - TAK Lite app setup for iOS and Android (#289)<br>
+✨ `Enhancement` - Groups: Clone button creates the missing read, write or both groups<br>
+✨ `Enhancement` - Groups: create read, write and both groups at once<br>
+⬆️ `Dependency Update` - Bump @tak-ps/node-tak from 12.42.0 to 12.43.0<br>
+⬆️ `Dependency Update` - Bump express-rate-limit from 8.7.5 to 8.7.6<br>
+⬆️ `Dependency Update` - Bump @tak-ps/node-cot from 14.61.2 to 14.65.1<br>
+⬆️ `Dependency Update` - Bump node-forge from 1.4.4 to 1.4.5<br>
+⬆️ `Dependency Update` - Bump typescript from 7.0.2 to 7.1.2<br>
+⬆️ `Dependency Update` - Bump domutils to 4.1.2 (denial-of-service fixes)<br>
+
+### v2.1.12 - 12/20/26
+✨ `Enhancement` - Visual tweaks to Setup My Device page<br>
+✨ `Enhancement` - Live Map hides archived data packages and Data Sync<br>
+✨ `Enhancement` - Data Sync adds the agency short name to new mission names (#277)<br>
+🐛 `Bug Fix` - Live Map shows only data packages and Data Sync for your channels<br>
+🐛 `Bug Fix` - Marketplace jobs that never start now show why (#293)<br>
+🐛 `Bug Fix` - Marketplace Uninstall cleans up half-installed plugins (#293)<br>
 
 ### v2.1.11 - 12/17/26
 🔒 `Security` - Update Docker image to Node 26.15.1 (JSON.parse flaw)<br>

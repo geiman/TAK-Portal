@@ -3,10 +3,7 @@ const store = require("./auditLog.store");
 const db = require("./db");
 const agenciesSvc = require("./agencies.service");
 const accessSvc = require("./access.service");
-
-function safeStr(v) {
-  return typeof v === "string" ? v : v == null ? "" : String(v);
-}
+const { safeStr } = require("./common.util");
 
 function normalizeSuffix(value) {
   return safeStr(value).trim().toLowerCase();

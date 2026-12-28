@@ -75,6 +75,10 @@ groupsSvc.massUnassignUsersFromGroup = async ({ groupId }) => {
   calls.push(`massUnassign:${groupId}`);
   return { matched: 0, updated: 0 };
 };
+groupsSvc.getDeleteImpact = async (gid) => {
+  calls.push(`impact:${gid}`);
+  return { groupName: gid, usersAffected: 1, templates: [] };
+};
 groupsSvc.deleteGroupWithCleanup = async (gid) => {
   calls.push(`deleteGroup:${gid}`);
   return { success: true };
@@ -265,6 +269,15 @@ const PER_USER_ROUTES = [
   assert.deepStrictEqual(calls, ["massAssign:g-afd-ops"]);
   for (const gid of ["g-global", "g-bpd-ops"]) {
     calls.length = 0;
+    res = await call(groupsRouter, "get", "/:groupId/impact", { user: afdAdmin, params: { groupId: gid } });
+    assert.strictEqual(res.statusCode, 403, `impact ${gid}`);
+    assert.deepStrictEqual(calls, []);
+  }
+  calls.length = 0;
+  res = await call(groupsRouter, "get", "/:groupId/impact", { user: afdAdmin, params: { groupId: "g-afd-ops" } });
+  assert.deepStrictEqual(calls, ["impact:g-afd-ops"]);
+  for (const gid of ["g-global", "g-bpd-ops"]) {
+    calls.length = 0;
     res = await call(groupsRouter, "delete", "/:groupId", { user: afdAdmin, params: { groupId: gid } });
     assert.strictEqual(res.statusCode, 403, `delete ${gid}`);
     assert.deepStrictEqual(calls, []);
@@ -374,6 +387,19 @@ const PER_USER_ROUTES = [
   });
   assert.strictEqual(res.statusCode, 200, JSON.stringify(res.body));
   assert.deepStrictEqual(calls, ['createUser:["afd"]'], "review link scopes managed agencies to the link");
+
+  // 3. Device-link routes (enrollment token, preference QR, email, data package) use the same scope rule.
+  for (const [routePath, extra] of [["/enroll-qr", {}], ["/preference-qr", {}], ["/email-links", {}], ["/data-package", {}]]) {
+    for (const userId of ["chief-afd", "multi-afd", "jones-bpd"]) {
+      const res = await call(usersRouter, "post", routePath, {
+        user: afdAdmin,
+        body: { userId, username: userId, ...extra },
+      });
+      assert.notStrictEqual(res.statusCode, 200, `POST ${routePath} on ${userId} must not succeed`);
+      assert.strictEqual(res.statusCode, 403, `POST ${routePath} on ${userId}: ${JSON.stringify(res.body)}`);
+      assert.ok(!res.body || !res.body.token, `POST ${routePath} on ${userId} leaks no token`);
+    }
+  }
 
   console.log("usersManageScope.test.js OK");
 })().catch((err) => {

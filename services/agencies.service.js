@@ -1,7 +1,6 @@
 const pgCache = require("./pgCache");
 const templatesStore = require("./templates.service");
 
-const FILE = null;
 
 const DOMAIN_PART = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 
@@ -238,6 +237,13 @@ function agencyHasLookupDomain(agency) {
   return domainsListFromStored(agency?.lookupDomain).length > 0;
 }
 
+/** Public /lookup match: lookup on and the email's domain is in a non-empty approved list. */
+function findLookupAgencyByEmail(agencies, email) {
+  return (Array.isArray(agencies) ? agencies : []).find(
+    (a) => a && a.lookupEnabled === true && agencyHasLookupDomain(a) && emailDomainInAgencyList(email, a.lookupDomain)
+  );
+}
+
 function assertAgencyCanEnableAutoApprove(agency) {
   if (!agencyHasLookupDomain(agency)) {
     throw new Error(
@@ -297,7 +303,7 @@ function save(data) {
 // Like save(), but resolves only once the database has the new list and
 // rejects if it couldn't be written. The cache is updated at once either way.
 function saveDurable(data) {
-  const written = pgCache.replaceAgencies(Array.isArray(data) ? data : []);
+  const written = pgCache.replaceAgenciesDurable(Array.isArray(data) ? data : []);
   try {
     const dashboardStatsCache = require("./dashboardStatsCache.service");
     dashboardStatsCache.refreshAfterAgenciesChanged();
@@ -314,7 +320,6 @@ module.exports = {
   load,
   save,
   saveDurable,
-  FILE,
   normalizeLookupDomainString,
   domainsListFromStored,
   emailDomainInAgencyList,
@@ -340,4 +345,5 @@ module.exports = {
   assertAgencyCanEnableAutoApprove,
   syncAutoApproveForAgencySuffix,
   syncAutoApproveForMissingDomains,
+  findLookupAgencyByEmail,
 };

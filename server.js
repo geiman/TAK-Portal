@@ -8,7 +8,6 @@ const multer = require("multer");
 const settingsSvc = require("./services/settings.service");
 const passwordPolicySvc = require("./services/passwordPolicy.service");
 const prefPkgSvc = require("./services/preferencePackage.service");
-const takDashboardCache = require("./services/takDashboardCache.service");
 const axios = require("axios");
 const { getString, getBool, isLiveMapEnabled } = require("./services/env");
 const { URL } = require("url");
@@ -27,7 +26,6 @@ const userRequestsRoutes = require("./routes/userRequests.routes");
 const auditSvc = require("./services/auditLog.service");
 const permsSvc = require("./services/permissions.service");
 const mouSvc = require("./services/mouService");
-const mouScheduler = require("./services/mouScheduler");
 const mapPageAssets = require("./services/mapPageAssets.service");
 const mapBasemapsConfig = require("./config/mapBasemaps");
 const accessControlRoutes = require("./routes/accessControl.routes");
@@ -598,15 +596,6 @@ function requireMapAccess(req, res, next) {
     return res.status(403).render("access-denied", { username });
   }
   return next();
-}
-
-function requireBetaModeApi(req, res, next) {
-  const cfg = settingsSvc.getSettings() || {};
-  const beta = String(cfg.BETA_MODE || "").toLowerCase() === "true";
-  if (!beta) {
-    return res.status(404).json({ error: "Not found" });
-  }
-  next();
 }
 
 app.get("/logout", (req, res) => {
@@ -1213,7 +1202,17 @@ app.get("/mutual-aid", requirePermission("page.mutual_aid"), (req, res) => {
       err?.message || err
     );
   }
+  // Only the keys the page script reads: never hand it the full settings file (secrets).
+  const allSettings = settingsSvc.getSettings() || {};
+  const pageSettings = {};
+  for (const k of [
+    "TAK_PORTAL_PUBLIC_URL", "BRAND_LOGO_URL", "SERVER_NAME", "CALLSIGN_FORMAT_EXPRESSION",
+    ...Object.keys(allSettings).filter((k) => /^DP_(COLOR|ROLE)_/.test(k)),
+  ]) {
+    if (allSettings[k] !== undefined) pageSettings[k] = allSettings[k];
+  }
   res.render("mutual-aid", {
+    pageSettings,
     enrollmentFlyerHtml,
     flyerUserAgreement,
     atakApk: atakApkSvc.getApkInfo(),
@@ -1675,11 +1674,7 @@ app.post("/lookup", async (req, res) => {
       (a) => a && a.lookupEnabled === true && agenciesStore.isAgencyPublicEnrollmentEligible(a)
     ).length;
 
-    const domainMatch = agencies.find((a) => {
-      if (!a) return false;
-      if (a.lookupEnabled !== true) return false;
-      return agenciesStore.emailDomainInAgencyList(form.email, a.lookupDomain);
-    });
+    const domainMatch = agenciesStore.findLookupAgencyByEmail(agencies, form.email);
 
     if (domainMatch && !agenciesStore.isAgencyPublicEnrollmentEligible(domainMatch)) {
       logLookupFailure("agency_disabled", {

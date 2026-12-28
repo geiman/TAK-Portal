@@ -13,9 +13,11 @@ const missionRaster = require("../services/missionRaster.service");
 const missionAttachment = require("../services/missionAttachment.service");
 const packageGeo = require("../services/packageGeo.service");
 const dataPackagesSvc = require("../services/dataPackages.service");
+const packageKind = require("../services/packageKind.service");
 const geofenceStore = require("../services/geofence.store");
 const geofenceEngine = require("../services/geofence.engine");
 const { fenceToGeoJsonFeature } = require("../services/geofence.geometry");
+const { unwrapMissionList } = require("../services/common.util");
 
 mapIcon.ensureIconsets().then(() => {
   cotStream.refreshAllMarkerIcons();
@@ -80,9 +82,66 @@ function requireMapGlobalAdmin(req, res, next) {
   return next();
 }
 
-// Package routes fetch with the portal's admin cert, so every hash must be one the
-// viewer may see (same rule as the Data Packages page). Raster tiles hit this often,
-// so a pass is remembered briefly per user + groups + hash.
+/** A package is on a viewer's map only when one of its groups is one of their channels. */
+function packageInMapScope(pkg, scopeKeys) {
+  if (scopeKeys == null) return true;
+  if (!scopeKeys.size) return false;
+  return dataSyncAccess.extractPackageGroupNames(pkg).some((g) => {
+    const key = mapMeta.channelBaseKey(g);
+    return !!key && scopeKeys.has(key);
+  });
+}
+
+/**
+ * Data Sync missions use the same channel keys as markers and packages: shown when
+ * one of the mission's groups is one of the viewer's channels. Missions with no
+ * groups stay hidden for everyone (as on the Data Sync page).
+ */
+function missionInMapScope(mission, scopeKeys) {
+  const names = dataSyncAccess.extractMissionGroupNames(mission);
+  if (!names.length) return false;
+  if (scopeKeys == null) return true;
+  return names.some((g) => {
+    const key = mapMeta.channelBaseKey(g);
+    return !!key && scopeKeys.has(key);
+  });
+}
+
+/** Archived Data Sync missions carry the ARCHIVED_MISSION keyword; the map list hides them. */
+function isArchivedMission(mission) {
+  const raw = mission?.keywords || mission?.Keywords || [];
+  const list = Array.isArray(raw) ? raw : String(raw || "").split(",");
+  const want = String(packageKind.ARCHIVED_KEYWORD).toLowerCase();
+  return list.some((k) => String(k || "").trim().toLowerCase() === want);
+}
+
+async function assertMapMissionReadable(req, missionName) {
+  const scopeKeys = resolveMapScopeKeys(getMapAccessContext(req));
+  const raw = await dataSyncSvc.getMission(missionName);
+  if (!missionInMapScope(dataSyncAccess.unwrapMission(raw), scopeKeys)) {
+    const err = new Error("Forbidden");
+    err.code = "FORBIDDEN";
+    err.status = 403;
+    throw err;
+  }
+  return raw;
+}
+
+/**
+ * Data package rows the viewer may see on Live Map. Uses the same channel keys as
+ * markers (the user's own channels + managed MA channels), not the Data Packages
+ * page's agency scope, so an agency member only sees packages for their channels.
+ */
+async function listMapPackageRowsForViewer(req) {
+  const scopeKeys = resolveMapScopeKeys(getMapAccessContext(req));
+  const data = await dataPackagesSvc.listDataPackages({});
+  const rows = dataSyncAccess.filterDataPackagesForAccess(data.items || [], null);
+  return rows.filter((pkg) => packageInMapScope(pkg, scopeKeys));
+}
+
+// Package routes fetch with the portal's admin cert, so every hash must be one in
+// the viewer's map package list. Raster tiles hit this often, so a pass is
+// remembered briefly per user + groups + hash.
 const PACKAGE_ACCESS_TTL_MS = 60 * 1000;
 const packageAccessPasses = new Map();
 
@@ -92,10 +151,14 @@ async function assertMapPackageAllowed(req, hash) {
   const key = [user?.username || user?.uid || "", groups, String(hash).toLowerCase()].join("\n");
   const now = Date.now();
   if ((packageAccessPasses.get(key) || 0) > now) return;
-  try {
-    await dataSyncAccess.assertDataPackageAllowed(user, hash);
-  } catch (err) {
-    if (err?.code === "FORBIDDEN") err.status = 403;
+  const want = String(hash || "").trim().toLowerCase();
+  const rows = want ? await listMapPackageRowsForViewer(req) : [];
+  // Exact hash only: never fall back to a name match or another row.
+  const ok = rows.some((p) => String(p?.hash || p?.Hash || "").trim().toLowerCase() === want);
+  if (!ok) {
+    const err = new Error("Forbidden");
+    err.code = "FORBIDDEN";
+    err.status = 403;
     throw err;
   }
   if (packageAccessPasses.size > 5000) packageAccessPasses.clear();
@@ -606,12 +669,6 @@ router.get("/debug/icon", requireMapGlobalAdmin, async (req, res) => {
   });
 });
 
-function unwrapMissionList(payload) {
-  if (Array.isArray(payload)) return payload;
-  if (Array.isArray(payload?.data)) return payload.data;
-  return [];
-}
-
 function resolveMissionDisplayName(mission) {
   return String(mission?.name || mission?.missionName || "").trim();
 }
@@ -724,14 +781,12 @@ router.delete("/geofences/:id", requireGeofenceGlobalAdmin, (req, res) => {
 /** Filtered mission list for map overlay picker (read-only). */
 router.get("/missions", async (req, res) => {
   try {
-    const authUser = req.authentikUser || null;
-    const allowedKeySet = await dataSyncAccess.getAllowedCanonicalKeySet(
-      authUser,
-      dataSyncAccess.MAP_MISSION_ACCESS
-    );
+    const scopeKeys = resolveMapScopeKeys(getMapAccessContext(req));
     const data = await dataSyncSvc.listMissions(req.query);
-    const filtered = dataSyncAccess.filterMissionsPayload(data, allowedKeySet);
-    const list = dataSyncAccess.enrichMissionListAssignmentMeta(unwrapMissionList(filtered));
+    const visible = unwrapMissionList(data).filter(
+      (m) => !isArchivedMission(m) && missionInMapScope(m, scopeKeys)
+    );
+    const list = dataSyncAccess.enrichMissionListAssignmentMeta(visible);
     res.setHeader("Cache-Control", "no-cache");
     return res.json({ missions: list, total: list.length });
   } catch (err) {
@@ -746,13 +801,8 @@ router.get("/missions", async (req, res) => {
 /** Mission metadata (read-only). */
 router.get("/missions/:missionName", async (req, res) => {
   try {
-    const authUser = req.authentikUser || null;
     const missionName = String(req.params.missionName || "").trim();
-    const raw = await dataSyncAccess.assertMissionReadable(
-      authUser,
-      missionName,
-      dataSyncAccess.MAP_MISSION_ACCESS
-    );
+    const raw = await assertMapMissionReadable(req, missionName);
     const mission = dataSyncAccess.unwrapMission(raw);
     res.setHeader("Cache-Control", "no-cache");
     return res.json({ mission });
@@ -770,13 +820,8 @@ function missionPasswordFromHeader(req) {
 
 router.get("/missions/:missionName/geojson", async (req, res) => {
   try {
-    const authUser = req.authentikUser || null;
     const missionName = String(req.params.missionName || "").trim();
-    await dataSyncAccess.assertMissionReadable(
-      authUser,
-      missionName,
-      dataSyncAccess.MAP_MISSION_ACCESS
-    );
+    await assertMapMissionReadable(req, missionName);
     const includeAttachments = String(req.query.attachments || "1") !== "0";
     const refresh = String(req.query.refresh || "") === "1";
     const queryParams = {};
@@ -826,13 +871,8 @@ router.get("/missions/:missionName/geojson", async (req, res) => {
 /** Single mission CoT event XML by uid (read-only). */
 router.get("/missions/:missionName/cot-raw", async (req, res) => {
   try {
-    const authUser = req.authentikUser || null;
     const missionName = String(req.params.missionName || "").trim();
-    await dataSyncAccess.assertMissionReadable(
-      authUser,
-      missionName,
-      dataSyncAccess.MAP_MISSION_ACCESS
-    );
+    await assertMapMissionReadable(req, missionName);
     const uid = String(req.query.uid || "").trim();
     if (!uid) return res.status(400).json({ error: "Missing uid" });
     const queryParams = {};
@@ -858,13 +898,8 @@ router.get("/missions/:missionName/cot-raw", async (req, res) => {
 /** Mission layer tree for folder show/hide (read-only). */
 router.get("/missions/:missionName/layers", async (req, res) => {
   try {
-    const authUser = req.authentikUser || null;
     const missionName = String(req.params.missionName || "").trim();
-    await dataSyncAccess.assertMissionReadable(
-      authUser,
-      missionName,
-      dataSyncAccess.MAP_MISSION_ACCESS
-    );
+    await assertMapMissionReadable(req, missionName);
     const refresh = String(req.query.refresh || "") === "1";
     const queryParams = {};
     const missionPassword = missionPasswordFromHeader(req);
@@ -890,14 +925,9 @@ router.get("/missions/:missionName/layers", async (req, res) => {
 /** Raster attachment as PNG for MapLibre image source (read-only). */
 router.get("/missions/:missionName/raster/:hash", async (req, res) => {
   try {
-    const authUser = req.authentikUser || null;
     const missionName = String(req.params.missionName || "").trim();
     const hash = String(req.params.hash || "").trim();
-    const missionRaw = await dataSyncAccess.assertMissionReadable(
-      authUser,
-      missionName,
-      dataSyncAccess.MAP_MISSION_ACCESS
-    );
+    const missionRaw = await assertMapMissionReadable(req, missionName);
     const mission = dataSyncAccess.unwrapMission(missionRaw);
     const rasters = await missionRaster.findRasterContents(mission);
     const hashKey = hash.toLowerCase();
@@ -930,14 +960,9 @@ router.get("/missions/:missionName/raster/:hash", async (req, res) => {
 /** Mission attachment file (read-only), opened in a new tab from the Contents list. */
 router.get("/missions/:missionName/attachment/:hash", async (req, res) => {
   try {
-    const authUser = req.authentikUser || null;
     const missionName = String(req.params.missionName || "").trim();
     const hash = String(req.params.hash || "").trim();
-    const missionRaw = await dataSyncAccess.assertMissionReadable(
-      authUser,
-      missionName,
-      dataSyncAccess.MAP_MISSION_ACCESS
-    );
+    const missionRaw = await assertMapMissionReadable(req, missionName);
     const mission = dataSyncAccess.unwrapMission(missionRaw);
     const entry = missionAttachment.findAttachmentEntry(mission, hash);
     if (!entry) {
@@ -964,8 +989,8 @@ router.get("/missions/:missionName/attachment/:hash", async (req, res) => {
 /** Filtered data package list for map overlay picker (read-only). */
 router.get("/packages", async (req, res) => {
   try {
-    const allowed = await dataSyncAccess.listDataPackagesForUser(req.authentikUser || null);
-    const list = await packageGeo.listMapPackages({ items: allowed.items || [] });
+    const rows = await listMapPackageRowsForViewer(req);
+    const list = await packageGeo.listMapPackages({ items: rows });
     res.setHeader("Cache-Control", "no-cache");
     return res.json({ packages: list, total: list.length });
   } catch (err) {

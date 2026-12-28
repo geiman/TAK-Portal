@@ -1556,10 +1556,6 @@ function initEditManagedPicker() {
   });
 }
 
-function canAssignManagedAgenciesForEdit() {
-  return IS_GLOBAL_ADMIN || (IS_AGENCY_ADMIN && ALLOWED_AGENCY_SUFFIXES.length > 0);
-}
-
 function permissionsUiFromManagedCount(hasAdmin, managedCount) {
   if (!hasAdmin) return "user";
   if (editManagedAllAgencies) return "multi_agency_admin";
@@ -2114,6 +2110,8 @@ function selectUserEnrollQrFormat(formatId) {
   if (userQrOpenBtn) {
     userQrOpenBtn.disabled = !canOpen;
     userQrOpenBtn.title = fmt && fmt.canOpen === false ? fmt.label + " Has No Open In App Link: Scan The QR" : "";
+    // The ICU video stream entry is scan-only: no Open In App button at all.
+    userQrOpenBtn.style.display = fmt && fmt.hideOpen ? "none" : "";
   }
   if (userQrCopyBtn) userQrCopyBtn.disabled = !hasUrl;
   // The ICU video stream QR holds no enrollment token, so the token countdown doesn't apply to it.
@@ -3176,14 +3174,6 @@ function getUserAgencyAbbreviation(user){
   return String(raw || "").trim();
 }
 
-function getAgencyAdminGroupNameForUser(user){
-  const abbr = getUserAgencyAbbreviation(user);
-  if (!abbr) return null;
-  // We do not know the county abbreviation from user attributes,
-  // so accept any county prefix and match on the tail "-<ABBR>-AgencyAdmin".
-  return `-` + String(abbr).trim().toUpperCase() + `-AgencyAdmin`;
-}
-
 // Cache agency admin group ids per abbreviation so we can show a Role column in the results table
 const agencyAdminGroupIdByAbbr = new Map();
 let agencyAdminGroupIdIndexByAbbr = null;
@@ -3380,13 +3370,6 @@ function buildManualGroupIdsForSave() {
     : [];
   const preservedUnknownIds = currentIds.filter((id) => !visibleGroupIds.has(String(id)));
   return Array.from(new Set([...preservedUnknownIds, ...Array.from(pickedGroupIds)]));
-}
-
-function sameGroupIdSet(a, b) {
-  const aa = Array.from(a || []).map(String).sort();
-  const bb = Array.from(b || []).map(String).sort();
-  if (aa.length !== bb.length) return false;
-  return aa.every((id, i) => id === bb[i]);
 }
 
 // Groups save only on Apply Changes (applyGroupsSelection); there is no per-click autosave.
@@ -4091,20 +4074,6 @@ function updateTemplateFilterVisibility(){
   const show = !!agencySuffixForTemplateFilter();
   filterTemplateSelect.style.display = show ? "" : "none";
   if (!show) filterTemplateSelect.value = "";
-}
-
-function getAgencyTokenForTemplateFilter(sfx){
-  const suffix = String(sfx || "").trim().toLowerCase();
-  if (!suffix) return "";
-  const fullName = String(agencyNameBySuffix.get(suffix) || "").trim();
-  if (fullName) return fullName;
-  if (filterAgencySelect) {
-    const opt = Array.from(filterAgencySelect.options || []).find(
-      (o) => String(o.value || "").trim().toLowerCase() === suffix
-    );
-    if (opt) return String(opt.textContent || "").trim();
-  }
-  return suffix.toUpperCase();
 }
 
 function renderTemplateFilterOptions(){

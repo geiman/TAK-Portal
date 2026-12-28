@@ -7,12 +7,12 @@ const accessSvc = require("../services/access.service");
 const usersService = require("../services/users.service");
 const auditSvc = require("../services/auditLog.service");
 const auditDetails = require("../services/auditDetails.service");
-const { toSafeApiError } = require("../services/apiErrorPayload.service");
 const mutualAidStore = require("../services/mutualAid.store");
 const channelPatchStore = require("../services/channelPatch.store");
 const channelPatchAccess = require("../services/channelPatchAccess.service");
 const { isGroupHidden, MUTUAL_AID_GROUP_PREFIX } = require("../services/portalHidden.util");
 const manageScope = require("../services/userManageScope.service");
+const { toErrorPayload } = require("../services/apiErrorPayload.service");
 
 async function annotateGroupsWithScopedPatchPeers(authUser, groupsList) {
   try {
@@ -37,10 +37,6 @@ function stripTakPrefix(name) {
   const n = String(name || "").trim();
   if (n.toLowerCase().startsWith("tak_")) return n.slice(4);
   return n;
-}
-
-function toErrorPayload(err) {
-  return toSafeApiError(err);
 }
 
 /**
@@ -683,6 +679,7 @@ router.patch("/:groupId", async (req, res) => {
 // Impact preview before delete
 router.get("/:groupId/impact", async (req, res) => {
   try {
+    if (await refuseGroupMemberChange(req, res, req.params.groupId)) return;
     const out = await groups.getDeleteImpact(req.params.groupId);
     res.json(out);
   } catch (err) {
@@ -1238,7 +1235,13 @@ router.get("/:groupId/members", async (req, res) => {
 
     let mutual = [];
     try {
-      const items = mutualAid.list() || [];
+      // Scope to deployments this user may view, and never return the
+      // enrollment login (password/username) in a members response.
+      const items = (mutualAid.listForUser(authUser) || []).map((it) => {
+        const { password: _pw, username: _un, enrollmentQr: _qr, ...safe } =
+          it || {};
+        return safe;
+      });
       const groupName = String(group?.name || "").trim();
       mutual = items.filter((it) => {
         const idMatch = String(it.groupId || "") === String(groupId);

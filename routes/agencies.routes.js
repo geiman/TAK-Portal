@@ -4,7 +4,6 @@ const store = require("../services/agencies.service");
 const agencyTypesSvc = require("../services/agencyTypes.service");
 const regionsSvc = require("../services/regions.service");
 const accessSvc = require("../services/access.service");
-const usersService = require("../services/users.service");
 const groupsService = require("../services/groups.service");
 const directoryRepo = require("../services/directoryRepo.service");
 const auditSvc = require("../services/auditLog.service");
@@ -21,7 +20,25 @@ const autoCreateGroupsSvc = require("../services/autoCreateGroups.service");
 const autoCreateDataSyncSvc = require("../services/autoCreateDataSync.service");
 const agencyAdminGroupSvc = require("../services/agencyAdminGroup.service");
 const agencyColorPropagateSvc = require("../services/agencyColorPropagate.service");
+const { normalizeCountyName, parseCsvLine } = require("../services/common.util");
 const upload = multer({ storage: multer.memoryStorage() });
+
+// Whether the user may give an agency this suffix. All-agencies admins cover
+// future agencies too, but their suffix list only holds the ones that exist.
+function canUseAgencySuffix(authUser, suffix) {
+  return accessSvc.isSuffixAllowed(authUser, suffix) || accessSvc.userManagesAllAgencies(authUser);
+}
+
+// Every /:index route acts on one agency: the signed-in user must manage it.
+// Out-of-range indexes fall through so each handler keeps its own 404.
+router.param("index", (req, res, next, value) => {
+  const idx = Number(value);
+  const agency = Number.isInteger(idx) ? store.load()[idx] : null;
+  if (agency && !accessSvc.isSuffixAllowed(req.authentikUser, agency.suffix)) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  return next();
+});
 
 function getAgencyAdminGroupName(agency) {
   return agencyAdminGroupSvc.getAgencyAdminGroupName(agency);
@@ -142,27 +159,6 @@ function validateAgency(a) {
   return null;
 }
 
-function toTitleCaseWords(str) {
-  return String(str || "")
-    .toLowerCase()
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(" ");
-}
-
-function normalizeCountyName(raw) {
-  let v = String(raw || "").trim().replace(/\s+/g, " ");
-  if (!v) return "";
-  const lower = v.toLowerCase();
-  if (lower.endsWith(" county")) {
-    const base = v.slice(0, lower.lastIndexOf(" county"));
-    return toTitleCaseWords(base);
-  }
-  return toTitleCaseWords(v);
-}
-
 const ALLOWED_STATES = new Set([
   "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DC", "DE", "FL", "GA", "HI", "ID",
   "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS",
@@ -212,42 +208,6 @@ function csvEscapeCell(value) {
 }
 
 const MAX_IMPORT_CSV_LINES = 20000;
-
-/** Minimal CSV line parser (supports quotes / escaped quotes). */
-function parseCsvLine(line) {
-  const raw = String(line ?? "").slice(0, 20000);
-  const out = [];
-  let cur = "";
-  let inQuotes = false;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (raw[i + 1] === '"') {
-          cur += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cur += ch;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inQuotes = true;
-      continue;
-    }
-    if (ch === ",") {
-      out.push(cur);
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  out.push(cur);
-  return out;
-}
 
 function buildAgenciesExportCsv(agencies) {
   const header = [
@@ -757,6 +717,9 @@ async function createAgencyFromPayload(body, opts = {}) {
 
 router.post("/", async (req, res) => {
   try {
+    if (!canUseAgencySuffix(req.authentikUser, normalizeAgency(req.body || {}).suffix)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
     const result = await createAgencyFromPayload(req.body || {}, {
       actor: req.authentikUser || null,
       request: {
@@ -992,7 +955,7 @@ router.post("/import-csv", upload.single("file"), async (req, res) => {
         continue;
       }
 
-      if (!accessSvc.isSuffixAllowed(req.authentikUser, candidate.suffix)) {
+      if (!canUseAgencySuffix(req.authentikUser, candidate.suffix)) {
         failed.push({
           line,
           suffix: candidate.suffix,
@@ -1543,6 +1506,9 @@ router.put("/:index", async (req, res) => {
 
   const existing = agencies[idx];
   const a = normalizeAgency(req.body || {});
+  if (!canUseAgencySuffix(req.authentikUser, a.suffix)) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
   // normalizeAgency builds a fresh object; the permanent id never comes from the body.
   if (existing.id) a.id = existing.id;
   // Preserve allowedAdminGroupIds if not sent in body (main edit form does not send them)
@@ -1999,7 +1965,7 @@ router.delete("/:index", async (req, res) => {
 });
 
 
-// Save approved email domains only (same JSON field lookupDomain; comma-separated). Does not change lookupEnabled.
+// Save approved email domains only (same JSON field lookupDomain; comma-separated). Turns lookupEnabled off when the list is emptied.
 router.post("/:index/lookup/domain", (req, res) => {
   const idx = Number(req.params.index);
   if (!Number.isInteger(idx)) {
@@ -2022,6 +1988,7 @@ router.post("/:index/lookup/domain", (req, res) => {
   const beforeDomain = String(agency.lookupDomain || "");
   agencies[idx].lookupDomain = normalized;
   const autoApproveCleared = store.syncAutoApproveForMissingDomains(agencies[idx]);
+  if (!normalized && agencies[idx].lookupEnabled === true) agencies[idx].lookupEnabled = false;
 
   store.save(agencies);
 

@@ -1,7 +1,5 @@
 const pgCache = require("./pgCache");
 
-const FILE = null;
-
 function load() {
   return Array.isArray(pgCache.caches.templates) ? pgCache.caches.templates : [];
 }
@@ -13,7 +11,7 @@ function save(data) {
 // Like save(), but resolves only once the database has the new list and
 // rejects if it couldn't be written (save() only logs that).
 function saveDurable(data) {
-  return pgCache.replaceTemplates(Array.isArray(data) ? data : []);
+  return pgCache.replaceTemplatesDurable(Array.isArray(data) ? data : []);
 }
 
 function getDefaultTemplateForAgency(agencySuffix) {
@@ -42,4 +40,4 @@ function countVisibleToUser({ isGlobalAdmin, allowedAgencySuffixes } = {}) {
   ).length;
 }
 
-module.exports = { load, save, saveDurable, FILE, getDefaultTemplateForAgency, countVisibleToUser };
+module.exports = { load, save, saveDurable, getDefaultTemplateForAgency, countVisibleToUser };

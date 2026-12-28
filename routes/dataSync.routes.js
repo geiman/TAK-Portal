@@ -12,6 +12,7 @@ const dataSyncAccess = require("../services/dataSyncAccess.service");
 const dataPackagesSvc = require("../services/dataPackages.service");
 const channelPatchDataSync = require("../services/channelPatchDataSync.service");
 const auditSvc = require("../services/auditLog.service");
+const { takErrMessage } = require("../services/common.util");
 
 const router = express.Router();
 
@@ -88,17 +89,6 @@ async function resolveArchivedFileLabel(hash, hint) {
   }
 }
 
-async function missionExists(missionName) {
-  try {
-    await dataSyncSvc.getMission(missionName);
-    return true;
-  } catch (err) {
-    const status = err?.response?.status;
-    if (status === 404) return false;
-    return false;
-  }
-}
-
 /** Fail-closed existence probe for write gates (non-404 errors propagate). */
 async function missionExistsStrict(missionName) {
   try {
@@ -123,16 +113,6 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 200 * 1024 * 1024 },
 });
-
-function takErrMessage(err) {
-  const d = err?.response?.data;
-  if (d == null) return err?.message || "TAK request failed";
-  if (typeof d === "string") return d.slice(0, 2000);
-  if (typeof d === "object") {
-    return d.error || d.message || d.detail || JSON.stringify(d).slice(0, 1500);
-  }
-  return String(d);
-}
 
 /**
  * TAK rejects fat mission objects from GET when used as PUT/POST bodies (e.g. ownerRole, token, guid).
@@ -446,13 +426,26 @@ router.get("/missions/:missionName", async (req, res) => {
   }
 });
 
+// Create form preview: the name a new mission will be saved as (#277).
+router.post("/mission-name-preview", (req, res) => {
+  const groups = missionGroupsFromBody(req.body);
+  const out = dataSyncAccess.buildMissionCreateName(req.body?.name, groups);
+  return res.json(out);
+});
+
 router.put("/missions/:missionName", async (req, res) => {
   try {
     const prepared = await prepareMissionWrite(req, res);
     if (!prepared.ok) return;
     const body = prepared.body;
-    const missionName = req.params.missionName;
     const intent = auditIntentFromRequest(req);
+    let missionName = req.params.missionName;
+    // New missions get the agency short name in front (#277); the 409 below checks the final name.
+    if (intent === "create") {
+      missionName = dataSyncAccess.buildMissionCreateName(missionName, body.groups).name;
+      body.name = missionName;
+      res.set("X-Portal-Mission-Name", encodeURIComponent(missionName));
+    }
     const existedBefore = await missionExistsStrict(missionName);
     // Create must not overwrite an existing mission (TAK names are case-insensitive).
     // Without this gate, PUT + allowGroupChange reassigns the existing mission's groups.
@@ -618,7 +611,7 @@ router.put("/missions/:missionName/contents", async (req, res) => {
 router.get("/sync/search", async (req, res) => {
   try {
     const data = await dataSyncSvc.getSyncSearch(req.query);
-    return res.json(data);
+    return res.json(await dataSyncAccess.filterSyncSearchPayloadForUser(req.authentikUser || null, data));
   } catch (err) {
     return handleRouteError(res, err);
   }
@@ -627,9 +620,18 @@ router.get("/sync/search", async (req, res) => {
 router.get("/sync/content", async (req, res) => {
   try {
     dataSyncSvc.assertTakAvailable();
+    await dataSyncAccess.assertSyncContentAllowed(
+      req.authentikUser || null,
+      req.query && req.query.hash,
+      req.query && req.query.mission
+    );
+    const hash = String((req.query && req.query.hash) || "").trim();
+    if (!/^[A-Za-z0-9._-]{1,200}$/.test(hash)) {
+      return res.status(400).json({ error: "Invalid content hash." });
+    }
     const client = buildTakAxios({ timeout: 120000 });
     const r = await client.get("/sync/content", {
-      params: req.query,
+      params: { hash },
       responseType: "stream",
       validateStatus: () => true,
     });
@@ -788,6 +790,7 @@ router.delete("/file-sync/packages/:hash", async (req, res) => {
 router.post("/sync/upload", upload.any(), async (req, res) => {
   try {
     dataSyncSvc.assertTakAvailable();
+    await dataSyncAccess.assertSyncUploadAllowed(req.authentikUser || null, req.body);
     const form = new FormData();
     const files = Array.isArray(req.files) ? req.files : [];
     if (!files.length) {

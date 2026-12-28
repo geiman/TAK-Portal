@@ -1,6 +1,7 @@
 const randomIdSvc = require("../services/randomId");
 const express = require("express");
 const crypto = require("crypto");
+const { toErrorPayload } = require("../services/apiErrorPayload.service");
 const router = express.Router();
 const multer = require("multer");
 const upload = multer({ storage: multer.memoryStorage() });
@@ -9,13 +10,11 @@ const groupsSvc = require("../services/groups.service");
 const accessSvc = require("../services/access.service");
 const authzRoles = require("../services/authzRoles.service");
 const agenciesSvc = require("../services/agencies.service");
-const userRequestsSvc = require("../services/userRequests.service");
 const qrSvc = require("../services/qr.service");
 const tokensSvc = require("../services/authentikTokens.service");
 const enrollmentPkg = require("../services/enrollmentPackage.service");
 const { getString, getBool } = require("../services/env");
 const auditSvc = require("../services/auditLog.service");
-const { toSafeApiError } = require("../services/apiErrorPayload.service");
 const mutualAidStore = require("../services/mutualAid.store");
 const userLoginStatus = require("../services/userLoginStatus.service");
 const manageScope = require("../services/userManageScope.service");
@@ -142,11 +141,6 @@ const importJobs = new Map();
 function newJobId() {
   // Simple unique ID: time + random
   return randomIdSvc.timeId();
-}
-
-// Small helper to keep error responses consistent and safe (no raw HTML from Authentik)
-function toErrorPayload(err) {
-  return toSafeApiError(err);
 }
 
 /**
@@ -1856,8 +1850,9 @@ router.post("/enroll-qr", async (req, res) => {
     }
 
     // Enforce agency-scoped admins can only generate for their allowed agencies
-    if (!access.isGlobalAdmin && !accessSvc.isUserInAllowedAgencies(authUser, targetUser)) {
-      return res.status(403).json({ ok: false, error: "You do not have access to that user." });
+    const scope = await manageScope.checkCanManageUser(authUser, userId);
+    if (!scope.ok) {
+      return res.status(scope.status).json({ ok: false, error: scope.error });
     }
 
     const takUrl = qrSvc.getTakUrl();
@@ -1918,6 +1913,9 @@ router.post("/enroll-qr", async (req, res) => {
           enrollUrl: stream.url,
           qrCode: await qrSvc.generateDisplayQrDataUrl(stream.url),
           noExpiry: true,
+          // Scan-only: no Open In App for the stream (Justin, Dec 18).
+          canOpen: false,
+          hideOpen: true,
         });
       }
     } catch (err) {
@@ -1980,8 +1978,9 @@ router.post("/preference-qr", async (req, res) => {
       return res.status(404).json({ ok: false, error: "User not found" });
     }
 
-    if (!access.isGlobalAdmin && !accessSvc.isUserInAllowedAgencies(authUser, targetUser)) {
-      return res.status(403).json({ ok: false, error: "You do not have access to that user." });
+    const scope = await manageScope.checkCanManageUser(authUser, userId);
+    if (!scope.ok) {
+      return res.status(scope.status).json({ ok: false, error: scope.error });
     }
 
     const prefQr = await users.buildPreferenceQrForUser(targetUser);
@@ -2037,8 +2036,9 @@ router.post("/email-links", async (req, res) => {
     if (!targetUser || targetUser.pk == null) {
       return res.status(404).json({ ok: false, error: "User not found" });
     }
-    if (!access.isGlobalAdmin && !accessSvc.isUserInAllowedAgencies(authUser, targetUser)) {
-      return res.status(403).json({ ok: false, error: "You do not have access to that user." });
+    const scope = await manageScope.checkCanManageUser(authUser, userId);
+    if (!scope.ok) {
+      return res.status(scope.status).json({ ok: false, error: scope.error });
     }
 
     const sent = await require("../services/deviceLinksEmail.service").sendDeviceLinksEmail({
@@ -2114,8 +2114,9 @@ router.post("/data-package", async (req, res) => {
       return res.status(404).json({ ok: false, error: "User not found" });
     }
 
-    if (!access.isGlobalAdmin && !accessSvc.isUserInAllowedAgencies(authUser, targetUser)) {
-      return res.status(403).json({ ok: false, error: "You do not have access to that user." });
+    const scope = await manageScope.checkCanManageUser(authUser, userId);
+    if (!scope.ok) {
+      return res.status(scope.status).json({ ok: false, error: scope.error });
     }
 
     const prefs = users.getPreferenceDataForUser(targetUser);

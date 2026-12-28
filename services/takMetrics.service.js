@@ -155,65 +155,44 @@ function buildTakAxios() {
 }
 
 let _metricsAxios = null;
+let _metricsAxiosKey = "";
+
+function fileStamp(p) {
+  if (!p) return "";
+  try {
+    const st = fs.statSync(p);
+    return `${p}@${st.mtimeMs}:${st.size}`;
+  } catch {
+    return `${p}@missing`;
+  }
+}
+
+// Key over everything buildTakAxios() reads, so a new CA, rotated cert or changed passphrase rebuilds the client.
+function metricsAxiosKey() {
+  // Compared in memory only, never stored or logged, so no hash (CodeQL flags hashing passwords).
+  const pass = [getString("TAK_API_P12_PASSPHRASE", ""), getString("TAK_API_KEY_PASSPHRASE", "")].join("\u0000");
+  return [
+    getString("TAK_URL", ""),
+    fileStamp(resolvePathMaybe(getString("TAK_API_P12_PATH", ""))),
+    fileStamp(resolvePathMaybe(getString("TAK_API_CERT_PATH", ""))),
+    fileStamp(resolvePathMaybe(getString("TAK_API_KEY_PATH", ""))),
+    fileStamp(resolvePathMaybe(getString("TAK_CA_PATH", ""))),
+    pass,
+  ].join("|");
+}
 
 function getMetricsAxios() {
-  if (!_metricsAxios) _metricsAxios = buildTakAxios();
+  const key = metricsAxiosKey();
+  if (!_metricsAxios || key !== _metricsAxiosKey) {
+    _metricsAxios = buildTakAxios();
+    _metricsAxiosKey = key;
+  }
   return _metricsAxios;
 }
 
-/**
- * Shared HTTPS agent for outbound requests to TAK (mTLS: same P12/cert as Marti API).
- * Used by locate relay and anywhere else that needs GET/POST to TAK URLs without the Marti baseURL.
- *
- * @param {{ allowInsecureServerCert?: boolean }} [opts] - If true, sets rejectUnauthorized: false (lab); still sends client cert.
- */
-function buildTakMtlsHttpsAgent(opts = {}) {
-  const allowInsecureServer =
-    opts.allowInsecureServerCert === true || getBool("TAK_LOCATE_RELAY_TLS_INSECURE", false);
-
-  const p12Path = resolvePathMaybe(getString("TAK_API_P12_PATH", ""));
-  const p12Pass = String(getString("TAK_API_P12_PASSPHRASE", ""));
-
-  const certPath = resolvePathMaybe(getString("TAK_API_CERT_PATH", ""));
-  const keyPath = resolvePathMaybe(getString("TAK_API_KEY_PATH", ""));
-  const keyPass = getString("TAK_API_KEY_PASSPHRASE", "")
-    ? String(getString("TAK_API_KEY_PASSPHRASE", ""))
-    : undefined;
-
-  const caPath = resolvePathMaybe(getString("TAK_CA_PATH", ""));
-
-  if (!p12Path && (!certPath || !keyPath)) {
-    throw new Error(
-      "TAK API client certificate is required (TAK_API_P12_PATH or TAK_API_CERT_PATH + TAK_API_KEY_PATH). " +
-        "The locate relay uses the same mTLS credentials as other TAK API calls."
-    );
-  }
-
-  const ca =
-    caPath && fs.existsSync(caPath) ? fs.readFileSync(caPath) : undefined;
-
-  const agentOptions = {
-    ca,
-    rejectUnauthorized: !allowInsecureServer,
-    checkServerIdentity: () => undefined,
-  };
-
-  if (p12Path) {
-    const { getPemFromP12 } = require("./p12Pem");
-    const certs = getPemFromP12(p12Path, p12Pass);
-
-    if (!certs?.pemCertificate) throw new Error("TAK locate relay: Unable to extract certificate(s) from P12");
-    if (!certs?.pemKey) throw new Error("TAK locate relay: Unable to extract private key from P12");
-
-    agentOptions.cert = normalizePemCertificateChain(certs.pemCertificate);
-    agentOptions.key = normalizePemKey(certs.pemKey);
-  } else {
-    agentOptions.cert = fs.readFileSync(certPath);
-    agentOptions.key = fs.readFileSync(keyPath);
-    if (keyPass) agentOptions.passphrase = keyPass;
-  }
-
-  return new https.Agent(agentOptions);
+function clearMetricsAxiosCache() {
+  _metricsAxios = null;
+  _metricsAxiosKey = "";
 }
 
 function pickNumber(obj, keys) {
@@ -359,12 +338,13 @@ function takeWindowSamples() {
   return recent.slice(Math.max(0, recent.length - WINDOW_SAMPLES));
 }
 
-function startSamplerIfNeeded({ client, actuatorBase }) {
+function startSamplerIfNeeded({ actuatorBase }) {
   if (_samplerStarted) return;
   _samplerStarted = true;
 
   const tick = async () => {
     try {
+      const client = getMetricsAxios();
       const [disk, net, uptimeSeconds] = await Promise.all([
         getDiskFromCustomEndpoint(client, actuatorBase).catch(() => null),
         getNetworkFromCustomEndpoint(client, actuatorBase).catch(() => null),
@@ -405,7 +385,7 @@ async function buildTakMetricsSnapshot() {
   const client = getMetricsAxios();
 
   // Start background sampler (collects samples even if snapshot isn't called often)
-  startSamplerIfNeeded({ client, actuatorBase });
+  startSamplerIfNeeded({ actuatorBase });
 
   // If we have no fresh sample, do a one-off immediate fetch to avoid returning nulls
   if (!isFreshEnough()) {
@@ -914,13 +894,14 @@ function slimSubscriptionsForClientList(list) {
 }
 
 module.exports = {
+  getMetricsAxios,
+  clearMetricsAxiosCache,
   getTakMetricsSnapshot,
   getSubscriptionsAll,
   getSubscriptionsAllFull,
   slimSubscriptionsForClientList,
   normalizeConnectedClientRow,
   parseTakvFields,
-  buildTakMtlsHttpsAgent,
   isFederationTokenUsername,
   isNoderedUsername,
   isIntegrationSubscriptionUsername,

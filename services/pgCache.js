@@ -238,8 +238,21 @@ async function hydrate() {
 function persistCatch(label, fn) {
   if (!db.isConfigured()) return Promise.resolve();
   const p = Promise.resolve().then(fn);
-  p.catch((e) => console.error(`[pg-cache] ${label} persist failed:`, e?.message || e));
-  return p;
+  // Callers fire and forget. The returned promise never rejects, or a dropped
+  // connection during a save would be an unhandled rejection and exit Node.
+  return p.catch((e) => console.error(`[pg-cache] ${label} persist failed:`, e?.message || e));
+}
+
+// For saves that must know the write failed (saveDurable): logs, then rejects.
+// The caller must handle the rejection.
+async function persistOrThrow(label, fn) {
+  if (!db.isConfigured()) return;
+  try {
+    await fn();
+  } catch (e) {
+    console.error(`[pg-cache] ${label} persist failed:`, e?.message || e);
+    throw e;
+  }
 }
 
 async function persistAgenciesSql(list) {
@@ -288,15 +301,20 @@ async function persistAgenciesSql(list) {
 // caller saved, so a resolved promise means that list reached the database.
 let agenciesPersistChain = Promise.resolve();
 
-async function replaceAgencies(list) {
+async function replaceAgenciesDurable(list) {
   ensureAgencyIds(list);
   caches.agencies = clone(list || []);
   const snapshot = clone(caches.agencies);
-  return persistCatch("agencies", () => {
+  return persistOrThrow("agencies", () => {
     const run = agenciesPersistChain.then(() => persistAgenciesSql(snapshot));
     agenciesPersistChain = run.catch(() => {});
     return run;
   });
+}
+
+// Fire and forget: a failure is logged, never rejected (see persistCatch).
+function replaceAgencies(list) {
+  return replaceAgenciesDurable(list).catch(() => {});
 }
 
 async function persistTemplatesSql(list) {
@@ -330,11 +348,15 @@ async function persistTemplatesSql(list) {
 // order saves started in. Each caller's promise rejects if its write failed.
 let templatesPersistChain = Promise.resolve();
 
-async function replaceTemplates(list) {
+async function replaceTemplatesDurable(list) {
   caches.templates = clone(list || []);
   const run = templatesPersistChain.then(() => persistTemplatesSql(caches.templates));
   templatesPersistChain = run.catch(() => {});
-  return persistCatch("templates", () => run);
+  return persistOrThrow("templates", () => run);
+}
+
+function replaceTemplates(list) {
+  return replaceTemplatesDurable(list).catch(() => {});
 }
 
 async function persistRegionsSql(list) {
@@ -664,22 +686,6 @@ async function replaceGeofences(fences) {
   return persistCatch("geofences", () => persistGeofencesSql(caches.geofences.fences));
 }
 
-async function persistGeofenceMembershipsSql(membership) {
-  await db.withTransaction(async (c) => {
-    await c.query("DELETE FROM geofence_memberships");
-    for (const [fenceId, users] of Object.entries(membership || {})) {
-      if (!users || typeof users !== "object") continue;
-      for (const [uid, st] of Object.entries(users)) {
-        await c.query(
-          `INSERT INTO geofence_memberships (fence_id, client_uid, inside, last_enter_at, last_seen_at, last_exit_at)
-           VALUES ($1,$2,$3,$4,$5,$6)`,
-          [fenceId, uid, !!st.inside, st.lastEnterAt || null, st.lastSeenAt || null, st.lastExitAt || null]
-        );
-      }
-    }
-  });
-}
-
 async function upsertGeofenceMemberships(dirtyEntries) {
   if (!dirtyEntries || !dirtyEntries.length || !db.isConfigured()) return;
   await db.withTransaction(async (c) => {
@@ -738,30 +744,6 @@ async function replaceMouAgreement(data) {
       [JSON.stringify(caches.mouAgreement)]
     )
   );
-}
-
-async function persistMouAcksSql(data) {
-  const items = Array.isArray(data?.items) ? data.items : [];
-  await db.withTransaction(async (c) => {
-    await c.query("DELETE FROM mou_acks");
-    for (const item of items) {
-      await c.query(
-        `INSERT INTO mou_acks (user_key, version_id, at, payload) VALUES ($1,$2,$3,$4::jsonb)
-         ON CONFLICT (user_key, version_id) DO UPDATE SET at = EXCLUDED.at, payload = EXCLUDED.payload`,
-        [
-          String(item.user_key || item.userKey || item.username || ""),
-          String(item.version_id || item.versionId || item.version || ""),
-          item.at || null,
-          JSON.stringify(item),
-        ]
-      );
-    }
-  });
-}
-
-async function replaceMouAcks(data) {
-  caches.mouAcks = clone(data || { schemaVersion: 1, items: [] });
-  return persistCatch("mou-acks", () => persistMouAcksSql(caches.mouAcks));
 }
 
 async function persistMouViewsSql(data) {
@@ -845,7 +827,9 @@ module.exports = {
   hydrate,
   persistCatch,
   replaceAgencies,
+  replaceAgenciesDurable,
   replaceTemplates,
+  replaceTemplatesDurable,
   replaceRegions,
   replaceLocks,
   replaceUserRequests,
@@ -858,11 +842,9 @@ module.exports = {
   writeChannelPatchRows,
   replaceLocators,
   replaceGeofences,
-  persistGeofenceMembershipsSql,
   upsertGeofenceMemberships,
   replaceMouIndex,
   replaceMouAgreement,
-  replaceMouAcks,
   replaceMouViews,
   replaceMouReminders,
   replaceMouArchived,

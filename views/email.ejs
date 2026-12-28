@@ -257,6 +257,9 @@
 </style>
 
 <script>
+function escHtml(s) {
+  return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
   (function () {
     const IS_GLOBAL_ADMIN = <%= isGlobalAdmin ? 'true' : 'false' %>;
     const IS_AGENCY_ADMIN = <%= isAgencyAdmin ? 'true' : 'false' %>;
@@ -269,13 +272,6 @@
     const SINGLE_AGENCY_EMAIL =
       IS_AGENCY_ADMIN && !IS_GLOBAL_ADMIN && !IS_MULTI_AGENCY_ADMIN;
     const USE_AGENCY_PICKER = IS_GLOBAL_ADMIN || IS_MULTI_AGENCY_ADMIN;
-
-    function emailEsc(s) {
-      return String(s || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/"/g, "&quot;");
-    }
 
     const emailAgencyPane = document.getElementById("emailAgencyPane");
     const emailGroupsPane = document.getElementById("emailGroupsPane");
@@ -420,8 +416,8 @@
             const label = `${x.name} (${x.suffix})`;
             return `
               <label class="filter-option">
-                <input type="checkbox" class="agencyChk" value="${x.suffix}"${checked} />
-                <span>${label}</span>
+                <input type="checkbox" class="agencyChk" value="${escHtml(x.suffix)}"${checked} />
+                <span>${escHtml(label)}</span>
               </label>
             `;
           })
@@ -449,8 +445,8 @@
             const displayName = rawName.replace(/^tak[_-]/i, "");
             return `
               <label class="filter-option">
-                <input type="checkbox" class="srcGroupChk" value="${id}"${checked} />
-                <span>${displayName}</span>
+                <input type="checkbox" class="srcGroupChk" value="${escHtml(id)}"${checked} />
+                <span>${escHtml(displayName)}</span>
               </label>
             `;
           })

@@ -35,7 +35,7 @@ async function run() {
   await db.query("INSERT INTO agencies (suffix, name) VALUES ('old', 'Old Agency'), ('two', 'Second')");
   const realError = console.error;
   console.error = () => {};
-  await assert.rejects(pgCache.replaceAgencies([{ suffix: "old", name: "Old Agency" }, { suffix: "new" }]), /column "id"/);
+  await assert.rejects(pgCache.replaceAgenciesDurable([{ suffix: "old", name: "Old Agency" }, { suffix: "new" }]), /column "id"/);
   console.error = realError;
   assert.strictEqual((await db.query("SELECT 1 FROM agencies")).rows.length, 2, "a failed save keeps the stored agencies");
 

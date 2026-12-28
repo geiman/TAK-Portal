@@ -31,7 +31,10 @@ function clearExpirationTimer(id) {
   expirationTimers.delete(key);
 }
 
+const EXPIRE_RETRY_MS = 60_000;
+
 async function handleExpirationFire(id) {
+  let retry = false;
   try {
     const item = getById(id);
     if (!item) return;
@@ -50,9 +53,16 @@ async function handleExpirationFire(id) {
     // Treat as if the delete button was clicked.
     await remove({ id: item.id });
   } catch (e) {
-    console.error("[MUTUAL AID] expiration delete failed:", e?.message || e);
+    console.error("[MUTUAL AID] expiration delete failed, retrying:", e?.message || e);
+    retry = true;
   } finally {
     clearExpirationTimer(id);
+  }
+  if (retry) {
+    // The item is still stored and expired; keep trying until the delete works.
+    const t = setTimeout(() => void handleExpirationFire(id), EXPIRE_RETRY_MS);
+    if (typeof t.unref === "function") t.unref();
+    expirationTimers.set(String(id), t);
   }
 }
 
@@ -254,28 +264,6 @@ function getTakHost() {
     );
   }
 }
-
-function getTakPortalPublicUrl() {
-  try {
-    const settings = settingsSvc.getSettings ? settingsSvc.getSettings() || {} : {};
-
-    if (
-      settings.TAK_PORTAL_PUBLIC_URL &&
-      typeof settings.TAK_PORTAL_PUBLIC_URL === "string" &&
-      settings.TAK_PORTAL_PUBLIC_URL.trim()
-    ) {
-      return settings.TAK_PORTAL_PUBLIC_URL.trim();
-    }
-
-    const env = getString("TAK_PORTAL_PUBLIC_URL", "").trim();
-    if (env) return env;
-
-    return "";
-  } catch {
-    return "";
-  }
-}
-
 
 function enrollUrlForCreds(username, token) {
   const host = getTakHost();
@@ -557,12 +545,6 @@ function findGroupAnchorItem(items, groupId) {
     String(a?.createdAt || "").localeCompare(String(b?.createdAt || ""))
   );
   return primaries[0];
-}
-
-function itemsSharingGroupId(items, groupId) {
-  const gid = String(groupId || "").trim();
-  if (!gid) return [];
-  return (Array.isArray(items) ? items : []).filter((x) => String(x?.groupId || "") === gid);
 }
 
 async function patchMutualAidDirectoryUser(userId, { name, attributes } = {}) {
@@ -998,6 +980,14 @@ function saveAll(items) {
   store.save(items);
 }
 
+// update/remove/promote make slow identity-provider calls before saving. Save
+// against a fresh load so deployments created or edited meanwhile aren't lost.
+function saveChangedItems(changed) {
+  const byId = new Map(changed.map((x) => [String(x.id), x]));
+  const fresh = store.load().map((x) => byId.get(String(x.id)) || x);
+  saveAll(fresh);
+}
+
 async function sendMutualAidCreatedEmail({
   type,
   title,
@@ -1039,7 +1029,7 @@ async function sendMutualAidCreatedEmail({
     password: String(password || ""),
     enrollUrl: url,
     qrDataUrl: qr,
-    takPortalPublicUrl: getTakPortalPublicUrl(),
+    takPortalPublicUrl: usersSvc.getTakPortalPublicUrl(),
   });
   const text = htmlToText(html);
 
@@ -1488,7 +1478,7 @@ async function createLinkedUsers({
 }
 
 async function update({ id, type, title, expireEnabled, expireAt, logoFile, removeLogo }) {
-  const items = store.load();
+  const items = store.load().slice();
   const idx = items.findIndex((x) => String(x.id) === String(id));
   if (idx < 0) throw new Error("Mutual aid item not found");
 
@@ -1550,6 +1540,7 @@ async function update({ id, type, title, expireEnabled, expireAt, logoFile, remo
     updatedAt: nowIso(),
   };
   items[idx] = updated;
+  const before = items.slice();
 
   if (!isSub) {
     const prevBase = baseMutualAidType(current.type);
@@ -1559,7 +1550,7 @@ async function update({ id, type, title, expireEnabled, expireAt, logoFile, remo
     }
   }
 
-  saveAll(items);
+  saveChangedItems(items.filter((x, i) => x === updated || x !== before[i]));
 
   // Update expiration schedule
   scheduleExpiration(updated);
@@ -1628,7 +1619,7 @@ async function remove({ id }) {
   }
 
   const removeIds = new Set(cascade.map((x) => String(x.id)));
-  const next = items.filter((x) => !removeIds.has(String(x.id)));
+  const next = store.load().filter((x) => !removeIds.has(String(x.id)));
   saveAll(next);
 
   return {
@@ -1718,6 +1709,7 @@ async function promoteActiveStandbys(counts) {
 
   const targetIds = new Set(targets.map((item) => String(item.id)));
   const items = store.load().map((item) => ({ ...item }));
+  const original = items.slice();
   const promoted = [];
 
   for (let i = 0; i < items.length; i++) {
@@ -1731,7 +1723,7 @@ async function promoteActiveStandbys(counts) {
   }
 
   if (promoted.length) {
-    saveAll(items);
+    saveChangedItems(items.filter((x, i) => x !== original[i]));
     console.log(
       `[MUTUAL AID] promoted ${promoted.length} standby deployment(s) to incident`
     );
@@ -1813,6 +1805,8 @@ function startCertStatusScheduler() {
 }
 
 module.exports = {
+  _handleExpirationFire: handleExpirationFire,
+  _expirationTimers: expirationTimers,
   initExpirationScheduler,
   startCertStatusScheduler,
   list,

@@ -517,23 +517,6 @@ body.stack-health-locked {
         background var(--dur-fast) ease-out;
 }
 
-.update-available-help {
-    margin-top: 6px;
-    font-size: 11px;
-    opacity: 0.7;
-    text-align: left;
-    word-break: break-word;
-}
-
-.update-available-help pre {
-    margin: 4px 0 0;
-    padding: 4px 6px;
-    font-size: 10px;
-    background: rgba(0,0,0,0.45);
-    border-radius: 4px;
-    overflow-x: auto;
-}
-
 
 .update-available-pill:hover {
     background: color-mix(in srgb, var(--btn) 88%, #000 12%);
@@ -544,59 +527,6 @@ body.stack-health-locked {
 }
 
 /* Update modal (uses base .modalOverlay/.modal styles) */
-.updateOverlay {
-    /* Ensure the update modal always stays above any in-page popovers/tooltips */
-    z-index: 20000;
-    isolation: isolate;
-    position: fixed;
-    inset: 0;
-    background: transparent; /* backdrop handled by .updateOverlayBackdrop */
-}
-
-.updateOverlayBackdrop {
-    position: absolute;
-    inset: 0;
-    background: var(--overlay);
-    z-index: 0;
-}
-
-.updateModal {
-    position: relative;
-    z-index: 1;
-    width: min(720px, 96vw);
-}
-
-.update-meta {
-    margin: 0 0 10px;
-    opacity: 0.85;
-}
-
-.update-inline-help {
-    font-size: 12px;
-    opacity: 0.8;
-}
-
-.update-log-wrap {
-    border-radius: var(--radius);
-    background: var(--input-bg);
-    border: 1px solid var(--line);
-    overflow: hidden;
-}
-
-.update-log {
-    height: 220px;
-    overflow: auto;
-    padding: 10px;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-    font-size: 11px;
-    line-height: 1.4;
-}
-
-.update-log-line {
-    white-space: pre-wrap;
-    word-break: break-word;
-    opacity: 0.95;
-}
 
 
 
@@ -1395,6 +1325,7 @@ body {
     --icon-eye: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
     --icon-pencil: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z'/%3E%3Cpath d='M14.5 5.5l3 3'/%3E%3C/svg%3E");
     --icon-members: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='9' cy='8' r='3.5'/%3E%3Cpath d='M2.5 20a6.5 6.5 0 0 1 13 0'/%3E%3Cpath d='M16 4.6a3.5 3.5 0 0 1 0 6.8'/%3E%3Cpath d='M18 14.2a6.5 6.5 0 0 1 3.5 5.8'/%3E%3C/svg%3E");
+    --icon-clone: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='9' y='9' width='12' height='12' rx='2'/%3E%3Cpath d='M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1'/%3E%3C/svg%3E");
     --icon-chevron-right-muted: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23868e96' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E");
     --icon-chevron-right: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6l6 6-6 6'/%3E%3C/svg%3E");
     --icon-eye-off: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10.6 5.1A10 10 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-2.6 3.4M6.6 6.6C3.7 8.4 2 12 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6'/%3E%3Cpath d='M9.9 9.9a3 3 0 0 0 4.2 4.2'/%3E%3Cpath d='M3 3l18 18'/%3E%3C/svg%3E");
@@ -1464,19 +1395,6 @@ body {
     background: var(--raised);
     border-radius: var(--radius-lg);
     box-shadow: var(--elevate-lg);
-}
-
-#lookupModal .modal {
-    width: min(760px, 96vw);
-    overflow: visible;
-}
-
-#lookupModal .modalBody {
-    overflow: visible;
-}
-
-#lookupModal .settings-field-bool {
-    padding: 2px 0;
 }
 
 .modalHeader {
@@ -1602,43 +1520,6 @@ body {
     width: min(920px, 96vw);
 }
 
-.mouHero {
-    display: flex;
-    justify-content: space-between;
-    gap: 18px;
-    align-items: flex-start;
-    padding: 24px;
-    margin-bottom: 14px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-lg);
-    background: var(--card);
-}
-
-.mouHero__copy h1 {
-    margin: 4px 0 10px 0;
-}
-
-.mouHero__copy p {
-    max-width: 760px;
-    margin: 0;
-}
-
-.mouHero__actions {
-    display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-}
-
-.mouEyebrow {
-    display: inline-block;
-    font-size: 0.75rem;
-    font-weight: 700;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--muted);
-}
-
 .mouSectionHeader {
     display: flex;
     justify-content: space-between;
@@ -1681,98 +1562,6 @@ body {
     border-color: rgba(148, 163, 184, 0.22);
 }
 
-.mouBadge--accent {
-    background: rgba(234, 179, 8, 0.18);
-    border-color: rgba(234, 179, 8, 0.28);
-}
-
-.mouCardGrid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-    gap: 14px;
-}
-
-.mouSummaryCard {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    border-radius: var(--radius-lg);
-}
-
-.mouSummaryCard h3 {
-    margin: 10px 0 6px 0;
-}
-
-.mouSummaryCard__top {
-    display: flex;
-    justify-content: space-between;
-    gap: 16px;
-    align-items: flex-start;
-}
-
-.mouMetaPill {
-    min-width: 84px;
-    padding: 10px 12px;
-    border-radius: var(--radius-lg);
-    border: 1px solid var(--line);
-    background: color-mix(in srgb, var(--panel) 88%, var(--text) 12%);
-    text-align: center;
-}
-
-.mouMetaPill strong,
-.mouMetaPill span {
-    display: block;
-}
-
-.mouMetaPill span {
-    font-size: 0.8rem;
-    color: var(--muted);
-}
-
-.mouAgencyList {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-}
-
-.mouAgencyList__row {
-    display: flex;
-    justify-content: space-between;
-    gap: 14px;
-    align-items: center;
-    padding: 12px 14px;
-    border-radius: var(--radius-lg);
-    border: 1px solid var(--line);
-    background: color-mix(in srgb, var(--panel) 93%, var(--text) 7%);
-}
-
-.mouStatus {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    white-space: nowrap;
-    min-width: 94px;
-    padding: 6px 10px;
-    border-radius: var(--radius-sm);
-    font-size: 0.78rem;
-    font-weight: 700;
-}
-
-.mouStatus--ok {
-    background: rgba(34, 197, 94, 0.16);
-    color: #16a34a;
-}
-
-.mouStatus--pending {
-    background: rgba(234, 179, 8, 0.16);
-    color: #b45309;
-}
-
-.mouStatus--soft {
-    background: rgba(148, 163, 184, 0.16);
-    color: var(--muted);
-}
-
 .mouActionRow {
     display: flex;
     flex-wrap: wrap;
@@ -1789,12 +1578,6 @@ body {
 
 .table .mouActionRow {
     align-items: center;
-}
-
-.mouTargetList {
-    padding: 12px 14px;
-    border-radius: var(--radius-lg);
-    border: 1px dashed var(--line);
 }
 
 .mouWorkspace {
@@ -2009,10 +1792,6 @@ body {
     width: auto;
 }
 
-.mouCallout--warning {
-    border-color: var(--warning);
-}
-
 .mouCallout--danger {
     border-color: var(--danger);
 }
@@ -2036,20 +1815,6 @@ body {
     width: 100%;
     min-height: 220px;
     box-sizing: border-box;
-}
-
-.mouCheckboxLabel {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    font-weight: 600;
-}
-
-.mouSectionHeader__toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 10px;
-    font-weight: 600;
 }
 
 .mouAgreementTopRow {
@@ -2189,22 +1954,6 @@ body {
     .mouCustomFieldEditor__row {
         grid-template-columns: 1fr;
     }
-}
-
-.mouAgencyCheckboxGrid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 10px;
-}
-
-.mouAgencyCheckbox {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 12px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-lg);
-    background: color-mix(in srgb, var(--panel) 93%, var(--text) 7%);
 }
 
 .mouAssignServerwideBox {
@@ -2485,11 +2234,8 @@ body.modal-open .sidebarToggle {
         word-break: break-word;
     }
 
-    .mouHero,
     .mouSectionHeader,
-    .mouSummaryCard__top,
-    .mouViewerToolbar,
-    .mouAgencyList__row {
+    .mouViewerToolbar {
         flex-direction: column;
         align-items: stretch;
     }
@@ -3500,36 +3246,6 @@ a.settings-hub-card:visited {
 }
 
 /* Callsign builder chips */
-.callsign-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
-    padding: 0.2rem 0.5rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--line);
-    background: var(--input-bg);
-    font-size: 0.8rem;
-}
-
-.callsign-chip[data-type="text"] {
-    background: color-mix(in srgb, var(--pending-text) 16%, var(--card));
-}
-
-.callsign-chip select,
-.callsign-chip input[type="text"] {
-    font-size: 0.8rem;
-}
-
-.callsign-chip-move {
-    cursor: grab;
-    user-select: none;
-    font-size: 0.85rem;
-    opacity: 0.75;
-}
-
-.callsign-chip.dragging {
-    opacity: 0.7;
-}
 
 /* Callsign format blocks (horizontal row) - compact so ~7 fit at 1920px */
 .callsign-block {
@@ -5285,10 +5001,10 @@ body {
     --icon-download: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4v11M7 10l5 5 5-5M5 20h14'/%3E%3C/svg%3E");
     --icon-external: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'/%3E%3C/svg%3E");
     --icon-keyboard: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='6' width='18' height='12' rx='2'/%3E%3Cpath d='M7 10h.01M11 10h.01M15 10h.01M7 14h10'/%3E%3C/svg%3E");
-    --icon-phone: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='7' y='2.5' width='10' height='19' rx='2.5'/%3E%3Cpath d='M11 18.5h2'/%3E%3C/svg%3E");
-    --icon-tablet: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='13' height='18' rx='2'/%3E%3Crect x='14' y='9' width='7' height='12' rx='1.5'/%3E%3Cpath d='M8.5 18h2'/%3E%3C/svg%3E");
     --icon-globe: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z'/%3E%3C/svg%3E");
     --icon-monitor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4' width='18' height='12' rx='2'/%3E%3Cpath d='M8 20h8M12 16v4'/%3E%3C/svg%3E");
+    --icon-apple: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701'/%3E%3C/svg%3E");
+    --icon-android: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill-rule='evenodd' d='M2.5 18.5a9.5 9.5 0 0 1 19 0zM8.6 13.2a1.25 1.25 0 1 0 0 2.5a1.25 1.25 0 1 0 0-2.5zM15.4 13.2a1.25 1.25 0 1 0 0 2.5a1.25 1.25 0 1 0 0-2.5z'/%3E%3Cpath d='M7.6 10.4L5.4 6.6M16.4 10.4l2.2-3.8' stroke='black' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
     --icon-plugin: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 3v4M15 3v4M7 7h10v5a5 5 0 0 1-10 0V7zM12 17v4'/%3E%3C/svg%3E");
 }
 
@@ -5417,16 +5133,35 @@ body .btn.tile[id^="manualLoginBtn"],
 body .btn.tile[id^="preferenceManualBtn"] { --tile-icon: var(--icon-keyboard); }
 
 /* Device type chooser */
-body .btn.tile.deviceTile-ios { --tile-icon: var(--icon-phone); }
-body .btn.tile.deviceTile-android { --tile-icon: var(--icon-tablet); }
+body .btn.tile.deviceTile-ios { --tile-icon: var(--icon-apple); }
+body .btn.tile.deviceTile-android { --tile-icon: var(--icon-android); }
 body .btn.tile.deviceTile-web { --tile-icon: var(--icon-globe); }
 body .btn.tile.deviceTile-pc { --tile-icon: var(--icon-monitor); }
 
+/* Title only, bigger, centered on the icon: dead simple to pick. */
 body .btn.tile.deviceTile {
     grid-template-columns: auto minmax(0, 1fr);
-    grid-template-areas:
-      "icon title"
-      "icon desc";
+    grid-template-areas: "icon title";
+    column-gap: 16px;
+    min-height: 72px;
+}
+
+body .btn.tile.deviceTile::before {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+}
+
+body .btn.tile.deviceTile::after {
+    width: 24px;
+    height: 24px;
+}
+
+body .btn.tile.deviceTile > .title {
+    align-self: center;
+    font-size: 18px;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
 }
 
 body .btn.tile.deviceTile.is-selected {
@@ -5799,7 +5534,9 @@ body .userActionsRow .btn.userEditBtn::before {
 }
 
 /* Every Edit button on the site carries the Users pencil, and every Members
-   button a two-person mark (.btn-edit / .btn-members on the button). */
+   button a two-person mark (.btn-edit / .btn-members on the button). The Groups
+   Clone button (.btn-clone) carries a copy mark. */
+body .btn.btn-clone,
 body .btn.btn-edit,
 body .btn.btn-members {
     display: inline-flex;
@@ -5808,6 +5545,7 @@ body .btn.btn-members {
     gap: 6px;
 }
 
+body .btn.btn-clone::before,
 body .btn.btn-edit::before,
 body .btn.btn-members::before {
     content: "";
@@ -5823,6 +5561,11 @@ body .btn.btn-members::before {
     width: 14px;
     -webkit-mask-image: var(--icon-members);
     mask-image: var(--icon-members);
+}
+
+body .btn.btn-clone::before {
+    -webkit-mask-image: var(--icon-clone);
+    mask-image: var(--icon-clone);
 }
 
 body .userActionsRow .btn.userEnrollQrBtn::before,
@@ -6093,9 +5836,51 @@ body.theme-light #connectedClientsStatCard[role="button"]:hover {
 }
 
 /* Setup My Device: ICU video stream QR (#251) */
-#videoStreamStep > .btn {
+.videoStreamStep > .btn {
     min-width: 0;
     width: 100%;
+}
+
+/* Optional step (video streaming): dashed circle, dashed rail into it,
+   dashed tile, an "Optional" pill and a skip note, so it never reads as required. */
+body .iosStepOptionalBadge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 10px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--warning) 60%, transparent);
+    background: color-mix(in srgb, var(--warning) 16%, transparent);
+    color: color-mix(in srgb, var(--warning) 70%, var(--text));
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    line-height: 1.6;
+}
+
+body .iosStepOptional > .iosStepHeading::before {
+    box-sizing: border-box;
+    background: transparent;
+    box-shadow: none;
+    border: 1.5px dashed var(--line-strong);
+    color: var(--muted);
+}
+
+body .iosStep:has(+ .iosStepOptional)::after {
+    background: none !important;
+    width: 0 !important;
+    border-left: 1px dashed var(--line-strong);
+}
+
+body .iosStepOptionalNote {
+    margin: 2px 0 10px;
+    color: var(--muted);
+    font-size: 12.5px;
+    overflow-wrap: anywhere;
+}
+
+body .iosStepOptional > .btn.tile {
+    border-style: dashed;
 }
 
 /* Settings > Supported TAK Clients > Android: Video Streaming / ICU (#251).
@@ -6194,7 +5979,6 @@ body.theme-light #connectedClientsStatCard[role="button"]:hover {
    (body .btn.success: fit-content, flex-grow 0). */
 #setupQrOverlay .btn.btnOpenInApp,
 #preferenceQrOverlay .btn.btnOpenInApp,
-#videoStreamQrOverlay .btn.btnOpenInApp,
 #userEnrollQrOverlay .btn.btnOpenInApp,
 #userPrefQrOverlay .btn.btnOpenInApp {
     flex: 2 1 0 !important;
@@ -6205,12 +5989,21 @@ body.theme-light #connectedClientsStatCard[role="button"]:hover {
 
 #setupQrOverlay .btn.btnOpenInApp + .btn,
 #preferenceQrOverlay .btn.btnOpenInApp + .btn,
-#videoStreamQrOverlay .btn.btnOpenInApp + .btn,
 #userEnrollQrOverlay .btn.btnOpenInApp + .btn,
 #userPrefQrOverlay .btn.btnOpenInApp + .btn {
     flex: 1 1 0 !important;
     width: auto !important;
     min-width: 0;
+}
+
+/* Mutual Aid QR modal: Save Image shares the row equally with Copy URL and
+   Show Details. Without this the accent rule (flex-grow 0) plus the row's
+   flex-basis 0 collapses it to a sliver. */
+#qrOverlay .userQrPairActions .btn#qrSaveBtn {
+    flex: 1 1 0 !important;
+    width: auto !important;
+    min-width: 0;
+    margin-left: 0 !important;
 }
 
 /* Keep the pair on one row (the preference modal uses a wrapping .row). */
@@ -6647,11 +6440,13 @@ body.theme-light #connectedClientsStatCard[role="button"]:hover {
         white-space: nowrap;
     }
 
+    body .listCardTable .cardActionsRow .btn.btn-clone,
     body .listCardTable .cardActionsRow .btn.btn-edit,
     body .listCardTable .cardActionsRow .btn.btn-members {
         gap: 4px;
     }
 
+    body .listCardTable .cardActionsRow .btn.btn-clone::before,
     body .listCardTable .cardActionsRow .btn.btn-edit::before,
     body .listCardTable .cardActionsRow .btn.btn-members::before {
         width: 11px;
@@ -6836,12 +6631,6 @@ body.theme-light #connectedClientsStatCard[role="button"]:hover {
     body #createForm.createForm.grid2 > .createEmailPwdRow,
     body #createForm.createForm.grid2 > .createFinalRow {
         display: contents;
-    }
-
-    /* Groups: when "Hide From Agency Admins" is hidden (global groups),
-       Channel Behavior takes the full row instead of leaving a gap. */
-    body .createForm label:has(+ #privateWrap[style*="none"]) {
-        grid-column: 1 / -1;
     }
 
     /* Audit Log toolbar: date range on one row, search full width, the three

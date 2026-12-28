@@ -52,7 +52,7 @@ Every legacy token name (`--glass-border`, `--elevate`, `--btn-shadow`, …) sta
 
 ## Other shared components
 
-- **Edit and Members buttons:** every Edit button on the site (Users keeps `.userEditBtn`; everywhere else add `.btn-edit`) shows the pencil, and every Members button (`.btn-members`) a two-person mark, both drawn by `::before` masks. Buttons built in page scripts set the class there (`bEdit.className`, Locate `addBtn(..., "btn-edit")`). Phone card strips shrink the mark to 11px; under 380px a five-button strip (Mutual Aid) drops the marks so labels fit. New Edit/Members buttons must carry the class (`tests/uiDesignSystem.test.js` lists the views).
+- **Edit and Members buttons:** every Edit button on the site (Users keeps `.userEditBtn`; everywhere else add `.btn-edit`) shows the pencil, and every Members button (`.btn-members`) a two-person mark, both drawn by `::before` masks. Buttons built in page scripts set the class there (`bEdit.className`, Locate `addBtn(..., "btn-edit")`). Phone card strips shrink the mark to 11px; under 380px a five-button strip (Mutual Aid) drops the marks so labels fit. New Edit/Members buttons must carry the class (`tests/uiDesignSystem.test.js` lists the views). The Groups Clone button uses `.btn-clone` (`--icon-clone`).
 - **Settings hub:** an organized icon grid. Each `.settings-hub-card` holds `.settings-hub-card-icon` (inline SVG on the Setup My Device chip look: accent 14% tint) and `.settings-hub-card-main` (title + one-line `.settings-hub-card-desc` taken from that dialog's help text). The grid is `repeat(auto-fill, minmax(250px, 1fr))` in a 1240px column (about four across on desktop); the search box stays 560px. Hub search also matches descriptions. Add an icon and description when adding a tile.
 
 - **Sidebar:** items are 600 weight with a slightly softer resting colour (full text colour on hover) so they match the page's semibold labels. Section toggles are uppercase muted labels with a drawn chevron (the `▾` glyph in markup is hidden with `font-size: 0`). The active link is the signage plate alone (no trailing arrow).
@@ -99,12 +99,13 @@ Desktop renders at `zoom: 0.8`; phones get no zoom, so a `PHONE DENSITY` block (
 
 ## Setup My Device
 
-- `.btn.tile` is an icon row: chip (`::before`), glyph (`::after`, picked by `--tile-icon`), title, description, and a muted chevron background. Glyphs come from what the tile does: download links, external links, `/plugins`, QR buttons (`scanQrBtn*`, `preferenceScanQrBtn*`, `data-custom-enroll/pref`), manual buttons (`manualLoginBtn*`, `preferenceManualBtn*`), and the four `.deviceTile-*` platforms.
+- `.btn.tile` is an icon row: chip (`::before`), glyph (`::after`, picked by `--tile-icon`), title, description, and a muted chevron background. Glyphs come from what the tile does: download links, external links, `/plugins`, QR buttons (`scanQrBtn*`, `preferenceScanQrBtn*`, `data-custom-enroll/pref`), manual buttons (`manualLoginBtn*`, `preferenceManualBtn*`), and the four `.deviceTile-*` platforms. Device type tiles (`.deviceTile`) are title only (no description), 18px, centered on a bigger chip; Apple and Android use brand logos (`--icon-apple`, `--icon-android`), Web the globe, PC the monitor.
 - "Recommended" is a `.tileBadge` span, never title text. The recommended download is an accent outline (`.btn.tile.success`), not a filled block. Tiles are exempt from the right-aligned primary rule.
 - The chosen device type gets `.is-selected` / `aria-pressed` from `markDeviceTile()` in the page script.
 - Steps are numbered circles on a rail: `.iosStepNum` wraps "Step N:" in the markup (kept for screen readers, visually hidden) and a CSS counter (`setupstep`, incremented on `.iosStep`) draws the number. A rail joins each numbered step to the next.
 - A step with two options (`.iosStep > .grid2`) is a choice, not two tasks: its heading gets a "Choose one" chip, the recommended tile (the one with `.tileBadge`) carries the accent while the other stays quiet, and the grid's own `::after` draws an "or" between them: a small "or" circle between side-by-side tiles, or centered between them when they stack.
 - App cards are containers (`setupapp`); the two options stack below 620px of card width.
+- App cards sit in `.iosSetupGrid`; `setupGridClass()` in the view picks one, two or three columns from the visible card count, the same on iOS, Android and Web. Never cap a platform at two columns: a third card wraps under the long first card (ATAK) and looks missing (#289, TAK Lite on Android). One column at ≤990px.
 
 ## CloudTAK Marketplace
 

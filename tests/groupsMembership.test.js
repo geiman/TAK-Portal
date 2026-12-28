@@ -7,7 +7,7 @@ const groupsSrc = fs.readFileSync(
   "utf8"
 );
 const applyStart = groupsSrc.indexOf("async function applyBulkGroupMembership");
-const applyEnd = groupsSrc.indexOf("async function fetchUsersByIds");
+const applyEnd = groupsSrc.indexOf("async function restrictPksToAllowedAgencies");
 assert.ok(applyStart >= 0 && applyEnd > applyStart, "applyBulkGroupMembership not found");
 const applyFn = groupsSrc.slice(applyStart, applyEnd);
 
@@ -98,9 +98,9 @@ assert.ok(
   "membership outbox must fail clearly when a group has no Authentik pk"
 );
 
-const tplStart = usersSrc.indexOf("async function applyTemplateSyncWorkItems");
-const tplEnd = usersSrc.indexOf("async function syncUsersForTemplateSave");
-assert.ok(tplStart >= 0 && tplEnd > tplStart, "applyTemplateSyncWorkItems not found");
+const tplStart = usersSrc.indexOf("async function syncUsersForTemplateSave");
+const tplEnd = usersSrc.indexOf("async function syncUsersForBulkTemplateGroupDelta");
+assert.ok(tplStart >= 0 && tplEnd > tplStart, "syncUsersForTemplateSave not found");
 const tplFn = usersSrc.slice(tplStart, tplEnd);
 assert.ok(
   tplFn.includes("applyBulkGroupMembership"),
@@ -184,3 +184,17 @@ assert.ok(
   console.error(err);
   process.exit(1);
 });
+
+const routesSrc = fs.readFileSync(
+  path.join(__dirname, "..", "routes", "groups.routes.js"),
+  "utf8"
+);
+const membersStart = routesSrc.indexOf("mutualAid.listForUser(authUser)");
+assert.ok(
+  membersStart >= 0 && !/mutualAid\.list\(\)/.test(routesSrc),
+  "group members endpoint must scope mutual aid with listForUser, not list()"
+);
+assert.ok(
+  /password: _pw[\s\S]{0,80}username: _un/.test(routesSrc.slice(membersStart, membersStart + 400)),
+  "group members endpoint must strip mutual aid password/username"
+);

@@ -17,7 +17,7 @@ const auditSvc = require("../services/auditLog.service");
 
 const saved = {
   agencies: pgCache.caches.agencies,
-  replaceAgencies: pgCache.replaceAgencies,
+  replaceAgenciesDurable: pgCache.replaceAgenciesDurable,
   getGroupById: directoryRepo.getGroupById,
   getByAgencyId: directoryRepo.getAgencyAdminGroupByAgencyId,
   patchGroup: groupsService.patchGroupNameAndCn,
@@ -26,7 +26,7 @@ const saved = {
 };
 function restore() {
   pgCache.caches.agencies = saved.agencies;
-  pgCache.replaceAgencies = saved.replaceAgencies;
+  pgCache.replaceAgenciesDurable = saved.replaceAgenciesDurable;
   directoryRepo.getGroupById = saved.getGroupById;
   directoryRepo.getAgencyAdminGroupByAgencyId = saved.getByAgencyId;
   groupsService.patchGroupNameAndCn = saved.patchGroup;
@@ -53,7 +53,7 @@ const ID_B = "22222222-2222-4222-8222-222222222222";
       { id: ID_A, suffix: "cfd", name: "City Fire", groupPrefix: "CFD", county: "Wilson", state: "TN", countyAbbrev: "WIL" },
       { id: ID_B, suffix: "cpd", name: "City Police", groupPrefix: "CPD", county: "Wilson", state: "TN", countyAbbrev: "WIL" },
     ];
-    pgCache.replaceAgencies = async () => {};
+    pgCache.replaceAgenciesDurable = async () => {};
     auditSvc.logEvent = () => {};
 
     // Local directory: both admin groups exist under the old county name.

@@ -14,7 +14,7 @@ const { pipeline, Readable } = require("stream");
 const { promisify } = require("util");
 const http2 = require("http2");
 const { URL } = require("url");
-const { fetch, Agent } = require("undici");
+const { Agent } = require("undici");
 
 const pipelinePromise = promisify(pipeline);
 
@@ -50,8 +50,6 @@ function withCatalogLock(fn) {
   );
   return run;
 }
-/** @deprecated Alias — prefer withCatalogLock; same mutex. */
-const withManifestLock = withCatalogLock;
 
 const TAK_GOV_DEVICE_URL = "https://auth.tak.gov/auth/realms/TPC/protocol/openid-connect/auth/device";
 const TAK_GOV_TOKEN_URL = "https://auth.tak.gov/auth/realms/TPC/protocol/openid-connect/token";
@@ -742,10 +740,25 @@ async function takGovFetchStreamToFile(url, accessToken, destFilePath, options =
  * @param {{ apk_url: string, display_name?: string, version?: string, package_name?: string, atak_version?: string, apk_size_bytes?: number }} pluginItem - from TAK.gov plugins list
  * @returns {Promise<{ success: boolean, plugin?: object, error?: string }>}
  */
+/** True only for https URLs on tak.gov or a subdomain (the bearer token is sent to this URL). */
+function isTakGovUrl(value) {
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:" || u.username || u.password) return false;
+    const h = u.hostname.toLowerCase().replace(/\.$/, "");
+    return h === "tak.gov" || h.endsWith(".tak.gov");
+  } catch (_) {
+    return false;
+  }
+}
+
 async function downloadTakGovPlugin(pluginItem) {
   const apkUrl = pluginItem?.apk_url;
   if (!apkUrl || typeof apkUrl !== "string") {
     return { success: false, error: "Plugin apk_url is required." };
+  }
+  if (!isTakGovUrl(apkUrl)) {
+    return { success: false, error: "Plugin apk_url must be an https tak.gov URL." };
   }
   const token = await getTakGovAccessToken();
   if (!token.success) {
@@ -1246,16 +1259,6 @@ function getPluginFilePath(id) {
 }
 
 /**
- * Set favorite flag on a plugin.
- * @param {string} id - plugin id
- * @param {boolean} favorite
- * @returns {{ success: boolean, error?: string }}
- */
-function setPluginFavorite(id, favorite) {
-  return updatePluginMetadata(id, { favorite });
-}
-
-/**
  * Update plugin metadata (description, favorite). At least one of description or favorite must be provided.
  * @param {string} id - plugin id
  * @param {{ description?: string, favorite?: boolean }} updates
@@ -1345,14 +1348,6 @@ function isNewerVersion(current, remote) {
 }
 
 /**
- * Get which plugins have an update available (TAK.gov and/or TAKwerx).
- * @returns {Promise<Record<string, boolean>>} map of plugin id -> updateAvailable
- */
-async function getUpdateStatus() {
-  return (await getUpdateDetails()).status;
-}
-
-/**
  * Update status plus the version each update goes to.
  * @returns {Promise<{ status: Record<string, boolean>, latest: Record<string, string> }>}
  */
@@ -1419,7 +1414,6 @@ module.exports = {
   MANIFEST_PATH,
   ensurePluginsDir,
   withCatalogLock,
-  withManifestLock,
   persistTakGovLink,
   getTakGovLinkState,
   linkTakGovAccount,
@@ -1428,16 +1422,15 @@ module.exports = {
   fetchTakGovPlugins,
   listTakGovAvailableVersions,
   downloadTakGovPlugin,
+  isTakGovUrl,
   listPlugins,
   addPluginFromFile,
   addPluginFromUrl,
   deletePlugin,
   getPluginFilePath,
-  setPluginFavorite,
   updatePluginMetadata,
   updatePluginFromTakGov,
   updateInstalledPlugin,
-  getUpdateStatus,
   getUpdateDetails,
   isNewerVersion,
   getAtakVersionValue,

@@ -22,7 +22,7 @@ Temporary deployments that create a short-lived user + group so an outside team 
 - A deployment has a type (with "sub" types for linked additional users, `isSubMutualAidType`), a title that becomes the username base (`buildMutualAidUsername`, numbered via `allocateNumberedUsernames`) and group name (`buildGroupName`), a random password, optional logo (`data/mutual-aid-logos`, public static), and an **enrollment QR** (`getOrBuildEnrollmentQr`, cached, regenerated when the group/user changes) that deep-links the TAK enrollment URL (`enrollUrlForCreds`, host from `getTakHost()` / `getTakPortalPublicUrl()`) and can embed the hosted ATAK APK link.
 - Groups can be newly created or linked to an existing group (`groupMode`, `groupWasCreated`). **Only groups the workflow created may be deleted with the deployment** (`listCreatedGroupItems`).
 - Linked sub-deployments share a group master (`findGroupMasterItem`); `syncLinkedSubDeployments` propagates changes.
-- **Expiration**: `initExpirationScheduler()` (worker) sets in-memory timers per item (`scheduleExpiration`, `handleExpirationFire`); timers are best-effort, so on start every item is rescheduled from persisted expiry. Expiry disables/removes the temporary users.
+- **Expiration**: `initExpirationScheduler()` (worker) sets in-memory timers per item (`scheduleExpiration`, `handleExpirationFire`); timers are best-effort, so on start every item is rescheduled from persisted expiry. Expiry disables/removes the temporary users. A failed expiry delete is retried every 60s (`EXPIRE_RETRY_MS`) until it succeeds.
 - **Activity status** (`mutualAid.status.js`) is derived from unrevoked TAK client certificates. A failed cert listing must be reported as unknown, **not** as "no certificates" (`snapshot.ok !== true`).
 - Users are created through `users.service` with mutual-aid attributes (`mutual_aid`, `mutual_aid_type`, `mutual_aid_group` columns in `users`).
 
@@ -43,7 +43,11 @@ Temporary deployments that create a short-lived user + group so an outside team 
 | Users stuck on setup-my-device / 423 | unaccepted current user agreement | accept it; check `getCurrentUserAgreement` and `isEnabled` |
 | External MOU link says not found | invite revoked/used or token under wrong prefix | `getSignInviteByToken`, `getActiveSignInviteForAgency` |
 | Mutual-aid item shows no users active | cert listing failed (unknown) | `mutualAid.status.js` handling |
+| Expired deployment still active after IdP/TAK outage | first delete failed (older builds dropped the timer) | `handleExpirationFire` retry |
+| Secrets visible in Mutual Aid page source | view got full `settings` | `/mutual-aid` route passes whitelisted `pageSettings` only (`tests/mutualAid.settingsLeak.test.js`) |
 | Mutual-aid expiry did not fire | worker restarted and item not rescheduled | `initExpirationScheduler` on start |
+| Mutual-aid deployment vanished after another was edited/deleted | `store.save` replaces the whole table; a stale list saved after slow awaits | `update`/`remove`/`promoteActiveStandbys` reload via `saveChangedItems`/`store.load()` right before saving (#266) |
+| Save Image button a sliver in the Mutual Aid QR modal | site-wide accent rule `body .btn.success` (flex-grow 0) beat the row's `flex: 1 1 0` | `#qrOverlay ... #qrSaveBtn` override in `public/styles.css` |
 | Locator page asks for login | route not in public bypass | `isPublicPortalBypass` |
 
 ## Where the code lives

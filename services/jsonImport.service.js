@@ -33,7 +33,6 @@ const IMPORT_FILES = [
   { name: "audit-log.json", rel: "audit-log.json" },
 ];
 
-let _progressTimer = null;
 let _bytesPerSecEma = 0;
 let _lastBytes = 0;
 let _lastTick = 0;
@@ -164,15 +163,16 @@ async function importLocks(data) {
 
 async function importAgencies(data) {
   const arr = Array.isArray(data) ? data : [];
-  const { replaceAgencies } = require("./pgCache");
-  await replaceAgencies(arr);
+  // Durable: a failed write must fail the import, not retire the file.
+  const { replaceAgenciesDurable } = require("./pgCache");
+  await replaceAgenciesDurable(arr);
   return arr.length;
 }
 
 async function importTemplates(data) {
   const arr = Array.isArray(data) ? data : [];
-  const { replaceTemplates } = require("./pgCache");
-  await replaceTemplates(arr);
+  const { replaceTemplatesDurable } = require("./pgCache");
+  await replaceTemplatesDurable(arr);
   return arr.length;
 }
 
