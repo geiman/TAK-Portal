@@ -81,7 +81,7 @@ Oh My Pi talking to a model served by oMLX.
 
 ## 1. Deploy
 
-Update the portal as usual. Migrations `013_api_tokens.sql` to
+Update the portal as usual. Migrations `014_api_tokens.sql` to
 `017_api_request_error_detail.sql` run automatically at startup. They create the
 `api_tokens` and `api_requests` tables, two indexes on `users`, the token
 permission columns (all off for existing tokens) and the admin-only error detail

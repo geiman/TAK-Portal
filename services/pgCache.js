@@ -283,10 +283,20 @@ async function persistAgenciesSql(list) {
   });
 }
 
+// Agency writes run one at a time, in order: two overlapping delete-all +
+// insert writes would clash on the primary key. Each writes the list its own
+// caller saved, so a resolved promise means that list reached the database.
+let agenciesPersistChain = Promise.resolve();
+
 async function replaceAgencies(list) {
   ensureAgencyIds(list);
   caches.agencies = clone(list || []);
-  return persistCatch("agencies", () => persistAgenciesSql(caches.agencies));
+  const snapshot = clone(caches.agencies);
+  return persistCatch("agencies", () => {
+    const run = agenciesPersistChain.then(() => persistAgenciesSql(snapshot));
+    agenciesPersistChain = run.catch(() => {});
+    return run;
+  });
 }
 
 async function persistTemplatesSql(list) {

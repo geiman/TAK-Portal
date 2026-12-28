@@ -54,11 +54,28 @@ function groupHasAgencyStamp(group, agency) {
   );
 }
 
-/** Group is stamped for a different agency (never adopt it by name). */
-function groupStampedForOtherAgency(group, agency) {
+/**
+ * Group is stamped for a different agency (never adopt it by name).
+ * Exception: a stamp with this agency's own suffix and an id no agency has.
+ * That is left over from a create whose agency never reached the database, so
+ * creating the agency again must be able to take its group back. The database
+ * is asked, not the cache: the worker's cache is only loaded at start. If it
+ * can't answer, the group is left alone.
+ */
+async function groupStampedForOtherAgency(group, agency) {
   const id = String(agency?.id || "").trim().toLowerCase();
-  const stamped = String(groupAttrs(group).agency_id || "").trim().toLowerCase();
-  return !!(id && stamped && stamped !== id);
+  const attrs = groupAttrs(group);
+  const stamped = String(attrs.agency_id || "").trim().toLowerCase();
+  if (!id || !stamped || stamped === id) return false;
+  const suffix = String(agency?.suffix || "").trim().toLowerCase();
+  const stampedSuffix = String(attrs.agency_suffix || "").trim().toLowerCase();
+  if (!suffix || stampedSuffix !== suffix) return true;
+  try {
+    const r = await db.query("SELECT 1 FROM agencies WHERE id::text = $1 LIMIT 1", [stamped]);
+    return r.rows.length > 0;
+  } catch (_) {
+    return true;
+  }
 }
 
 /**
@@ -78,7 +95,7 @@ async function findAgencyAdminGroup(agency, opts = {}) {
   for (const n of names) {
     const g = await getGroupByNameUnfiltered(n);
     if (!g || g.pending_delete) continue;
-    if (groupStampedForOtherAgency(g, agency)) continue;
+    if (await groupStampedForOtherAgency(g, agency)) continue;
     return { group: g, matchedBy: "name" };
   }
   return null;
@@ -132,7 +149,7 @@ async function ensureAgencyAdminGroupExists(agency) {
 
   const existing = await getGroupByNameUnfiltered(name);
   if (existing && !existing.pending_delete) {
-    if (!groupStampedForOtherAgency(existing, agency)) {
+    if (!(await groupStampedForOtherAgency(existing, agency))) {
       await stampAgencyAdminGroup(existing, agency);
     }
     if (agenciesStore.isAgencyOwnedGroup(existing, agency)) {

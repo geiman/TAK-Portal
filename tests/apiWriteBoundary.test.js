@@ -88,12 +88,15 @@ const db = require("../services/db");
   // checked against, not whatever an admin saved during the admin-group write.
   const realAutoGroups = autoGroups.ensureAutoCreateGroupsForAgency;
   const realAutoDataSync = autoDataSync.ensureAutoCreateDataSyncForAgency;
-  const realSave = agenciesStore.save;
+  const realSave = agenciesStore.saveDurable;
   const realLog = auditSvc.logEvent;
   let seen = {};
   autoGroups.ensureAutoCreateGroupsForAgency = async (_a, _actor, o) => { seen.groups = o; return {}; };
   autoDataSync.ensureAutoCreateDataSyncForAgency = async (_a, o) => { seen.ds = o; return {}; };
-  agenciesStore.save = () => {};
+  let listNow = [];
+  const realLoad = agenciesStore.load;
+  agenciesStore.load = () => listNow.slice();
+  agenciesStore.saveDurable = async (list) => { listNow = list.slice(); };
   auditSvc.logEvent = () => {};
   groupsSvc.createGroup = async () => {
     SETTINGS.AUTO_CREATE_STATE_GROUPS_ENABLED = "true";
@@ -108,6 +111,7 @@ const db = require("../services/db");
   delete SETTINGS.AUTO_CREATE_AGENCY_DATA_SYNC_ENABLED;
 
   // Agency: marked failed while paused after the admin group -> stops.
+  listNow = [];
   seen = {};
   groupsSvc.createGroup = async () => ({ pk: "admin" });
   await assert.rejects(
@@ -122,9 +126,10 @@ const db = require("../services/db");
   // Agency: the group step reports it stopped partway -> no Data Sync, agency
   // not saved, the groups it did make are still audited, then STOPPED.
   seen = {};
+  listNow = [];
   let saves = 0;
   const audited = [];
-  agenciesStore.save = () => { saves += 1; };
+  agenciesStore.saveDurable = async () => { saves += 1; };
   auditSvc.logEvent = (ev) => audited.push(ev.action);
   autoGroups.ensureAutoCreateGroupsForAgency = async (_a, _actor, o) => {
     seen.groups = o;
@@ -158,9 +163,64 @@ const db = require("../services/db");
   db.withTransaction = realStampTx;
   directoryRepo.updateLocalGroup = realUpdateLocalGroup;
 
+  // Agency: the database refuses the save -> never reported as created. The
+  // agency is taken back out of memory, what was made is named and audited,
+  // and only admins see the database's own message.
+  audited.length = 0;
+  const savedLists = [];
+  agenciesStore.saveDurable = async (list) => {
+    savedLists.push(list.map((x) => x.suffix));
+    listNow = list.slice();
+    if (savedLists.length === 1) throw new Error('column "id" of relation "agencies" does not exist');
+  };
+  directoryRepo.getGroupById = async () => null;
+  groupsSvc.createGroup = async () => ({ pk: "admin" });
+  autoGroups.ensureAutoCreateGroupsForAgency = async () => ({
+    createdGroups: [{ name: "tak_RCSO Main", group: { pk: "g9", name: "tak_RCSO Main" } }],
+  });
+  const { publicApiMessage, adminErrorDetail } = require("../services/apiPublicError");
+  await assert.rejects(
+    agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan }),
+    (e) =>
+      e.statusCode === 500 &&
+      /could not be saved/.test(publicApiMessage(e, { strict: true })) &&
+      /RCSO Main/.test(e.message) &&
+      !/column/.test(publicApiMessage(e, { strict: true })) &&
+      /column "id"/.test(adminErrorDetail(e))
+  );
+  assert.deepStrictEqual(savedLists, [["rcso"], []], "added, then taken back out");
+  assert.deepStrictEqual(audited, ["CREATE_GROUP", "CREATE_GROUP"], "no CREATE_AGENCY for an unsaved agency");
+
+  // An agency someone else saved while the groups were being made is kept.
+  savedLists.length = 1;
+  listNow.length = 0;
+  autoGroups.ensureAutoCreateGroupsForAgency = async () => {
+    listNow.push({ suffix: "other", name: "Other" });
+    return {};
+  };
+  await agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan });
+  assert.deepStrictEqual(savedLists[1], ["other", "rcso"]);
+  // The same suffix saved meanwhile: refused, and that agency is untouched.
+  listNow.length = 0;
+  savedLists.length = 1;
+  autoGroups.ensureAutoCreateGroupsForAgency = async () => {
+    listNow.push({ suffix: "rcso", name: "First one" });
+    return {};
+  };
+  await assert.rejects(agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan }), /could not be saved/);
+  assert.strictEqual(savedLists.length, 1, "nothing written");
+
+  // A slower change overwrites the list while the save is running: not
+  // reported as created.
+  listNow = [];
+  autoGroups.ensureAutoCreateGroupsForAgency = async () => ({});
+  agenciesStore.saveDurable = async () => { listNow = [{ suffix: "older", id: "o" }]; };
+  await assert.rejects(agenciesRoutes.createAgencyFromPayload(input, { expectedPlan: plan }), /could not be saved/);
+  agenciesStore.load = realLoad;
+
   autoGroups.ensureAutoCreateGroupsForAgency = realAutoGroups;
   autoDataSync.ensureAutoCreateDataSyncForAgency = realAutoDataSync;
-  agenciesStore.save = realSave;
+  agenciesStore.saveDurable = realSave;
   auditSvc.logEvent = realLog;
 
   // The real group helper checks before every group.

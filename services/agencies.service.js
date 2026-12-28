@@ -289,7 +289,15 @@ function findAgencyById(id, agencies) {
 }
 
 function save(data) {
-  pgCache.replaceAgencies(Array.isArray(data) ? data : []);
+  // pgCache logs a failed write. Without the catch here the rejection is
+  // unhandled and stops the whole portal process.
+  saveDurable(data).catch(() => {});
+}
+
+// Like save(), but resolves only once the database has the new list and
+// rejects if it couldn't be written. The cache is updated at once either way.
+function saveDurable(data) {
+  const written = pgCache.replaceAgencies(Array.isArray(data) ? data : []);
   try {
     const dashboardStatsCache = require("./dashboardStatsCache.service");
     dashboardStatsCache.refreshAfterAgenciesChanged();
@@ -299,11 +307,13 @@ function save(data) {
       err?.message || err
     );
   }
+  return written;
 }
 
 module.exports = {
   load,
   save,
+  saveDurable,
   FILE,
   normalizeLookupDomainString,
   domainsListFromStored,

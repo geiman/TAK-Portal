@@ -617,14 +617,35 @@ async function createAgencyFromPayload(body, opts = {}) {
   // A stopped run doesn't save the agency, so it can be created again once
   // someone has looked at what was made; groups/missions it did make are
   // still audited below.
+  let saveError = null;
   if (!stopped) {
-    agencies.push(a);
-    store.save(agencies);
+    // Read the list again: it may have changed while the groups were made.
+    const current = store.load();
+    if (current.some((x) => String(x.suffix || "").toLowerCase() === a.suffix)) {
+      saveError = new Error("an agency with this suffix was created meanwhile");
+    } else {
+      // Wait for the database, so an agency that wasn't stored is never
+      // reported as created.
+      try {
+        await store.saveDurable([...current, a]);
+        // A slower change (a rename, for example) may have saved a list it
+        // read before this agency was in it.
+        if (!store.load().some((x) => x.id === a.id)) {
+          throw new Error("another agency change saved at the same time overwrote it");
+        }
+      } catch (err) {
+        saveError = err;
+        // Take it back out of memory, or it would show until the next restart.
+        await store
+          .saveDurable(store.load().filter((x) => x.id !== a.id))
+          .catch(() => {});
+      }
+    }
   }
 
   const mainGroupResult = autoCreateResult?.mainGroup || null;
 
-  const linkedRequest = sourceUserRequestId && !stopped
+  const linkedRequest = sourceUserRequestId && !stopped && !saveError
     ? userRequestsSvc.markAgencyCreated(
         sourceUserRequestId,
         a,
@@ -681,9 +702,9 @@ async function createAgencyFromPayload(body, opts = {}) {
     );
   }
 
-  if (stopped) {
-    // A normal run's CREATE_AGENCY event covers the admin group; a stopped
-    // run has no such event, so a newly made admin group is audited itself.
+  if (stopped || saveError) {
+    // A normal run's CREATE_AGENCY event covers the admin group; a stopped or
+    // unsaved run has no such event, so a newly made admin group is audited itself.
     if (adminGroupResult?.created) {
       auditSvc.logEvent({
         actor,
@@ -696,12 +717,18 @@ async function createAgencyFromPayload(body, opts = {}) {
           created_type: "Agency",
           created_type_detail: a.name || null,
           ...(opts.auditDetails || {}),
-          stopped: true,
+          ...(stopped ? { stopped: true } : { agencySaveFailed: true }),
         },
       });
     }
     const made = [adminGroupResult?.created ? adminGroupResult.name : null, ...newlyCreated.map((c) => c.group?.name || c.name), ...createdMissions.map((m) => m.missionName)].filter(Boolean);
-    throw stoppedError(`agency not saved; ${made.length ? `created: ${made.join(", ")}` : "no new groups or missions were created"}`);
+    const madeText = made.length ? `created: ${made.join(", ")}` : "no new groups or missions were created";
+    if (stopped) throw stoppedError(`agency not saved; ${madeText}`);
+    const e = new Error(`The agency could not be saved (${madeText}).`);
+    e.statusCode = 500;
+    e.publicMessage = true;
+    e.adminDetail = String(saveError?.message || saveError);
+    throw e;
   }
 
   auditSvc.logEvent({

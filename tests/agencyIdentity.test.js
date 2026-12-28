@@ -209,6 +209,36 @@ function response() {
     });
     assert.strictEqual(await agencyAdminGroupSvc.findAgencyAdminGroup(agency), null);
 
+    // Left over from a create that never reached the database: this agency's own
+    // suffix with an id no agency has. Creating the agency again takes it back.
+    // The database decides, not the cache (the worker's can be out of date).
+    let storedIds = [keep];
+    db.query = async (sql, params) => {
+      assert.match(sql, /FROM agencies WHERE id::text = \$1/);
+      return { rows: storedIds.includes(params[0]) ? [{}] : [] };
+    };
+    pgCache.caches.agencies = [agency];
+    directoryRepo.getGroupById = async (n) => ({
+      pk: "ak-2", name: n, pending_delete: false, attributes: { agency_id: other, agency_suffix: "pd" },
+    });
+    assert.strictEqual((await agencyAdminGroupSvc.findAgencyAdminGroup(agency)).matchedBy, "name");
+    // Same suffix, but the id belongs to a live agency: still not adopted.
+    storedIds = [keep, other];
+    assert.strictEqual(await agencyAdminGroupSvc.findAgencyAdminGroup(agency), null);
+    // The database can't answer: left alone.
+    const idQuery = db.query;
+    db.query = async () => { throw new Error("down"); };
+    assert.strictEqual(await agencyAdminGroupSvc.findAgencyAdminGroup(agency), null);
+    db.query = idQuery;
+    // Unknown id with another suffix: not adopted either.
+    storedIds = [keep];
+    directoryRepo.getGroupById = async (n) => ({
+      pk: "ak-2", name: n, pending_delete: false, attributes: { agency_id: other, agency_suffix: "x" },
+    });
+    assert.strictEqual(await agencyAdminGroupSvc.findAgencyAdminGroup(agency), null);
+
+    db.query = saved.query;
+
     // Existing unstamped group found by name gets merged attributes (no wipe).
     const plain = {
       pk: "ak-3", uuid: "g-3", authentik_pk: "ak-3", name: "authentik-ALL-PD-AgencyAdmin",

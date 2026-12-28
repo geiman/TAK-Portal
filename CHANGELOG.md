@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.  Minor qual
 🔒 `Security` - Agency admin group changes on a user are checked again at write time, so a promotion, agency move or deletion made meanwhile can't be bypassed or undone<br>
 🎉 `New Feature` - API tokens and a local MCP server (`tools/mcp-server`) let scripts and AI agents propose new users, agencies, mutual aid, agency groups, templates and bulk group adds. Global admins create tokens under Server Settings → API Tokens (agency scope, expiry, and each extra permission off by default) and approve or reject every proposal under Server Settings → API Requests; an approved request runs once, within 30 minutes, and only if nothing changed since approval. A token is never a global admin, can't create admin users, can't use protected, private, hidden or existing mutual aid groups in group, template or bulk add requests, and every change is in the Audit Log under the token's name. Needs the `/api/v1` route in Caddy (see `docs/API-AND-MCP.md`)<br>
 🐛 `Bug Fix` - Agency admins can no longer change groups, templates or user group memberships for groups their agencies don't manage, rename a group to an admin or mutual aid name, or move a group to another agency without also setting its type. Integrations and SSH settings are global-admin only<br>
+🐛 `Bug Fix` - New agencies no longer vanish after a skipped database update<br>
 
 ### v2.1.11 - 12/17/26
 🔒 `Security` - Update Docker image to Node 26.15.1 (JSON.parse flaw)<br>

@@ -42,6 +42,7 @@ const templatesStore = require("../services/templates.service");
 const mutualAidStore = require("../services/mutualAid.store");
 for (const [name, store] of [["agencies", agenciesStore], ["templates", templatesStore], ["mutualAid", mutualAidStore]]) {
   store.save = spy(`${name}.save`);
+  if (store.saveDurable) store.saveDurable = spy(`${name}.saveDurable`);
 }
 
 const AGENCY = { suffix: "rcso", name: "Riverbend County Sheriff", groupPrefix: "RCSO", countyAbbrev: "RBD", state: "TN", county: "Riverbend" };
