@@ -16,6 +16,7 @@ All notable changes to this project will be documented in this file.  Minor qual
 ✨ `Enhancement` - Retry mutual aid expiry delete after failure<br>
 ✨ `Enhancement` - Stop database save errors from crashing the portal<br>
 ✨ `Enhancement` - Forward only validated hash in sync/content (CodeQL 240)<br>
+✨ `Enhancement` - New agencies' Main channel is described as "All (abbreviation) Members"<br>
 🐛 `Bug Fix` - Editing or deleting mutual aid no longer erases new deployments (#266)<br>
 🐛 `Bug Fix` - Connected clients recover after TAK certificate or CA changes (#269)<br>
 🐛 `Bug Fix` - CSV user import handles quoted fields containing commas<br>

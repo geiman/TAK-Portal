@@ -7,6 +7,7 @@ const directoryRepo = require("./directoryRepo.service");
 const agenciesStore = require("./agencies.service");
 const templatesStore = require("./templates.service");
 const groupsService = require("./groups.service");
+const { agencyGroupDescription, buildAgencyGroupName } = require("./autoCreateGroups.service");
 const usersService = require("./users.service");
 const agencyAdminGroupSvc = require("./agencyAdminGroup.service");
 
@@ -100,6 +101,12 @@ async function renameAgencyTakGroups(agencyName, oldPrefix, newPrefix) {
 
   let groupsRenamed = 0;
   const groupNameMap = new Map();
+  // The portal's own description on a Main group names the abbreviation. One an
+  // admin wrote, or the same words on another group, is kept.
+  const mainNames = new Set(
+    ["both", "read", "write"].map((b) => String(buildAgencyGroupName(oldPrefix, "Main", b) || "").toLowerCase())
+  );
+  const oldMainDescription = agencyGroupDescription(oldPrefix, "Main");
 
   for (const g of candidates) {
     const oldGroupName = String(g?.name || "").trim();
@@ -121,7 +128,12 @@ async function renameAgencyTakGroups(agencyName, oldPrefix, newPrefix) {
       attributes: {
         created_type: attrs.created_type,
         created_type_detail: targetName,
-        description: attrs.description,
+        description:
+          oldMainDescription &&
+          attrs.description === oldMainDescription &&
+          mainNames.has(oldGroupName.toLowerCase())
+            ? agencyGroupDescription(newPrefix, "Main")
+            : attrs.description,
         private: attrs.private,
       },
     });
@@ -266,4 +278,5 @@ async function renameAgencyGroupPrefix(agencyIndex, newGroupPrefix) {
 module.exports = {
   validateNewGroupPrefix,
   renameAgencyGroupPrefix,
+  _renameAgencyTakGroups: renameAgencyTakGroups, // tests
 };

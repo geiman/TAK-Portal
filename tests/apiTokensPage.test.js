@@ -75,6 +75,7 @@ assert.doesNotMatch(req, /type="checkbox" id="apirAll"/, "old checkbox is gone")
 assert.match(req, /<label class="apir-filter" for="apirAll">\s*<span>Show finished and older requests<\/span>\s*<button type="button" class="settings-toggle is-off" id="apirAll" aria-pressed="false">/);
 assert.match(req, /\.apir-filter \{[^}]*flex-direction: row/, "switch beside its label, not under it");
 assert.match(req, /showAll\(\) \? "\?status=all" : ""/, "the switch drives the list filter");
+assert.match(req, /g\.description \? " " \+ esc\(g\.description\)/, "agency approval shows each new group's description, escaped");
 assert.match(reqIntro[1], /the token can run it once/, "says the token runs it, not the approval");
 
 // Run each page's script against a small fake DOM to prove the switches filter.

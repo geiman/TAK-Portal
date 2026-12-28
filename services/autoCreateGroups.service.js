@@ -154,6 +154,14 @@ function buildAgencyGroupName(groupPrefix, title, behavior) {
   return groupsService.ensureTakPrefix(`${prefix} ${t}`);
 }
 
+// Description for an auto-created agency group, or "" when the title doesn't say
+// who the channel is for (custom titles are left for an admin to describe).
+function agencyGroupDescription(groupPrefix, title) {
+  const prefix = agenciesStore.normalizeGroupPrefix(groupPrefix);
+  if (!prefix || normalizeTitle(title).toLowerCase() !== "main") return "";
+  return `All ${prefix} Members`;
+}
+
 function buildCountyGroupName(county, title, behavior) {
   const c = String(county || "").trim();
   const t = titleWithBehavior(title, behavior);
@@ -221,6 +229,7 @@ async function ensureAgencyTitleGroup(agency, slot, actor) {
   const isPrivate = normalizePrivate(slot?.private);
   const name = buildAgencyGroupName(agency?.groupPrefix, title, behavior);
   if (!name) throw new Error("Agency abbreviation / short name is required");
+  const description = agencyGroupDescription(agency?.groupPrefix, title);
 
   const attributes = {
     created_at: new Date().toISOString(),
@@ -232,12 +241,13 @@ async function ensureAgencyTitleGroup(agency, slot, actor) {
   };
 
   try {
-    const group = await groupsService.createGroup(name, { attributes });
+    const group = await groupsService.createGroup(name, { attributes, description });
     return {
       created: true,
       skipped: false,
       name,
       group,
+      description,
       created_type: "Agency",
       created_type_detail: attributes.created_type_detail,
       title,
@@ -505,6 +515,7 @@ module.exports = {
   getAutoCreateConfig,
   ensureAutoCreateGroupsForAgency,
   buildAgencyGroupName,
+  agencyGroupDescription,
   buildCountyGroupName,
   buildRegionGroupName,
   buildStateGroupName,

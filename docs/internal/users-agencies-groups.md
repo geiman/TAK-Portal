@@ -9,7 +9,7 @@ The domain core. Read before touching `users.service.js` (~4.9k lines), `agencie
 - **Agency of a user** is resolved from Authentik attributes first, then inferred from the username tail (`resolveAgencySuffixFromUser`, `inferAgencySuffixFromUsername`; diagnostics via `PORTAL_USER_ACCESS_LOG_FALLBACK` / `_SHADOW_COMPARE`).
 - **Template** (`agency_templates`, `templates.service.js`, `getTemplatesForAgency(suffix)`): named list of group names + ATAK role. "Manual Group Selection" is the pseudo-template for hand-picked groups.
 - **Region / county locks** (`regions`, `region_county_locks`): group regions used by auto-create rules.
-- **Auto-create** (`autoCreateGroups.service.js`, `autoCreateDataSync.service.js`): per county/state/region ledgers (in `pgCache`) that create shared groups / Data Sync missions when an agency is added.
+- **Auto-create** (`autoCreateGroups.service.js`, `autoCreateDataSync.service.js`): per county/state/region ledgers (in `pgCache`) that create shared groups / Data Sync missions when an agency is added. The agency group titled `Main` gets the description `All <ABBR> Members` (`agencyGroupDescription()`; other titles get none). It is part of the approved API plan, and an abbreviation change updates it unless an admin edited it.
 - **Integration users** (`createIntegrationUser`, `findIntegrationUsers`): service accounts that get a TAK client cert (signed via Marti on TAK 5.6+, else SSH `makeCert.sh`; see [tak-server-integration.md](tak-server-integration.md)).
 - **Mutual-aid users**: temporary users + group created by a deployment ([mou-mutual-aid-locate.md](mou-mutual-aid-locate.md)).
 

@@ -225,7 +225,8 @@ const db = require("../services/db");
 
   // The real group helper checks before every group.
   const made = [];
-  groupsSvc.createGroup = async (n) => { made.push(n); return { pk: n, name: n }; };
+  const descriptions = {};
+  groupsSvc.createGroup = async (n, o) => { made.push(n); descriptions[n] = o.description; return { pk: n, name: n }; };
   let calls = 0;
   const twoTitles = {
     agencyEnabled: true, countyEnabled: false, regionEnabled: false, stateEnabled: true,
@@ -243,6 +244,15 @@ const db = require("../services/db");
   const all = await autoGroups.ensureAutoCreateGroupsForAgency(dry.preview, null, { config: { ...twoTitles, stateEnabled: false }, regionName: null });
   assert.strictEqual(all.stopped, false);
   assert.strictEqual(made.length, 2);
+  // Main says who it is for; a custom title is left for an admin to describe.
+  assert.deepStrictEqual(descriptions, { "tak_RCSO Main": "All RCSO Members", "tak_RCSO Ops": "" });
+  assert.strictEqual(all.createdGroups[0].description, "All RCSO Members");
+  // The approver sees the same description, and it is part of the plan.
+  const shown = agenciesRoutes.describeAgencyCreateEffects(dry.preview, { config: { ...twoTitles, stateEnabled: false }, regionName: null, dataSyncConfig: {} });
+  assert.deepStrictEqual(shown.groups, [
+    { scope: "agency", name: "tak_RCSO Main", private: "no", description: "All RCSO Members" },
+    { scope: "agency", name: "tak_RCSO Ops", private: "no" },
+  ]);
 
   // The real mission helper checks before every mission.
   const dsCfg = {

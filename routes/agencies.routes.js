@@ -425,7 +425,8 @@ function describeAgencyCreateEffects(a, snap = snapshotAgencyCreateSettings(a)) 
   if (config.agencyEnabled) {
     for (const slot of slotsOr(config.agencySlots, { title: "Main", behavior: "both", private: "no" })) {
       const n = autoCreateGroupsSvc.buildAgencyGroupName(a.groupPrefix, slot.title, slot.behavior);
-      if (n) groups.push({ scope: "agency", name: n, private: slot.private === "yes" ? "yes" : "no" });
+      const description = autoCreateGroupsSvc.agencyGroupDescription(a.groupPrefix, slot.title);
+      if (n) groups.push({ scope: "agency", name: n, private: slot.private === "yes" ? "yes" : "no", ...(description ? { description } : {}) });
     }
   }
   const county = String(a?.county || "").trim();
@@ -626,7 +627,7 @@ async function createAgencyFromPayload(body, opts = {}) {
       targetId: String(createdGroup.pk || createdGroup.id || ""),
       details: {
         name: createdGroup.name || created.name,
-        description: null,
+        description: created.description || null,
         private: "no",
         created_type: created.created_type || null,
         created_type_detail: created.created_type_detail || null,

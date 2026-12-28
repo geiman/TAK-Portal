@@ -76,7 +76,7 @@
 
   function agencyDetails(p) {
     const e = p.effects || {};
-    const groups = (e.groups || []).map((g) => "<li>" + esc(g.name) + ' <span class="apir-hint">(' + esc(g.scope) + ")</span></li>").join("");
+    const groups = (e.groups || []).map((g) => "<li>" + esc(g.name) + ' <span class="apir-hint">(' + esc(g.scope) + ")" + (g.description ? " " + esc(g.description) : "") + "</span></li>").join("");
     return kvTable(p.agency) +
       '<div style="margin-top:8px;"><strong>Also creates</strong><ul>' +
       "<li>" + esc(e.adminGroup) + ' <span class="apir-hint">(agency admin group)</span></li>' + groups +
