@@ -157,6 +157,91 @@ async function run() {
   await assert.rejects(validate({ group: target, fromGroups: ["tak_RCSO Command"] }, authUser), /not found/);
   void otherTarget;
 
+  // A shared county group: refused without its own permission, then only
+  // users in the token's scope are added.
+  const countyG = await group("tak_Riverbend Co Interop", { created_type: "County", created_type_detail: "Riverbend" });
+  const roleG = await group("tak_ROLE_ADMIN", {});
+  const goneG = await group("tak_GONE Main", { created_type: "Agency", created_type_detail: "Gone Agency" });
+  const names = ["1rcso", "2rcso", "4rcso", "1oth"];
+  await assert.rejects(validate({ group: "Riverbend Co Interop", usernames: names }, authUser), notWritable);
+  const sharer = apiTokens.buildAuthUserForToken(
+    { id: "t3", name: "Sharer", agency_suffixes: ["rcso"], all_agencies: false, can_assign_groups: true, can_assign_shared_groups: true },
+    AGENCIES
+  );
+  // The permission doesn't open other agencies', admin, private or TAK role groups.
+  for (const g of [String(otherTarget), String(adminG), String(priv), String(roleG), String(goneG)]) {
+    await assert.rejects(validate({ group: g, usernames: names }, sharer), notWritable);
+  }
+  const sv = await validate({ group: "Riverbend Co Interop", usernames: names }, sharer);
+  assert.deepStrictEqual(sv.plan.userIds, [a, b].map(String).sort());
+  assert.strictEqual(sv.plan.target.shared, true);
+  assert.strictEqual(sv.preview.shared, true);
+  assert.deepStrictEqual(sv.agencySuffixes, ["rcso"]);
+  // The permission is checked again at write time.
+  await assert.rejects(execute(sv.payload, sv.plan, authUser, ctx), (x) => x.statusCode === 409 && /Nobody was added/.test(x.message));
+  // Renamed after approval: refused.
+  await db.query("UPDATE groups SET name = 'tak_Riverbend Co Command' WHERE id = $1", [countyG]);
+  await assert.rejects(execute(sv.payload, sv.plan, sharer, ctx), (x) => x.statusCode === 409 && /Nobody was added/.test(x.message));
+  await db.query("UPDATE groups SET name = 'tak_Riverbend Co Interop' WHERE id = $1", [countyG]);
+  // Claimed by the token's own agency (still writable, no longer shared), or by
+  // another agency whose abbreviation changes while execute waits for the lock.
+  await db.query("UPDATE groups SET created_type = 'Agency', created_type_detail = $2, attributes = $3::jsonb WHERE id = $1", [countyG, own.created_type_detail, JSON.stringify(own)]);
+  await assert.rejects(execute(sv.payload, sv.plan, sharer, ctx), (x) => x.statusCode === 409 && /Nobody was added/.test(x.message));
+  await db.query("UPDATE groups SET created_type = 'County', created_type_detail = 'Riverbend', attributes = '{\"created_type\":\"County\",\"created_type_detail\":\"Riverbend\"}' WHERE id = $1", [countyG]);
+  const ztown = await group("tak_ZTN Interop", {});
+  const zv = await validate({ group: "tak_ZTN Interop", usernames: ["1rcso"] }, sharer);
+  const waiter = await db.getPool().connect();
+  try {
+    await waiter.query("BEGIN");
+    await waiter.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`group-members:${ztown}`]);
+    const run = execute(zv.payload, zv.plan, sharer, ctx);
+    run.catch(() => {});
+    await new Promise((r) => setTimeout(r, 400));
+    agenciesStore.load = () => [AGENCIES[0], { ...AGENCIES[1], groupPrefix: "ZTN" }];
+    await waiter.query("COMMIT");
+    await assert.rejects(run, (x) => x.statusCode === 409 && /Nobody was added/.test(x.message));
+  } finally {
+    agenciesStore.load = () => AGENCIES;
+    waiter.release();
+  }
+  // Or claimed after those checks, while the insert is being prepared.
+  const repo = require("../services/directoryRepo.service");
+  const realAdd = repo.addLocalMembers;
+  repo.addLocalMembers = (...args) => {
+    agenciesStore.load = () => [AGENCIES[0], { ...AGENCIES[1], groupPrefix: "ZTN" }];
+    return realAdd(...args);
+  };
+  try {
+    await assert.rejects(execute(zv.payload, zv.plan, sharer, ctx), (x) => x.statusCode === 409 && /Nobody was added/.test(x.message));
+  } finally {
+    repo.addLocalMembers = realAdd;
+    agenciesStore.load = () => AGENCIES;
+  }
+  const zMembers = await db.query("SELECT count(*)::int AS n FROM group_members WHERE group_id = $1", [ztown]);
+  assert.strictEqual(zMembers.rows[0].n, 0);
+  await db.query("DELETE FROM groups WHERE id = $1", [ztown]);
+  assert.deepStrictEqual(await execute(sv.payload, sv.plan, sharer, ctx), { group: "tak_Riverbend Co Interop", added: 2 });
+  const inCounty = await db.query("SELECT user_id FROM group_members WHERE group_id = $1 ORDER BY user_id", [countyG]);
+  assert.deepStrictEqual(inCounty.rows.map((r) => String(r.user_id)), [a, b].map(String).sort());
+  // scope=shared lists only open shared channels, however the token is scoped.
+  await group("Grafana Editors", {});
+  require("../services/permissions.service").can = () => true;
+  const app = require("express")();
+  app.use((req, _res, next) => { req.authentikUser = sharer; req.effectivePermissionSet = {}; next(); });
+  app.use(require("../routes/apiV1.routes"));
+  const srv = app.listen(0, "127.0.0.1");
+  await new Promise((r) => srv.once("listening", r));
+  try {
+    const res = await fetch(`http://127.0.0.1:${srv.address().port}/groups?scope=shared`);
+    const listed = (await res.json()).groups;
+    assert.deepStrictEqual(listed.map((g) => [g.name, g.shared, g.canAddMembers]), [["tak_Riverbend Co Interop", true, true]]);
+    // Matches the token can't see don't show up as further pages.
+    const none = await (await fetch(`http://127.0.0.1:${srv.address().port}/groups?scope=shared&q=RCSO&pageSize=1`)).json();
+    assert.deepStrictEqual([none.groups, none.hasNext], [[], false]);
+  } finally {
+    srv.close();
+  }
+
   // A token covering two agencies: fromAgencies ["rcso"] doesn't pick up a
   // user with no agency fields whose username resolves to the other agency.
   const wide = apiTokens.buildAuthUserForToken(

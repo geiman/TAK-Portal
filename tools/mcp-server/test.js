@@ -291,6 +291,7 @@ assert.deepStrictEqual(names, [
   "request_group",
   "request_group_members",
   "request_mutual_aid",
+  "request_shared_group",
   "request_status",
   "request_template",
   "request_users",
@@ -319,7 +320,11 @@ assert.ok(r.isError, "schema rejects incomplete rows");
 
 // Groups, templates and bulk add are proposals too.
 r = await client.callTool({ name: "list_groups", arguments: { query: "rcso" } });
-assert.deepStrictEqual(calls.at(-1), { name: "listGroups", arg: { query: "rcso", page: undefined } });
+assert.deepStrictEqual(calls.at(-1), { name: "listGroups", arg: { query: "rcso", page: undefined, shared: undefined } });
+r = await client.callTool({ name: "request_shared_group", arguments: { scope: "county", agency: "rcso", title: "Interop", description: "All" } });
+assert.deepStrictEqual(calls.at(-1), { name: "requestSharedGroup", arg: { scope: "county", agency: "rcso", title: "Interop", description: "All" } });
+r = await client.callTool({ name: "request_shared_group", arguments: { scope: "global", agency: "rcso", title: "X", description: "Y" } });
+assert.ok(r.isError, "only county, state or region");
 // Extra fields are refused rather than dropped (a silently public group would
 // not be what was asked for).
 let n0 = calls.length;
@@ -355,6 +360,8 @@ await c2.requestGroupMembers({ group: "g", usernames: ["u"] });
 assert.strictEqual(seen2[0].url, "https://portal.test/api/v1/groups?q=a+b&page=2&pageSize=50");
 assert.strictEqual(seen2[1].url, "https://portal.test/api/v1/group-members/validate");
 assert.strictEqual(seen2[1].init.method, "POST");
+await c2.listGroups({ shared: true });
+assert.match(seen2.at(-1).url, /[?&]scope=shared/);
 
 await client.close();
 await fs.rm(root, { recursive: true, force: true });

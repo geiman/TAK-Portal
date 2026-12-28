@@ -16,7 +16,7 @@ const file = path.join(__dirname, "..", "views", "api-tokens.ejs");
 const src = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 
 // Every permission the create request sends has its own switch.
-const PERMS = ["allAgencies", "canCreateAgencies", "canCreateMutualAid", "canCreateGroups", "canCreateTemplates", "canSetDefaultTemplate", "canUseSharedGroups", "canAssignGroups"];
+const PERMS = ["allAgencies", "canCreateAgencies", "canCreateMutualAid", "canCreateGroups", "canCreateTemplates", "canSetDefaultTemplate", "canUseSharedGroups", "canAssignGroups", "canCreateSharedGroups", "canAssignSharedGroups"];
 for (const p of PERMS) {
   assert.match(src, new RegExp(`class="settings-toggle is-off" data-perm="${p}" aria-pressed="false"`), `${p} is a switch`);
   if (p !== "allAgencies") assert.match(src, new RegExp(`${p}: [^\\n]*isOn\\("${p}"\\)`), `${p} is sent from its switch`);
@@ -29,6 +29,8 @@ assert.match(src, /setLocked\("canCreateAgencies", !all\)/);
 assert.match(src, /setLocked\("canSetDefaultTemplate", !isOn\("canCreateTemplates"\)\)/);
 assert.match(src, /setLocked\("canUseSharedGroups", !isOn\("canCreateTemplates"\)\)/);
 assert.match(src, /canUseSharedGroups: isOn\("canCreateTemplates"\) && isOn\("canUseSharedGroups"\)/);
+assert.match(src, /setLocked\("canAssignSharedGroups", !isOn\("canAssignGroups"\)\)/);
+assert.match(src, /canAssignSharedGroups: isOn\("canAssignGroups"\) && isOn\("canAssignSharedGroups"\)/);
 assert.match(src, /canCreateAgencies: all && isOn\("canCreateAgencies"\)/);
 assert.match(src, /canSetDefaultTemplate: isOn\("canCreateTemplates"\) && isOn\("canSetDefaultTemplate"\)/);
 
@@ -76,6 +78,8 @@ assert.match(req, /<label class="apir-filter" for="apirAll">\s*<span>Show finish
 assert.match(req, /\.apir-filter \{[^}]*flex-direction: row/, "switch beside its label, not under it");
 assert.match(req, /showAll\(\) \? "\?status=all" : ""/, "the switch drives the list filter");
 assert.match(req, /g\.description \? " " \+ esc\(g\.description\)/, "agency approval shows each new group's description, escaped");
+assert.match(req, /p\.shared \? '<div class="apir-warn">Shared group/, "adding to a shared group is flagged for the approver");
+assert.match(req, /create_shared_group: "Create shared group"/);
 assert.match(reqIntro[1], /the token can run it once/, "says the token runs it, not the approval");
 
 // Run each page's script against a small fake DOM to prove the switches filter.

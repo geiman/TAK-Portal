@@ -19,14 +19,14 @@ assert.deepStrictEqual(
 assert.deepStrictEqual(migrationFiles().map((m) => m.file), listed);
 
 // Databases have already run these in this order.
-assert.deepStrictEqual(listed.slice(0, 21), [
+assert.deepStrictEqual(listed.slice(0, 22), [
   "001_init.sql", "002_authentik_pk_text.sql", "003_worker_heartbeat.sql", "004_directory_query_indexes.sql",
   "005_backfill_custom_attribute_columns.sql", "006_agency_auto_approve_requests.sql", "007_portal_jobs.sql",
   "008_enrollment_app_passwords.sql", "009_user_last_login.sql", "010_user_portal_status.sql",
   "011_tak_portal_hidden.sql", "012_agency_hide_from_request_access.sql", "013_agency_id.sql",
   "014_api_tokens.sql", "014_users_lookup_idx.sql", "015_api_requests.sql", "016_api_token_permissions.sql",
   "017_api_request_error_detail.sql", "018_reapply_upstream_011_012.sql", "019_reapply_upstream_013.sql",
-  "020_api_token_shared_groups.sql",
+  "020_api_token_shared_groups.sql", "021_api_token_shared_group_writes.sql",
 ], "never reorder or remove entries");
 
 // 019 repeats the file fork databases skipped, statement for statement.

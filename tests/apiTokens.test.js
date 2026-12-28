@@ -156,6 +156,12 @@ async function request(server, method, path, { token, body } = {}) {
     /needs Can create templates/
   );
   assert.strictEqual(apiTokens.rowToPublic(row({ can_use_shared_groups: true })).canUseSharedGroups, true);
+  assert.throws(
+    () => apiTokens.normalizeCreateInput({ name: "x", allAgencies: true, canAssignSharedGroups: true }),
+    /needs Can add users to groups in bulk/
+  );
+  const sharedPerms = apiTokens.rowToPublic(row({ can_create_shared_groups: true, can_assign_shared_groups: true }));
+  assert.ok(sharedPerms.canCreateSharedGroups && sharedPerms.canAssignSharedGroups);
   const withPerms = apiTokens.normalizeCreateInput({
     name: "x", agencySuffixes: ["rcso"], canCreateGroups: true, canCreateTemplates: true, canSetDefaultTemplate: true, canAssignGroups: true,
   });
@@ -710,6 +716,11 @@ async function request(server, method, path, { token, body } = {}) {
     r = await request(server, "POST", "/api/v1/groups/validate", { token: gen.token, body: { agency: "rcso", title: "Patrol" } });
     assert.strictEqual(r.status, 403);
     assert.match(r.body.error, /Can create agency groups/);
+    r = await request(server, "POST", "/api/v1/shared-groups/validate", { token: gen.token, body: { scope: "county", agency: "rcso", title: "X", description: "Y" } });
+    assert.strictEqual(r.status, 403);
+    assert.match(r.body.error, /Can create county, state and region groups/);
+    r = await request(server, "GET", "/api/v1/groups?scope=shared", { token: gen.token });
+    assert.strictEqual(r.status, 403, "shared groups are listed only with a shared group permission");
     r = await request(server, "POST", "/api/v1/templates/validate", { token: gen.token, body: { agency: "rcso", name: "X", groups: ["a"] } });
     assert.strictEqual(r.status, 403);
     assert.match(r.body.error, /Can create templates/);

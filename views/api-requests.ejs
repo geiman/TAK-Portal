@@ -42,7 +42,7 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmt = (d) => (d ? new Date(d).toLocaleString() : "—");
-  const LABELS = { create_users: "Create users", create_agency: "Create agency", create_mutual_aid: "Create mutual aid", create_group: "Create group", create_template: "Create template", add_group_members: "Add users to group" };
+  const LABELS = { create_users: "Create users", create_agency: "Create agency", create_mutual_aid: "Create mutual aid", create_group: "Create group", create_shared_group: "Create shared group", create_template: "Create template", add_group_members: "Add users to group" };
 
   async function api(path, opts) {
     const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
@@ -101,11 +101,18 @@
       return kvTable({ group: p.target, add: p.add, "usernames not found or outside this token's agencies": p.usernamesNotUsable || null }) +
         '<div style="margin-top:8px;"><strong>Adds</strong> (first 20): ' + esc((p.examples || []).join(", ")) + "</div>" +
         (skipped ? '<div style="margin-top:8px;"><strong>Left out</strong><ul>' + skipped + "</ul></div>" : "") +
+        (p.shared ? '<div class="apir-warn">Shared group: these users will be able to communicate with every agency in it.</div>' : "") +
         '<div class="apir-hint">The exact users are in the plan below. Add only; nobody is removed.</div>';
     }
     if (item.action === "create_group") {
       const g = p.group || {};
       return kvTable({ name: g.name, agency: g.agencyName, description: (g.attributes || {}).description, private: "no" });
+    }
+    if (item.action === "create_shared_group") {
+      const g = p.group || {};
+      const a = g.attributes || {};
+      return kvTable({ name: g.name, type: a.created_type, "shared by": a.created_type_detail, "taken from agency": g.agencyName, description: a.description, private: "no" }) +
+        '<div class="apir-warn">Shared group: no single agency owns it. Nobody is added to it by this request.</div>';
     }
     return kvTable(p);
   }

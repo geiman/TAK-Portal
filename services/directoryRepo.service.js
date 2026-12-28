@@ -1041,17 +1041,19 @@ async function refreshUserGroupsHashes(userUuids, client) {
   }
 }
 
-async function addLocalMembers(groupId, userIds, client) {
-  return withMembershipTx(client, (q) => addLocalMembersTx(groupId, userIds, q));
+// beforeInsert (sync) runs right before the INSERT is sent; throwing stops it.
+async function addLocalMembers(groupId, userIds, client, { beforeInsert } = {}) {
+  return withMembershipTx(client, (q) => addLocalMembersTx(groupId, userIds, q, beforeInsert));
 }
 
-async function addLocalMembersTx(groupId, userIds, q) {
+async function addLocalMembersTx(groupId, userIds, q, beforeInsert) {
   const g = await getGroupById(groupId, q);
   if (!g) return [];
   const users = await getUsersByIds(userIds, q);
   const ids = users.map((u) => String(u.uuid || u.id));
   await lockUsersForMembershipChange(ids, q);
   if (ids.length) {
+    if (typeof beforeInsert === "function") beforeInsert();
     await q.query(
       `INSERT INTO group_members (user_id, group_id)
        SELECT x, $2 FROM unnest($1::uuid[]) AS x

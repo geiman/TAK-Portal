@@ -130,6 +130,14 @@
             <div class="apit-perm-text"><strong>Use shared groups in templates</strong><span class="apit-hint">Needs Create templates. Adds shared channels an agency doesn't use yet.</span></div>
             <button type="button" class="settings-toggle is-off" data-perm="canUseSharedGroups" aria-pressed="false" aria-label="Use shared groups in templates"></button>
           </div>
+          <div class="apit-perm">
+            <div class="apit-perm-text"><strong>Create county, state and region groups</strong><span class="apit-hint">Shared by every agency there.</span></div>
+            <button type="button" class="settings-toggle is-off" data-perm="canCreateSharedGroups" aria-pressed="false" aria-label="Create county, state and region groups"></button>
+          </div>
+          <div class="apit-perm">
+            <div class="apit-perm-text"><strong>Add users to shared groups</strong><span class="apit-hint">Needs Add users to groups in bulk. Shared channels can connect users to other agencies.</span></div>
+            <button type="button" class="settings-toggle is-off" data-perm="canAssignSharedGroups" aria-pressed="false" aria-label="Add users to shared groups"></button>
+          </div>
         </div>
       </div>
 
@@ -198,6 +206,7 @@
     setLocked("canCreateAgencies", !all);
     setLocked("canSetDefaultTemplate", !isOn("canCreateTemplates"));
     setLocked("canUseSharedGroups", !isOn("canCreateTemplates"));
+    setLocked("canAssignSharedGroups", !isOn("canAssignGroups"));
     // Name the picked agencies so a wrong tick is easy to spot before creating.
     const picked = agencyChecks().filter((c) => c.checked).map((c) => c.closest(".apit-item").textContent.trim().replace(/\s+/g, " "));
     $("apitAgencyCount").textContent = picked.length
@@ -275,8 +284,10 @@
         t.canCreateGroups ? ["groups"] : [],
         t.canCreateTemplates ? ["templates"] : [],
         t.canSetDefaultTemplate ? ["default template"] : [],
-        t.canUseSharedGroups ? ["shared groups"] : [],
-        t.canAssignGroups ? ["bulk add"] : []
+        t.canUseSharedGroups ? ["shared groups in templates"] : [],
+        t.canCreateSharedGroups ? ["county, state and region groups"] : [],
+        t.canAssignGroups ? ["bulk add"] : [],
+        t.canAssignSharedGroups ? ["bulk add to shared groups"] : []
       ).join(", ");
       const action = t.status === "active"
         ? '<button type="button" class="btn danger apitRevoke" data-id="' + esc(t.id) + '" data-name="' + esc(t.name) + '">Revoke</button>'
@@ -314,6 +325,8 @@
         canSetDefaultTemplate: isOn("canCreateTemplates") && isOn("canSetDefaultTemplate"),
         canUseSharedGroups: isOn("canCreateTemplates") && isOn("canUseSharedGroups"),
         canAssignGroups: isOn("canAssignGroups"),
+        canCreateSharedGroups: isOn("canCreateSharedGroups"),
+        canAssignSharedGroups: isOn("canAssignGroups") && isOn("canAssignSharedGroups"),
       };
       const out = await api("/api/settings/api-tokens", { method: "POST", body: JSON.stringify(body) });
       $("apitNewToken").textContent = out.token;

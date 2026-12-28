@@ -146,6 +146,35 @@ function isApiWritableGroup(group, authUser, { agencies = agenciesStore.load() }
   return !classifyProtectedGroup(group, { agencies }).protected;
 }
 
+// Having no owning agency doesn't make a group a shared channel: Authentik also
+// holds other apps' groups (no tak_ prefix) and TAK Server's own role groups
+// (tak_ROLE_ADMIN makes its members TAK admins). A group marked as an agency's
+// whose agency can't be found (deleted, renamed) isn't shared either. Only an
+// admin may use those.
+function isSharedChannel(group) {
+  const name = String(group?.name || "").trim();
+  const attrs = group?.attributes || {};
+  if (String(attrs.created_type || "").trim().toLowerCase() === "agency" || String(attrs.agency_id || "").trim()) return false;
+  return /^tak_/i.test(name) && !/^tak_\s*role_/i.test(name);
+}
+
+/** An unprotected shared channel that no agency owns, whatever the token may do with it. */
+function isOpenSharedGroup(group, { agencies = agenciesStore.load() } = {}) {
+  if (!group || group.pk == null || !isSharedChannel(group)) return false;
+  if (groupOwners(group, agencies).length) return false;
+  return !classifyProtectedGroup(group, { agencies }).protected;
+}
+
+/**
+ * Whether a token may add members to a group: one it may write to, or, with
+ * canAssignSharedGroups, an open shared channel. Kept apart from
+ * isApiWritableGroup so that permission doesn't widen templates.
+ */
+function canApiAddMembers(group, authUser, { agencies = agenciesStore.load() } = {}) {
+  if (isApiWritableGroup(group, authUser, { agencies })) return true;
+  return authUser?.apiToken?.canAssignSharedGroups === true && isOpenSharedGroup(group, { agencies });
+}
+
 /**
  * Groups a new API-created user would join (from their template). Refused:
  * protected groups, groups more than one agency claims, and groups owned by
@@ -191,4 +220,7 @@ module.exports = {
   classifyProtectedGroup,
   owningAgencyInScope,
   isApiWritableGroup,
+  isSharedChannel,
+  isOpenSharedGroup,
+  canApiAddMembers,
 };

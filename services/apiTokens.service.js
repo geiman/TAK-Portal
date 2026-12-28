@@ -54,6 +54,8 @@ const PERMISSION_FLAGS = {
   canAssignGroups: "can_assign_groups",
   canSetDefaultTemplate: "can_set_default_template",
   canUseSharedGroups: "can_use_shared_groups",
+  canCreateSharedGroups: "can_create_shared_groups",
+  canAssignSharedGroups: "can_assign_shared_groups",
 };
 
 function rowToPublic(row) {
@@ -117,6 +119,9 @@ function normalizeCreateInput(input = {}, agencies = agenciesStore.load()) {
   }
   if (perms.canUseSharedGroups && !perms.canCreateTemplates) {
     throw bad("Using shared groups in templates needs Can create templates.");
+  }
+  if (perms.canAssignSharedGroups && !perms.canAssignGroups) {
+    throw bad("Adding users to shared groups needs Can add users to groups in bulk.");
   }
 
   let expiresAt = null;

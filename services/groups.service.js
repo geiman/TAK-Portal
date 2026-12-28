@@ -1012,8 +1012,9 @@ async function bulkAddUsersToGroup(groupId, userPks, { preloadedGroup, beforeWri
     const group = preloadedGroup || await getGroupById(id);
     let added = [];
     await db.withTransaction(async (c) => {
-      if (typeof beforeWrite === "function") await beforeWrite(c);
-      added = await directoryRepo.addLocalMembers(id, toAdd, c);
+      // beforeWrite may return a sync check to repeat right before the insert.
+      const beforeInsert = typeof beforeWrite === "function" ? await beforeWrite(c) : undefined;
+      added = await directoryRepo.addLocalMembers(id, toAdd, c, { beforeInsert });
       await enqueueGroupMembershipOutbox(group, "add_members", added, c);
       if (typeof auditInTx === "function") await auditInTx(added, c);
     });

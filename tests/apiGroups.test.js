@@ -54,6 +54,11 @@ const { validate, execute } = ACTIONS.create_group;
   await refuse({ agency: "rcso", title: "Patrol", private: "yes" }, /private is not accepted/);
   await refuse({ agency: "rcso", title: "Patrol", groupType: "Global" }, /groupType is not accepted/);
   await refuse({ agency: "rcso", title: 7 }, /must be text/);
+  // createGroup refuses commas, so an approval for one could never run.
+  await refuse({ agency: "rcso", title: "Dispatch, Operations" }, /only letters, digits/);
+  SETTINGS.GROUPS_HIDDEN_PREFIXES = "RCSO Confidential";
+  await refuse({ agency: "rcso", title: "Confidential" }, /hidden/);
+  delete SETTINGS.GROUPS_HIDDEN_PREFIXES;
   await refuse([{ agency: "rcso", title: "Patrol" }], /required|not accepted/);
   // Lookalike characters (here a Unicode hyphen) and other non-ASCII are refused.
   await refuse({ agency: "rcso", title: "Night\u2010AgencyAdmin" }, /only letters, digits/);
@@ -140,6 +145,66 @@ const { validate, execute } = ACTIONS.create_group;
   assert.deepStrictEqual([own, priv, state, ma, linked, hidden].map((g) => isListable(g, AGENCIES)), [true, false, true, false, false, false]);
   delete SETTINGS.GROUPS_HIDDEN_PREFIXES;
   mutualAidStore.load = () => [];
+
+  // --- shared (county, state, region) groups ---
+  const shared = ACTIONS.create_shared_group;
+  assert.strictEqual(shared.flag, "canCreateSharedGroups");
+  require("../services/regions.service").getRegionName = (id) => (id === "r1" ? "East Region" : null);
+  Object.assign(AGENCIES[0], { county: "Riverbend", state: "tn", regionId: "r1" });
+  const propose = (body) => shared.validate({ agency: "rcso", title: "Interop", description: "Everyone here", ...body }, tokenUser);
+  for (const [scope, name, type, detail] of [
+    ["county", "tak_Riverbend Co Interop", "County", "Riverbend"],
+    ["state", "tak_TN Interop", "State", "TN"],
+    ["region", "tak_East Region Interop", "Region", "East Region"],
+  ]) {
+    const p = await propose({ scope });
+    assert.deepStrictEqual(p.plan.group, {
+      name, agencySuffix: "rcso", agencyName: "Riverbend County Sheriff",
+      attributes: { description: "Everyone here", private: "no", created_type: type, created_type_detail: detail },
+    });
+  }
+  const refuseShared = (body, re) => assert.rejects(propose(body), re, JSON.stringify(body));
+  await refuseShared({ scope: "global" }, /scope must be/);
+  await refuseShared({ scope: "constructor" }, /scope must be/);
+  await refuseShared({}, /scope must be/);
+  await refuseShared({ scope: "county", description: " " }, /description is required/);
+  await refuseShared({ scope: "county", county: "Elsewhere" }, /county is not accepted/);
+  await refuseShared({ scope: "county", agency: "oth" }, /not found/);
+  await refuseShared({ scope: "county", agency: "off" }, /disabled/);
+  SETTINGS.GROUPS_HIDDEN_PREFIXES = "TN Confidential";
+  await refuseShared({ scope: "state", title: "Confidential" }, /hidden/);
+  delete SETTINGS.GROUPS_HIDDEN_PREFIXES;
+  AGENCIES[0].county = "River, Bend";
+  await refuseShared({ scope: "county" }, /,|separator|comma/i);
+  AGENCIES[0].county = "Riverbend";
+  existing = [{ pk: "g1", name: "Riverbend Co Interop" }];
+  await refuseShared({ scope: "county" }, /already exists/);
+  existing = [];
+  AGENCIES[0].stateFederalAgency = true;
+  await refuseShared({ scope: "county" }, /no county group/);
+  delete AGENCIES[0].stateFederalAgency;
+  AGENCIES[0].regionId = null;
+  await refuseShared({ scope: "region" }, /no region/);
+  AGENCIES[0].state = "OTHER";
+  await refuseShared({ scope: "state" }, /no state/);
+
+  const cv = await propose({ scope: "county" });
+  inserted = null;
+  directoryRepo.getGroupById = async () => (inserted ? { pk: "local-1", name: "tak_Riverbend Co Interop" } : null);
+  await shared.execute(cv.payload, cv.plan, tokenUser, ctx);
+  assert.strictEqual(inserted.attributes.created_type, "County");
+  assert.strictEqual(audited.ev.details.created_type, "County");
+  assert.strictEqual(audited.ev.details.created_type_detail, "Riverbend");
+
+  // A shared group is only open to members with its own permission.
+  const adder = { ...tokenUser, apiToken: { ...tokenUser.apiToken, canAssignGroups: true, canAssignSharedGroups: true } };
+  const noBulk = { ...adder, apiToken: { ...adder.apiToken, canAssignGroups: false } };
+  assert.strictEqual(publicGroup(own, noBulk, AGENCIES).canAddMembers, false, "needs the bulk add permission too");
+  assert.strictEqual(publicGroup(own, adder, AGENCIES).canAddMembers, true);
+  assert.deepStrictEqual(
+    [tokenUser, adder].map((u) => { const g = publicGroup(state, u, AGENCIES); return [g.shared, g.canAddMembers, g.apiWritable]; }),
+    [[true, false, false], [true, true, false]]
+  );
 
   console.log("apiGroups tests passed");
 })().catch((err) => {

@@ -41,12 +41,19 @@ Oh My Pi talking to a model served by oMLX.
   Creating groups needs *Can create agency groups*; templates need *Can create
   templates*, making one an agency's default also needs *Can set an
   agency's default template*, and adding a shared channel the agency doesn't use
-  yet also needs *Can use shared groups in templates*. These are off unless you
+  yet also needs *Can use shared groups in templates*. Shared groups need *Can create county,
+  state and region groups*, and adding people to one also needs *Can add users to shared
+  groups*. These are off unless you
   tick them, and a token sending anything but `true`/`false` for one is refused.
 - **Groups.** The API only makes plain Agency groups, named
   `<agency abbreviation> <title>` (title in plain ASCII), for an active agency in the token's scope. It
-  can't make private, county, state, region or global groups, or a name the
-  portal treats as an admin, mutual aid or locked group.
+  can't make private or global groups, or a name the portal treats as an admin,
+  mutual aid or locked group.
+- **Shared groups.** With *Can create county, state and region groups* it can
+  propose `<county> Co <title>`, `<state> <title>` or `<region> <title>`, named
+  like Auto Create's. The county, state or region is read from an active agency in
+  the token's scope, never sent by the caller, and a description is required.
+  Creating one adds nobody to it.
 - **Templates.** Every group in an API template must exist (one match, ignoring
   case and spacing), not be protected, and either belong to an agency in the
   token's scope or be a shared group the agency's existing templates already
@@ -62,7 +69,10 @@ Oh My Pi talking to a model served by oMLX.
   action-locked, not mutual aid or integration accounts, not in any admin or
   other protected group, and not already members. The approval page lists who
   is added and who was left out and why; at most 2,000 users per request. It
-  only adds; nobody is removed. If any approved user stops being eligible before
+  only adds; nobody is removed. With *Can add users to shared groups* the target
+  may also be an unprotected `tak_` channel no agency owns (not `tak_ROLE_...`).
+  Only users in the token's scope can be added, and the approval page warns that
+  they will be able to communicate with every agency in it. If any approved user stops being eligible before
   it runs, nobody is added.
 - **No passwords come back.** Mutual aid passwords stay in the portal. Open the
   Mutual Aid page for the packet and QR code.
@@ -86,7 +96,7 @@ Oh My Pi talking to a model served by oMLX.
 ## 1. Deploy
 
 Update the portal as usual. Migrations `014_api_tokens.sql` to
-`020_api_token_shared_groups.sql` run automatically at startup. They create the
+`021_api_token_shared_group_writes.sql` run automatically at startup. They create the
 `api_tokens` and `api_requests` tables, two indexes on `users`, the token
 permission columns (all off for existing tokens) and the admin-only error detail
 column. You don't need any new settings or
@@ -202,8 +212,9 @@ supports tools, such as recent Qwen instruct models.
 | `request_users` | Checks up to 200 users and proposes creating the ones that pass. Returns a per-row preview, warnings, errors and a request ID |
 | `request_agency` | Checks and proposes a new agency and its groups |
 | `list_mutual_aid` / `request_mutual_aid` | Lists mutual aid entries, or proposes a new one |
-| `list_groups` | Lists groups the token can see, with `apiWritable` and `protected` |
+| `list_groups` | Lists agency groups the token can see, or shared groups with `shared: true`, with `canAddMembers`, `apiWritable`, `shared` and `protected` |
 | `request_group` | Proposes a new agency group, `<abbreviation> <title>` |
+| `request_shared_group` | Proposes a county, state or region group |
 | `request_template` | Proposes a user template from groups the API may use |
 | `request_group_members` | Proposes adding eligible users to one group, from other groups, agencies or usernames. Add only |
 | `request_status` | Shows whether a request is pending, approved, rejected, expired, executing, done or failed |
@@ -231,10 +242,11 @@ All requests use `Authorization: Bearer tpk_...` and send and receive JSON.
 | `GET /api/v1/users/search` | `?q=&agencySuffix=&page=&pageSize=` | Same search as the Users page |
 | `POST /api/v1/users/validate` | `{ "users": [ ... ] }` or one user object | Up to 200 per request. Proposes the rows that pass |
 | `POST /api/v1/agencies/validate` | agency object | Needs *Can create agencies*. Only the agency fields below are used |
-| `GET /api/v1/groups` | `?q=&scope=&page=&pageSize=` (max 100) | Groups the token can see, each with `apiWritable` and `protected`. Private and mutual aid groups are left out, so pages can be short; follow `hasNext` |
+| `GET /api/v1/groups` | `?q=&scope=&page=&pageSize=` (max 100) | Groups the token can see, each with `apiWritable`, `shared`, `canAddMembers` and `protected`. `scope=shared` lists only shared groups (needs a shared group permission). Private and mutual aid groups are left out, so pages can be short; follow `hasNext` |
 | `POST /api/v1/groups/validate` | `{ agency or agencySuffix, title, description? }` | Needs *Can create agency groups*. Proposes the group `<abbreviation> <title>` |
+| `POST /api/v1/shared-groups/validate` | `{ scope: county, state or region, agency or agencySuffix, title, description }` | Needs *Can create county, state and region groups*. The place comes from the agency |
 | `POST /api/v1/templates/validate` | `{ agency or agencySuffix, name, groups: [names], role?, isDefault? }` | Needs *Can create templates* (*Can set an agency's default template* for `isDefault`, *Can use shared groups in templates* for a shared channel new to the agency) |
-| `POST /api/v1/group-members/validate` | `{ group, fromGroups or fromAgencies or usernames }` | Needs *Can add users to groups in bulk*. `group` is an ID or exact name |
+| `POST /api/v1/group-members/validate` | `{ group, fromGroups or fromAgencies or usernames }` | Needs *Can add users to groups in bulk*, and *Can add users to shared groups* for a shared group. `group` is an ID or exact name |
 | `GET /api/v1/mutual-aid` | | Passwords and enrollment QR data removed |
 | `POST /api/v1/mutual-aid/validate` | `{ type, title, expireEnabled?, expireAt? }` | Needs *Can create mutual aid*. Always a new MA group with a generated password |
 | `GET /api/v1/requests/:id` | | Status, preview and result of the token's own request |

@@ -556,6 +556,13 @@ const ACTIONS = {
     validate: (body, authUser) => require("./apiGroupActions.service").validateGroup(body, authUser),
     execute: (payload, plan, authUser, ctx) => require("./apiGroupActions.service").executeGroup(payload, plan, authUser, ctx),
   },
+  create_shared_group: {
+    perm: "page.groups",
+    flag: "canCreateSharedGroups",
+    flagMessage: "This token cannot create shared groups. Create a token with Can create county, state and region groups.",
+    validate: (body, authUser) => require("./apiGroupActions.service").validateSharedGroup(body, authUser),
+    execute: (payload, plan, authUser, ctx) => require("./apiGroupActions.service").executeGroup(payload, plan, authUser, ctx),
+  },
   create_template: {
     perm: "page.templates",
     flag: "canCreateTemplates",

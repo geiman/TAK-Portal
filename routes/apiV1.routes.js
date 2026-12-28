@@ -124,6 +124,8 @@ router.get("/me", (req, res) => {
         canCreateTemplates: !!t.canCreateTemplates,
         canSetDefaultTemplate: !!t.canSetDefaultTemplate,
         canUseSharedGroups: !!t.canUseSharedGroups,
+        canCreateSharedGroups: !!t.canCreateSharedGroups,
+        canAssignSharedGroups: !!t.canAssignSharedGroups,
         canAssignGroups: !!t.canAssignGroups,
       },
     },
@@ -166,16 +168,21 @@ router.get("/users/search", requirePerm("page.users"), (req, res, next) => {
 router.get("/groups", requirePerm("page.groups"), async (req, res) => {
   try {
     const groupsSvc = require("../services/groups.service");
-    const { publicGroup, isListable } = require("../services/apiGroupActions.service");
+    const { publicGroup, isListable, listSharedGroups } = require("../services/apiGroupActions.service");
     const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 50, 1), 100);
     const page = Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), 1000);
-    const out = await groupsSvc.searchGroupsForAuthUser(req.authentikUser, {
-      q: String(req.query.q || "").slice(0, 100),
-      scope: String(req.query.scope || "all"),
-      page,
-      pageSize,
-      includeMutualAid: false,
-    });
+    const q = String(req.query.q || "").slice(0, 100);
+    const scope = String(req.query.scope || "all");
+    // Shared channels aren't in an agency admin's list, so a token that may
+    // work with them asks for them by scope.
+    const sharedOnly = scope === "shared";
+    const t = req.authentikUser?.apiToken || {};
+    if (sharedOnly && !t.canUseSharedGroups && !t.canCreateSharedGroups && !t.canAssignSharedGroups) {
+      return res.status(403).json({ error: "This token has no shared group permission." });
+    }
+    const out = sharedOnly
+      ? await listSharedGroups({ q, page, pageSize })
+      : await groupsSvc.searchGroupsForAuthUser(req.authentikUser, { q, scope, page, pageSize, includeMutualAid: false });
     const agencies = agenciesStore.load();
     // Private and mutual aid groups are removed from each page, so a page can
     // hold fewer than pageSize groups and no total is given; follow hasNext.
@@ -255,6 +262,7 @@ router.post("/agencies", needsApproval("/agencies/validate"));
 router.post("/mutual-aid/validate", propose("create_mutual_aid"));
 router.post("/mutual-aid", needsApproval("/mutual-aid/validate"));
 router.post("/groups/validate", propose("create_group"));
+router.post("/shared-groups/validate", propose("create_shared_group"));
 router.post("/templates/validate", propose("create_template"));
 router.post("/group-members/validate", propose("add_group_members"));
 

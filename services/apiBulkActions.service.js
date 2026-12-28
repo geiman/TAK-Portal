@@ -224,11 +224,12 @@ async function validateBulkAdd(body, authUser) {
   const agencies = agenciesStore.load();
   // Missing, protected and out-of-scope targets all get the same answer.
   const notWritable = () =>
-    fail(`Group "${input.group}" was not found, or the API can't add members to it (it must be an unprotected group owned by an agency this token covers).`);
+    fail(`Group "${input.group}" was not found, or the API can't add members to it (it must be an unprotected group owned by an agency this token covers, or a shared TAK channel if the token has Can add users to shared groups).`);
   const target = await resolveGroup(input.group).catch((e) => {
     throw /More than one/.test(e.message) ? e : notWritable();
   });
-  if (!groupPolicy.isApiWritableGroup(target, authUser, { agencies })) throw notWritable();
+  if (!groupPolicy.canApiAddMembers(target, authUser, { agencies })) throw notWritable();
+  const shared = groupPolicy.isOpenSharedGroup(target, { agencies });
   const targetId = String(target.uuid || target.id);
   const { ids, source } = await candidateIds(input, authUser, agencies);
   const users = await loadUsers(ids, db.query.bind(db));
@@ -238,9 +239,11 @@ async function validateBulkAdd(body, authUser) {
   if (!eligible.length) throw fail("No eligible users to add.", 400);
   if (eligible.length > MAX_USERS) throw fail(`${eligible.length} users would be added; at most ${MAX_USERS} per request.`);
   const byId = new Map(users.map((u) => [u.id, u]));
-  const plan = { target: { id: targetId, name: target.name }, userIds: eligible, source };
+  // In the plan, so a group that becomes shared after approval needs approving again.
+  const plan = { target: { id: targetId, name: target.name, ...(shared ? { shared: true } : {}) }, userIds: eligible, source };
   const preview = {
     target: target.name,
+    ...(shared ? { shared: true } : {}),
     add: eligible.length,
     examples: eligible.slice(0, 20).map((id) => byId.get(id)?.username),
     skipped,
@@ -254,11 +257,11 @@ async function validateBulkAdd(body, authUser) {
       : {}),
   };
   const owner = groupPolicy.groupOwners(target, agencies)[0];
-  return { ok: true, payload: input, plan, preview, agencySuffixes: owner ? [norm(owner.suffix)] : [] };
+  const agencySuffixes = owner ? [norm(owner.suffix)] : [...new Set(eligible.map((id) => norm(byId.get(id)?.agencySuffix)))].sort();
+  return { ok: true, payload: input, plan, preview, agencySuffixes };
 }
 
 async function executeBulkAdd(_payload, plan, authUser, ctx) {
-  const agencies = agenciesStore.load();
   const targetId = plan.target.id;
   await groupsSvc.bulkAddUsersToGroup(targetId, plan.userIds, {
     // Inside the write transaction: serialize member changes to this group,
@@ -276,17 +279,25 @@ async function executeBulkAdd(_payload, plan, authUser, ctx) {
       // re-check below reads their final memberships.
       await directoryRepo.lockUsersForMembershipChange(plan.userIds, c);
       const [g] = await directoryRepo.getGroupsByPksForShare([targetId], c);
-      if (!g || !groupPolicy.isApiWritableGroup(g, authUser, { agencies })) {
-        throw fail(`"${plan.target.name}" can no longer be changed through the API. Nobody was added.`, 409);
-      }
       const users = await loadUsers(plan.userIds, q);
-      const { eligible, skipped } = resolveEligibleBulkUsers(users, {
-        authUser, agencies, targetId, onlyAgencies: plan.source.fromAgencies || null, ...checkers(),
-      });
-      if (eligible.length !== plan.userIds.length) {
-        const why = Object.entries(skipped).map(([k, v]) => `${v.count} ${k}`).join(", ");
-        throw fail(`Some approved users can no longer be added (${why || "not found"}). Nobody was added.`, 409);
-      }
+      // The rows are locked, but agencies live in memory and may claim the group
+      // at any await, so this also runs again right before the insert.
+      const check = () => {
+        const agencies = agenciesStore.load();
+        const ok = g && g.name === plan.target.name && groupPolicy.canApiAddMembers(g, authUser, { agencies });
+        if (!ok || groupPolicy.isOpenSharedGroup(g, { agencies }) !== (plan.target.shared === true)) {
+          throw fail(`"${plan.target.name}" can no longer be changed through the API. Nobody was added.`, 409);
+        }
+        const { eligible, skipped } = resolveEligibleBulkUsers(users, {
+          authUser, agencies, targetId, onlyAgencies: plan.source.fromAgencies || null, ...checkers(),
+        });
+        if (eligible.length !== plan.userIds.length) {
+          const why = Object.entries(skipped).map(([k, v]) => `${v.count} ${k}`).join(", ");
+          throw fail(`Some approved users can no longer be added (${why || "not found"}). Nobody was added.`, 409);
+        }
+      };
+      check();
+      return check;
     },
     auditInTx: (added, c) =>
       auditSvc.logEventDurable(
@@ -298,6 +309,7 @@ async function executeBulkAdd(_payload, plan, authUser, ctx) {
           targetId: plan.target.name,
           details: {
             targetGroup: plan.target.name,
+            ...(plan.target.shared ? { shared: true } : {}),
             added: (added || []).length,
             usernames: (added || []).slice(0, 200).map((u) => u.username),
             source: plan.source,

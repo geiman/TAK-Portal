@@ -77,18 +77,6 @@ function usedByAgencyTemplates(groupName, agencySuffix, templates) {
   );
 }
 
-// Having no owning agency doesn't make a group a shared channel: Authentik also
-// holds other apps' groups (no tak_ prefix) and TAK Server's own role groups
-// (tak_ROLE_ADMIN makes its members TAK admins). A group marked as an agency's
-// whose agency can't be found (deleted, renamed) isn't shared either. Only an
-// admin may add those.
-function isSharedChannel(group) {
-  const name = String(group?.name || "").trim();
-  const attrs = group?.attributes || {};
-  if (norm(attrs.created_type) === "agency" || norm(attrs.agency_id)) return false;
-  return /^tak_/i.test(name) && !/^tak_\s*role_/i.test(name);
-}
-
 async function validateTemplate(body, authUser) {
   const apiActions = require("./apiActions.service");
   const input = pickTemplateInput(body);
@@ -171,7 +159,7 @@ async function validateTemplate(body, authUser) {
         errors.push(`Group "${g.name}" isn't marked as an agency group; an admin must add it to a template first.`);
         continue;
       }
-      if (!isSharedChannel(g)) {
+      if (!groupPolicy.isSharedChannel(g)) {
         errors.push(`Group "${g.name}" isn't a shared TAK channel; an admin must add it to a template first.`);
         continue;
       }
