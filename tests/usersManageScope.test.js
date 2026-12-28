@@ -23,6 +23,7 @@ const GROUPS = {
   "g-global": { pk: "g-global", name: "tak_global_admins" },
   "g-afd-admin": { pk: "g-afd-admin", name: "authentik-AFD-AgencyAdmin" },
   "g-bpd-admin": { pk: "g-bpd-admin", name: "authentik-BPD-AgencyAdmin" },
+  "g-all-admin": { pk: "g-all-admin", name: "authentik-AllAgencies-AgencyAdmin" },
   "g-afd-ops": { pk: "g-afd-ops", name: "AFD Ops" },
   "g-afd-ems": { pk: "g-afd-ems", name: "AFD EMS" },
   "g-bpd-ops": { pk: "g-bpd-ops", name: "BPD Ops" },
@@ -33,6 +34,7 @@ const USERS = {
   "jones-bpd": { pk: "jones-bpd", username: "jones-bpd", agency: "bpd", groups: [] },
   "chief-afd": { pk: "chief-afd", username: "chief-afd", agency: "afd", groups: ["g-global"] },
   "multi-afd": { pk: "multi-afd", username: "multi-afd", agency: "afd", groups: ["g-afd-admin", "g-bpd-admin"] },
+  "all-afd": { pk: "all-afd", username: "all-afd", agency: "afd", groups: ["g-all-admin"] },
   "peer-afd": { pk: "peer-afd", username: "peer-afd", agency: "afd", groups: ["g-afd-admin"] },
 };
 
@@ -110,6 +112,8 @@ authzRoles.computePortalRolesFromGroupNames = (names) => {
   const list = (names || []).map((n) => String(n).toLowerCase());
   const suffixes = list
     .map((n) => (n.match(/^authentik-(\w+)-agencyadmin$/) || [])[1])
+    // All agencies resolves to the agencies that exist: here only AFD.
+    .map((s) => (s === "allagencies" ? "afd" : s))
     .filter(Boolean);
   return {
     isGlobalAdmin: list.includes("tak_global_admins"),
@@ -177,6 +181,7 @@ const PER_USER_ROUTES = [
       ["jones-bpd", 403], // other agency
       ["chief-afd", 403], // Global Admin in my agency
       ["multi-afd", 403], // admin of an agency outside mine
+      ["all-afd", 403], // All-agencies admin, though AFD is the only agency today
       ["nobody", 404],
     ]) {
       calls.length = 0;
@@ -302,6 +307,8 @@ const PER_USER_ROUTES = [
     await assert.rejects(recheck([G("g-afd-ops"), G("g-global")], { requestedPks: ["g-afd-ops"] }), (e) => e.status === 403 && /Global Admin/.test(e.message));
     // Made admin of an agency outside mine meanwhile: refused.
     await assert.rejects(recheck([G("g-afd-ops"), G("g-bpd-admin")], { requestedPks: ["g-afd-ops"] }), (e) => e.status === 403);
+    // Made an All-agencies admin meanwhile: refused, though AFD is the only agency today.
+    await assert.rejects(recheck([G("g-afd-ops"), G("g-all-admin")], { requestedPks: ["g-afd-ops"] }), (e) => e.status === 403 && /all agencies/.test(e.message));
     // Moved to an agency outside mine meanwhile: refused (the user row is re-read under the lock).
     await assert.rejects(recheck([G("g-afd-ops")], { requestedPks: ["g-afd-ops"], user: { ...smith, agency: "bpd" } }), (e) => e.status === 403);
     await assert.rejects(recheck([G("g-afd-ops")], { requestedPks: ["g-afd-ops"], user: null }), (e) => e.status === 403);
@@ -390,7 +397,7 @@ const PER_USER_ROUTES = [
 
   // 3. Device-link routes (enrollment token, preference QR, email, data package) use the same scope rule.
   for (const [routePath, extra] of [["/enroll-qr", {}], ["/preference-qr", {}], ["/email-links", {}], ["/data-package", {}]]) {
-    for (const userId of ["chief-afd", "multi-afd", "jones-bpd"]) {
+    for (const userId of ["chief-afd", "multi-afd", "all-afd", "jones-bpd"]) {
       const res = await call(usersRouter, "post", routePath, {
         user: afdAdmin,
         body: { userId, username: userId, ...extra },

@@ -24,6 +24,7 @@ All notable changes to this project will be documented in this file.  Minor qual
 🐛 `Bug Fix` - Users page recognises an existing All-agencies admin, so saving their role no longer swaps all-agencies access for a list of agencies<br>
 🐛 `Bug Fix` - Agency admins can no longer change groups, templates or user group memberships for groups their agencies don't manage, rename a group to an admin or mutual aid name, or move a group to another agency without also setting its type. Integrations and SSH settings are global-admin only<br>
 🐛 `Bug Fix` - New agencies no longer vanish after a skipped database update<br>
+🐛 `Bug Fix` - Deleting a group no longer breaks API-made templates using it<br>
 🔒 `Security` - Escape user and group names in Access Control and Email pages<br>
 🔒 `Security` - Group delete preview respects agency admin scope<br>
 🔒 `Security` - Group members mutual aid list hides unviewable deployments and logins<br>
@@ -31,6 +32,7 @@ All notable changes to this project will be documented in this file.  Minor qual
 🔒 `Security` - Agency admins can no longer make device links for Global Admins<br>
 🔒 `Security` - Mutual Aid page no longer exposes portal secrets<br>
 🔒 `Security` - Agency admin group changes on a user are checked again at write time, so a promotion, agency move or deletion made meanwhile can't be bypassed or undone<br>
+🔒 `Security` - Agency admins can no longer change All-agencies admins<br>
 
 ### v2.1.14 - 12/24/26
 ✨ `Enhancement` - Escape ui-preview page list output (CodeQL XSS)<br>

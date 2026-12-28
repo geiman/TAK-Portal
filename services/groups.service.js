@@ -939,7 +939,8 @@ async function deleteGroupWithCleanup(groupId, opts = {}) {
   if (!id) throw new Error("Group id is required");
 
   // Block protected groups unless explicitly overridden
-  await assertGroupNotActionLocked(id, opts);
+  const group = await assertGroupNotActionLocked(id, opts);
+  const deletedIds = new Set([group.pk, group.id, group.uuid].filter((x) => x != null).map(String));
 
   const impact = await getDeleteImpact(id);
   const groupName = impact.groupName;
@@ -973,7 +974,13 @@ async function deleteGroupWithCleanup(groupId, opts = {}) {
 
     if (nextGroups.length === 0) templatesNowEmpty++;
 
-    return { ...t, groups: nextGroups };
+    const next = { ...t, groups: nextGroups };
+    // API-made templates pin the approved group IDs, and user creation needs
+    // them to match the names exactly. Drop only this group; the rest stay pinned.
+    if (Array.isArray(t.approvedGroupIds)) {
+      next.approvedGroupIds = t.approvedGroupIds.filter((x) => !deletedIds.has(String(x)));
+    }
+    return next;
   });
 
   templatesStore.save(updatedTemplates);

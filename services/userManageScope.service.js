@@ -62,15 +62,20 @@ async function checkCanManageUser(authUser, userId) {
     return deny(403, "You do not have access to that user.");
   }
 
-  const refusal = targetRoleRefusal(access, await loadGroupNames(user));
+  const refusal = targetRoleRefusal(authUser, access, await loadGroupNames(user));
   if (refusal) return deny(403, refusal);
   return { ok: true, user, access };
 }
 
 /** Why a scoped admin may not act on a user holding these groups, or null. */
-function targetRoleRefusal(access, groupNames) {
+function targetRoleRefusal(authUser, access, groupNames) {
   const roles = authzRoles.computePortalRolesFromGroupNames(groupNames);
   if (roles.isGlobalAdmin) return "Only a Global Admin can change a Global Admin.";
+  // Their suffix list only shows today's agencies, so it can look no wider than
+  // a scoped admin's; the role also covers every future agency.
+  if (accessSvc.hasAllAgenciesAdminGroup(groupNames) && !accessSvc.userManagesAllAgencies(authUser)) {
+    return "This admin manages all agencies. Ask a Global Admin to make this change.";
+  }
   if (roles.isAgencyAdmin) {
     const mine = new Set(
       (access.allowedAgencySuffixes || []).map(accessSvc.normalizeSuffix).filter(Boolean)
@@ -180,7 +185,7 @@ async function checkChangeUnderLock(authUser, current, change = {}) {
   if (!change.user || !accessSvc.isUserInAllowedAgencies(authUser, change.user)) {
     return deny(403, "You do not have access to that user.");
   }
-  const refusal = targetRoleRefusal(access, groups.map((g) => g?.name).filter(Boolean));
+  const refusal = targetRoleRefusal(authUser, access, groups.map((g) => g?.name).filter(Boolean));
   if (refusal) return deny(403, refusal);
 
   const tokensOf = (g) => [g?.pk, g?.authentik_pk, g?.uuid, g?.id].map((t) => String(t ?? "").trim()).filter(Boolean);
