@@ -31,6 +31,7 @@ async function run() {
   await db.query("ALTER TABLE agencies DROP COLUMN id");
   await db.query("ALTER TABLE users DROP COLUMN agency_id");
   await db.query("DELETE FROM schema_migrations WHERE id = 19");
+  await db.query("DROP TABLE schema_migration_files"); // from before the by-name record
   await db.query("INSERT INTO agencies (suffix, name) VALUES ('old', 'Old Agency'), ('two', 'Second')");
   const realError = console.error;
   console.error = () => {};
@@ -51,12 +52,14 @@ async function run() {
 
   // Running it where the columns already exist changes nothing.
   await db.query("DELETE FROM schema_migrations WHERE id = 19");
+  await db.query("DROP TABLE schema_migration_files"); // from before the by-name record
   await db.migrate();
   assert.deepStrictEqual((await db.query("SELECT suffix, id FROM agencies ORDER BY suffix")).rows, after);
 
   // The other direction: an upstream database (1-13 applied, no token tables).
   await db.query("DROP TABLE api_requests, api_tokens");
   await db.query("DELETE FROM schema_migrations WHERE id > 13");
+  await db.query("DROP TABLE schema_migration_files");
   await db.migrate();
   await db.query("SELECT can_create_agencies FROM api_tokens");
   await db.query("SELECT error_detail FROM api_requests");

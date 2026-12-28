@@ -40,7 +40,7 @@ Tests that shell out to bash must pass on Windows too (Git Bash): convert temp p
 
 - `server.js` (web) and `worker.js` (background jobs) are separate processes.
 - `routes/*.routes.js` hold the HTTP handlers. Logic goes in `services/*.service.js` (and sibling helpers). Pages are `views/*.ejs` with `public/styles.css`.
-- `db/migrations/NNN_*.sql` holds the numbered Postgres migrations. Add a new file; never edit a shipped one.
+- `db/migrations/NNN_*.sql` holds the Postgres migrations, run in the order of `db/migrations/order.txt`. Add a new file and put its name at the bottom of that list; never edit a shipped one.
 - **Map client:** edit `client/map/legacy/*.js` and `client/map/*.ts`. Never edit `client/map/ported/` or `public/dist/`. They're generated and gitignored, so rebuild with `npm run build:map`.
 - CloudTAK Marketplace: `services/cloudtakMarketplace.*`, `catalog/cloudtak-plugins.json`, `host-helpers/marketplace-helper` (bash, runs on Linux hosts).
 - `takportal` is the operator's bash CLI around Docker Compose.
